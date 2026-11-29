@@ -741,6 +741,7 @@ pub fn histogram(f: &Function) -> HashMap<&'static str, usize> {
                 Inst::AddrLocal(..) => "addr.local",
                 Inst::LeaBase { .. } => "lea.base",
                 Inst::Zero { .. } => "zero",
+                Inst::Line(..) => "line",
                 Inst::Copy(..) => "copy",
                 Inst::Load { .. } => "load",
                 Inst::Store { .. } => "store",

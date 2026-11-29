@@ -1,4 +1,4 @@
-//! Recursive-descent parser for BlumScript.
+﻿//! Recursive-descent parser for BlumScript.
 
 use crate::ast::*;
 use crate::lexer::Tok;
@@ -6,12 +6,28 @@ use crate::types::Type;
 
 pub struct Parser {
     toks: Vec<Tok>,
+    /// Parallel to `toks`: 1-based source line of every token (may be empty).
+    lines: Vec<u32>,
     pos: usize,
 }
 
 impl Parser {
+    #[allow(dead_code)]
     pub fn new(toks: Vec<Tok>) -> Self {
-        Self { toks, pos: 0 }
+        Self {
+            toks,
+            lines: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    pub fn with_lines(toks: Vec<Tok>, lines: Vec<u32>) -> Self {
+        Self { toks, lines, pos: 0 }
+    }
+
+    /// Source line of the token under the cursor (0 when unknown).
+    fn line(&self) -> u32 {
+        self.lines.get(self.pos).copied().unwrap_or(0)
     }
 
     fn peek(&self) -> &Tok {
@@ -65,6 +81,10 @@ impl Parser {
     pub fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
         let mut stmts = Vec::new();
         while *self.peek() != Tok::Eof {
+            let line = self.line();
+            if line != 0 {
+                stmts.push(Stmt::Line(line));
+            }
             stmts.push(self.parse_stmt()?);
         }
         Ok(stmts)
@@ -74,6 +94,10 @@ impl Parser {
         self.expect(&Tok::LBrace)?;
         let mut stmts = Vec::new();
         while *self.peek() != Tok::RBrace && *self.peek() != Tok::Eof {
+            let line = self.line();
+            if line != 0 {
+                stmts.push(Stmt::Line(line));
+            }
             stmts.push(self.parse_stmt()?);
         }
         self.expect(&Tok::RBrace)?;
@@ -166,7 +190,7 @@ impl Parser {
         let mut variadic = false;
         if *self.peek() != Tok::RParen {
             loop {
-                // `...` — the function takes extra arguments.
+                // `...` вЂ” the function takes extra arguments.
                 if *self.peek() == Tok::Dot {
                     self.advance();
                     self.expect(&Tok::Dot)?;

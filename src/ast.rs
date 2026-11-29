@@ -113,4 +113,7 @@ pub enum Stmt {
     Expr(Expr),
     Block(Vec<Stmt>),
     Asm(String),
+    /// Source line marker: the next statement starts on this line.  Emitters
+    /// turn it into CodeView line-table entries; it carries no semantics.
+    Line(u32),
 }

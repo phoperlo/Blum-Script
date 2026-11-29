@@ -302,6 +302,8 @@ pub enum Inst {
         /// Frame slot of the hidden return buffer (aggregates > 8 bytes).
         ret_slot: Option<i32>,
     },
+    /// Source line marker for the CodeView line table; emits no code.
+    Line(u32),
     /// Call into the linked runtime (`bs_print_int`, ...).  `gpr` are loaded
     /// into RCX, RDX, R8 in order; `xmm` into XMM0.
     RtCall {
@@ -333,7 +335,7 @@ impl Inst {
             | Inst::Lea { dst: d, .. }
             | Inst::Cast { dst: d, .. } => Some(*d),
             Inst::Call { dst, .. } | Inst::RtCall { dst, .. } => *dst,
-            Inst::Store { .. } | Inst::MemCopy { .. } | Inst::Zero { .. } => None,
+            Inst::Store { .. } | Inst::MemCopy { .. } | Inst::Zero { .. } | Inst::Line(_) => None,
         }
     }
 
@@ -347,6 +349,7 @@ impl Inst {
                 | Inst::Zero { .. }
                 | Inst::Call { .. }
                 | Inst::RtCall { .. }
+                | Inst::Line(_)
         )
     }
 
@@ -361,7 +364,8 @@ impl Inst {
             | Inst::FConst(..)
             | Inst::AddrGlobal(..)
             | Inst::AddrRdata(..)
-            | Inst::AddrLocal(..) => Vec::new(),
+            | Inst::AddrLocal(..)
+            | Inst::Line(..) => Vec::new(),
             Inst::LeaBase { base, .. } => vec![*base],
             Inst::Zero { dst, .. } => vec![*dst],
             Inst::Copy(_, s) => vec![*s],
@@ -646,6 +650,7 @@ impl Function {
                 format!("{} = lea {} {:+}", self.v(*dst), self.v(*base), disp)
             }
             Inst::Zero { dst, bytes } => format!("zero {} @ {}", bytes, self.v(*dst)),
+            Inst::Line(n) => format!("line {}", n),
             Inst::Copy(d, s) => format!("{} = copy {}", self.v(*d), self.v(*s)),
             Inst::Load {
                 dst,

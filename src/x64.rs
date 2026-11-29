@@ -65,6 +65,8 @@ pub struct Asm {
     pub code: Vec<u8>,
     pub labels: Vec<Option<u32>>,
     pub fixups: Vec<(u32, Fixup)>,
+    /// `(code offset, source line)` markers, ascending by offset.
+    pub lines: Vec<(u32, u32)>,
     next: u32,
 }
 
@@ -74,8 +76,26 @@ impl Asm {
             code: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
+            lines: Vec::new(),
             next: 0,
         }
+    }
+
+    /// Record that the instruction emitted from now on belongs to `line`.
+    pub fn mark_line(&mut self, line: u32) {
+        let at = self.code.len() as u32;
+        if let Some(&(last_at, last_line)) = self.lines.last() {
+            if last_at == at {
+                // same offset: the newest marker wins
+                let n = self.lines.len();
+                self.lines[n - 1] = (at, line);
+                return;
+            }
+            if last_line == line {
+                return; // no change, keep the table small
+            }
+        }
+        self.lines.push((at, line));
     }
 
     pub fn len(&self) -> u32 {

@@ -310,6 +310,7 @@ impl<'a> Emitter<'a> {
 
     fn inst(&mut self, i: &Inst) -> Result<(), String> {
         match i {
+            Inst::Line(n) => self.asm.mark_line(*n),
             Inst::Const(d, v) => {
                 let dr = self.dst_gp(*d);
                 self.asm.mov_imm64(dr, *v);

@@ -5,6 +5,7 @@
 
 mod abi;
 mod ast;
+mod coff;
 mod imports;
 mod inline_asm;
 mod ir;
@@ -55,8 +56,8 @@ No external compiler, linker or runtime is required."#,
 
 fn parse_source(path: &Path) -> Result<Vec<ast::Stmt>, String> {
     let src = imports::expand_imports(path)?;
-    let toks = lexer::lex(&src)?;
-    let mut p = parser::Parser::new(toks);
+    let toks = lexer::lex_lines(&src)?;
+    let mut p = parser::Parser::with_lines(toks.0, toks.1);
     p.parse_program()
 }
 
@@ -68,6 +69,12 @@ fn compile(input: &Path, opts: native::Options) -> Result<native::Output, String
 fn default_exe(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
     p.set_extension("exe");
+    p
+}
+
+fn default_obj(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    p.set_extension("obj");
     p
 }
 
@@ -123,6 +130,7 @@ fn main() {
 
     let mut output: Option<PathBuf> = None;
     let mut emit_bytes = cmd == "hex";
+    let mut emit_obj = cmd == "obj";
     let mut opts = native::Options::default();
     let mut ir_flag: Option<bool> = None;
     let mut i = 3;
@@ -138,6 +146,10 @@ fn main() {
             }
             "--emit-bytes" | "--emit-asm" => {
                 emit_bytes = true;
+                i += 1;
+            }
+            "--emit-obj" => {
+                emit_obj = true;
                 i += 1;
             }
             "--no-ir" => {
@@ -185,7 +197,7 @@ fn main() {
                 process::exit(1);
             }
         },
-        "build" | "run" | "hex" => {
+        "build" | "run" | "hex" | "obj" => {
             let out = match compile(&input, opts) {
                 Ok(v) => v,
                 Err(e) => {
@@ -193,6 +205,25 @@ fn main() {
                     process::exit(1);
                 }
             };
+
+            if emit_obj {
+                let obj_path = output.unwrap_or_else(|| default_obj(&input));
+                let object = coff::Object {
+                    asm: &out.asm,
+                    rdata: &out.rdata,
+                    data: &out.data,
+                    fns: &out.fns,
+                    globals: &out.globals,
+                    imports: abi::IMPORTS,
+                    entry: out.entry,
+                };
+                if let Err(e) = coff::write_obj(&obj_path, &object) {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+                println!("built: {}", obj_path.display());
+                return;
+            }
 
             let exe = output.unwrap_or_else(|| default_exe(&input));
 

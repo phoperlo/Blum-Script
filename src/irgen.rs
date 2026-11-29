@@ -1040,6 +1040,10 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 r
             }
             Stmt::Asm(_) => Err("inline asm is not supported by the IR backend".into()),
+            Stmt::Line(n) => {
+                self.b.push(Inst::Line(*n));
+                Ok(())
+            }
             Stmt::Func(_) | Stmt::Struct(_) => Ok(()),
         }
     }

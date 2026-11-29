@@ -68,13 +68,35 @@ pub enum Tok {
 }
 
 pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
+    Ok(lex_lines(src)?.0)
+}
+
+/// Tokenise `src` and return the 1-based source line of every token.
+///
+/// The two vectors are parallel (`lines[i]` is the line of `toks[i]`), which
+/// keeps the parser free of per-token wrappers while still giving the code
+/// generator everything CodeView line tables need.
+pub fn lex_lines(src: &str) -> Result<(Vec<Tok>, Vec<u32>), String> {
     let chars: Vec<char> = src.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
     let mut out: Vec<Tok> = Vec::new();
+    let mut lines: Vec<u32> = Vec::new();
+
+    // line_of[k] = line number of the character at index k
+    let mut line_of: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut cur = 1u32;
+    for &ch in &chars {
+        line_of.push(cur);
+        if ch == '\n' {
+            cur += 1;
+        }
+    }
+    line_of.push(cur);
 
     while i < n {
         let c = chars[i];
+        let tok_start = i;
 
         if c.is_whitespace() || c == '\u{feff}' {
             i += 1;
@@ -131,6 +153,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
             }
             i += 1;
             out.push(Tok::Str(s));
+            lines.push(line_of[tok_start]);
             continue;
         }
 
@@ -166,6 +189,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
             }
             i += 1;
             out.push(Tok::Char(ch));
+            lines.push(line_of[tok_start]);
             continue;
         }
 
@@ -184,6 +208,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 let text: String = chars[start..i].iter().collect();
                 let val = i64::from_str_radix(&text[2..], 16).map_err(|e| e.to_string())?;
                 out.push(Tok::Int(val));
+                lines.push(line_of[tok_start]);
                 continue;
             }
             let mut is_float = false;
@@ -200,6 +225,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
             } else {
                 out.push(Tok::Int(text.parse::<i64>().map_err(|e| e.to_string())?));
             }
+            lines.push(line_of[tok_start]);
             continue;
         }
 
@@ -237,10 +263,12 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     }
                     let raw: String = chars[body_start..j].iter().collect();
                     out.push(Tok::AsmRaw(raw));
+                    lines.push(line_of[tok_start]);
                     i = j + 1;
                     continue;
                 }
                 out.push(Tok::Asm);
+                lines.push(line_of[tok_start]);
                 continue;
             }
 
@@ -269,6 +297,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 _ => Tok::Ident(word),
             };
             out.push(tok);
+            lines.push(line_of[tok_start]);
             continue;
         }
 
@@ -291,6 +320,7 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
         };
         if let Some(t) = two {
             out.push(t);
+            lines.push(line_of[tok_start]);
             i += 2;
             continue;
         }
@@ -322,9 +352,11 @@ pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
             other => return Err(format!("unexpected character '{}'", other)),
         };
         out.push(tok);
+        lines.push(line_of[tok_start]);
         i += 1;
     }
 
     out.push(Tok::Eof);
-    Ok(out)
+    lines.push(line_of[n]);
+    Ok((out, lines))
 }

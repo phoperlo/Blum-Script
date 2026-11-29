@@ -22,6 +22,13 @@ pub struct Output {
     pub rdata: Vec<u8>,
     pub data: Vec<u8>,
     pub entry: u32,
+    /// `(name, .text offset)` for every user function, in declaration order.
+    pub fns: Vec<(String, u32)>,
+    /// `(name, .data offset)` for every global variable.
+    pub globals: Vec<(String, u32)>,
+    /// `(code offset, source line)` markers for the whole `.text`.
+    #[allow(dead_code)]
+    pub lines: Vec<(u32, u32)>,
 }
 
 /// Where an argument/parameter lives under the Microsoft x64 ABI.
@@ -161,11 +168,32 @@ pub fn compile_with(program: &[Stmt], opts: Options) -> Result<Output, String> {
         n.emit_fn(&f)?;
     }
 
+    // symbol tables for the COFF writer: functions by `.text` offset, globals
+    // by `.data` offset (both are stable after emission).
+    let mut fn_syms: Vec<(String, u32)> = Vec::new();
+    for name in &n.fn_order {
+        let lbl = n.fn_labels[name];
+        let off = n.asm.labels[lbl as usize]
+            .ok_or_else(|| format!("internal: unbound label of '{}'", name))?;
+        fn_syms.push((name.clone(), off));
+    }
+    let mut global_syms: Vec<(String, u32)> = n
+        .globals
+        .iter()
+        .map(|(k, v)| (k.clone(), v.1))
+        .collect();
+    global_syms.sort();
+
+    let line_marks = n.asm.lines.clone();
+
     Ok(Output {
         asm: n.asm,
         rdata: n.rdata,
         data: n.data,
         entry: n.entry,
+        fns: fn_syms,
+        globals: global_syms,
+        lines: line_marks,
     })
 }
 
@@ -876,6 +904,10 @@ impl Native {
             }
             Stmt::Block(b) => self.stmts(b),
             Stmt::Asm(raw) => self.emit_raw(raw),
+            Stmt::Line(n) => {
+                self.asm.mark_line(*n);
+                Ok(())
+            }
             Stmt::Func(_) | Stmt::Struct(_) => Ok(()),
         }
     }
