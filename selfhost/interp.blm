@@ -1,0 +1,873 @@
+// Three-address IR interpreter for the self-hosted BlumScript compiler.
+// Mirrors `src/interp.rs`.
+
+enum IntpConst {
+    INTP_RDATA_BASE = 0x10000,
+    INTP_STACK_BASE = 0x01000000,
+    INTP_HEAP_BASE  = 0x02000000,
+    INTP_HEAP_LIMIT = 0x10000000
+}
+
+struct IntpMachine {
+    buf: *byte;
+    cap: int;
+    data_base: int;
+    rdata_base: int;
+    sp: int;
+    heap: int;
+    files: PtrVec;      // *void host handles (null if closed/unused)
+    args: *PtrVec;      // strings
+    arg_ptrs: PtrVec;
+    out_buf: ByteBuf;
+    prog: StrMap;       // name -> *IrFunc
+    depth: int;
+    has_error: bool;
+    error_msg: string;
+}
+
+func intp_align_up(v: int, a: int) -> int {
+    return ((v + a - 1) / a) * a;
+}
+
+func intp_fail(m: *IntpMachine, msg: string) -> int {
+    if (!m->has_error) {
+        m->has_error = true;
+        m->error_msg = msg;
+    }
+    return 0;
+}
+
+func intp_check(m: *IntpMachine, addr: int, n: int) -> bool {
+    if (addr < 0 || n < 0 || addr > m->cap || n > m->cap - addr) {
+        intp_fail(m, "interpreter: memory access out of bounds");
+        return false;
+    }
+    return true;
+}
+
+func intp_read_u64(m: *IntpMachine, addr: int) -> int {
+    if (!intp_check(m, addr, 8)) { return 0; }
+    var v: int = 0;
+    memcpy(cast<*byte>(&v), m->buf + addr, 8);
+    return v;
+}
+
+func intp_write_u64(m: *IntpMachine, addr: int, v: int) {
+    if (!intp_check(m, addr, 8)) { return; }
+    var t: int = v;
+    memcpy(m->buf + addr, cast<*byte>(&t), 8);
+}
+
+func intp_load(m: *IntpMachine, addr: int, k: IrKind) -> int {
+    let w: int = ir_kind_mem_width(k);
+    if (w == 1) {
+        if (!intp_check(m, addr, 1)) { return 0; }
+        return cast<int>(*(m->buf + addr)) & 0xFF;
+    }
+    if (w == 2) {
+        if (!intp_check(m, addr, 2)) { return 0; }
+        let b0: int = cast<int>(*(m->buf + addr)) & 0xFF;
+        let b1: int = cast<int>(*(m->buf + addr + 1)) & 0xFF;
+        return b0 | (b1 << 8);
+    }
+    if (w == 4) {
+        if (!intp_check(m, addr, 4)) { return 0; }
+        var v: int = 0;
+        memcpy(cast<*byte>(&v), m->buf + addr, 4);
+        return v & 0xFFFFFFFF;
+    }
+    return intp_read_u64(m, addr);
+}
+
+func intp_store(m: *IntpMachine, addr: int, v: int, k: IrKind) {
+    let w: int = ir_kind_mem_width(k);
+    if (w == 1) {
+        if (!intp_check(m, addr, 1)) { return; }
+        *(m->buf + addr) = cast<byte>(v & 0xFF);
+    } else if (w == 2) {
+        if (!intp_check(m, addr, 2)) { return; }
+        var t: int = v;
+        memcpy(m->buf + addr, cast<*byte>(&t), 2);
+    } else if (w == 4) {
+        if (!intp_check(m, addr, 4)) { return; }
+        var t: int = v;
+        memcpy(m->buf + addr, cast<*byte>(&t), 4);
+    } else {
+        intp_write_u64(m, addr, v);
+    }
+}
+
+func intp_zero(m: *IntpMachine, addr: int, n: int) {
+    if (n == 0) { return; }
+    if (!intp_check(m, addr, n)) { return; }
+    memset(m->buf + addr, 0, n);
+}
+
+func intp_copy(m: *IntpMachine, dst: int, src: int, n: int) {
+    if (!intp_check(m, dst, n) || !intp_check(m, src, n)) { return; }
+    if (dst == src || n == 0) { return; }
+    for (var i: int = 0; i < n; i++) {
+        *(m->buf + dst + i) = *(m->buf + src + i);
+    }
+}
+
+func intp_cstr_len(m: *IntpMachine, addr: int) -> int {
+    if (addr == 0) { return 0; }
+    if (addr < 0 || addr >= m->cap) {
+        intp_fail(m, "interpreter: string pointer out of bounds");
+        return 0;
+    }
+    var n: int = 0;
+    while (addr + n < m->cap && *(m->buf + addr + n) != 0) {
+        n++;
+    }
+    return n;
+}
+
+func intp_alloc(m: *IntpMachine, size: int) -> int {
+    var s: int = size;
+    if (s < 1) { s = 1; }
+    s = (s + 15) & (-16);
+    let p: int = m->heap;
+    let end_: int = p + s;
+    if (end_ > INTP_HEAP_BASE + INTP_HEAP_LIMIT) {
+        return intp_fail(m, "out of memory (interpreter heap limit reached)");
+    }
+    if (end_ > m->cap) {
+        var ncap: int = m->cap;
+        while (ncap < end_) { ncap = ncap + 0x100000; }
+        let nb: *byte = cast<*byte>(malloc(ncap));
+        memset(nb, 0, ncap);
+        memcpy(nb, m->buf, m->cap);
+        free(m->buf);
+        m->buf = nb;
+        m->cap = ncap;
+    }
+    intp_zero(m, p, s);
+    m->heap = end_;
+    return p;
+}
+
+// ---------------- stdout buffering ----------------
+
+func intp_flush_line(m: *IntpMachine) {
+    buf_push(&m->out_buf, 0);
+    print(cast<string>(m->out_buf.data));
+    m->out_buf.len = 0;
+}
+
+func intp_out_byte(m: *IntpMachine, c: int) {
+    let ch: int = c & 0xFF;
+    if (ch == 10) {
+        intp_flush_line(m);
+    } else {
+        buf_push(&m->out_buf, ch);
+    }
+}
+
+func intp_out_bytes(m: *IntpMachine, p: *byte, n: int) {
+    for (var i: int = 0; i < n; i++) {
+        intp_out_byte(m, cast<int>(*(p + i)));
+    }
+}
+
+func intp_out_cstr(m: *IntpMachine, s: string) {
+    intp_out_bytes(m, cast<*byte>(s), len(s));
+}
+
+func intp_out_int(m: *IntpMachine, v: int) {
+    if (v == 0) { intp_out_byte(m, '0'); return; }
+    var x: int = v;
+    if (x < 0) {
+        intp_out_byte(m, '-');
+        if (x == (1 << 63)) {
+            intp_out_cstr(m, "9223372036854775808");
+            return;
+        }
+        x = -x;
+    }
+    var tmp: byte[32];
+    var k: int = 0;
+    while (x > 0) {
+        tmp[k] = cast<byte>('0' + (x % 10));
+        k++;
+        x = x / 10;
+    }
+    var i: int = k - 1;
+    while (i >= 0) {
+        intp_out_byte(m, cast<int>(tmp[i]));
+        i--;
+    }
+}
+
+func intp_out_uint(m: *IntpMachine, v: int) {
+    if (v >= 0) { intp_out_int(m, v); return; }
+    // v has bit 63 set: v = 2^63 + low; 2^63 = 922337203685477580*10 + 8
+    let low: int = v & 0x7FFFFFFFFFFFFFFF;
+    let rem_sum: int = 8 + (low % 10);
+    let last_dig: int = rem_sum % 10;
+    let q: int = 922337203685477580 + (low / 10) + (rem_sum / 10);
+    intp_out_int(m, q);
+    intp_out_byte(m, '0' + last_dig);
+}
+
+func intp_out_hex(m: *IntpMachine, v: int) {
+    intp_out_cstr(m, "0x");
+    if (v == 0) { intp_out_byte(m, '0'); return; }
+    var started: bool = false;
+    var k: int = 15;
+    while (k >= 0) {
+        let nib: int = (v >> (k * 4)) & 0xF;
+        if (nib != 0 || started) {
+            started = true;
+            if (nib < 10) { intp_out_byte(m, '0' + nib); }
+            else { intp_out_byte(m, 'a' + nib - 10); }
+        }
+        k--;
+    }
+}
+
+func intp_f64_to_i64(x: float) -> int {
+    var fx: float = x;
+    let bits: int = *cast<*int>(&fx);
+    if (opt_f_nan(bits)) { return 1 << 63; }
+    if (x >= 9223372036854775808.0 || x < -9223372036854775808.0) { return 1 << 63; }
+    return to_int(x);
+}
+
+func intp_out_float(m: *IntpMachine, bits: int) {
+    let neg_sign: bool = (bits >> 63) != 0;
+    if (opt_f_nan(bits)) {
+        if (neg_sign) { intp_out_cstr(m, "-nan"); } else { intp_out_cstr(m, "nan"); }
+        return;
+    }
+    if (!opt_f_finite(bits)) {
+        if (neg_sign) { intp_out_cstr(m, "-inf"); } else { intp_out_cstr(m, "inf"); }
+        return;
+    }
+    var b: int = bits & 0x7FFFFFFFFFFFFFFF; // abs value
+    let a: float = *cast<*float>(&b);
+    let ip: int = to_int(a);
+    let frac: float = a - to_float(ip);
+    var digits: int = to_int(frac * 1000000.0);
+    if (digits < 0) { digits = 0; }
+    if (digits >= 1000000) { digits = 999999; }
+    if (neg_sign) { intp_out_byte(m, '-'); }
+    intp_out_int(m, ip);
+    intp_out_byte(m, '.');
+    var div: int = 100000;
+    var rem: int = digits;
+    for (var i: int = 0; i < 6; i++) {
+        let d: int = rem / div;
+        rem = rem % div;
+        intp_out_byte(m, '0' + d);
+        div = div / 10;
+    }
+}
+
+func intp_parse_int(s: string) -> int {
+    let p: *byte = cast<*byte>(s);
+    let n: int = len(s);
+    var i: int = 0;
+    while (i < n && (*(p + i) == ' ' || *(p + i) == 9)) { i++; }
+    var neg: bool = false;
+    if (i < n && *(p + i) == '-') { neg = true; i++; }
+    else if (i < n && *(p + i) == '+') { i++; }
+    var v: int = 0;
+    while (i < n && is_digit(cast<int>(*(p + i)))) {
+        v = v * 10 + (cast<int>(*(p + i)) - '0');
+        i++;
+    }
+    if (neg) { return -v; }
+    return v;
+}
+
+// ---------------- runtime helpers ----------------
+
+func intp_rt(m: *IntpMachine, name: string, gpr: *PtrVec, has_xmm: bool, xmm_val: int) -> int {
+    if (str_eq(name, "bs_write")) {
+        let addr: int = vec_get(gpr, 0);
+        let n: int = vec_get(gpr, 1);
+        if (!intp_check(m, addr, n)) { return 0; }
+        intp_out_bytes(m, m->buf + addr, n);
+        return 0;
+    }
+    if (str_eq(name, "bs_strlen")) {
+        return intp_cstr_len(m, vec_get(gpr, 0));
+    }
+    if (str_eq(name, "bs_print_int")) {
+        intp_out_int(m, vec_get(gpr, 0));
+        return 0;
+    }
+    if (str_eq(name, "bs_print_uint")) {
+        intp_out_uint(m, vec_get(gpr, 0));
+        return 0;
+    }
+    if (str_eq(name, "bs_print_hex")) {
+        intp_out_hex(m, vec_get(gpr, 0));
+        return 0;
+    }
+    if (str_eq(name, "bs_print_str")) {
+        let a: int = vec_get(gpr, 0);
+        if (a == 0) { intp_out_cstr(m, "null"); return 0; }
+        let n: int = intp_cstr_len(m, a);
+        if (m->has_error) { return 0; }
+        intp_out_bytes(m, m->buf + a, n);
+        return 0;
+    }
+    if (str_eq(name, "bs_print_float")) {
+        var xv: int = 0;
+        if (has_xmm) { xv = xmm_val; }
+        intp_out_float(m, xv);
+        return 0;
+    }
+    if (str_eq(name, "bs_read")) {
+        let buf: int = vec_get(gpr, 0);
+        var maxlen: int = vec_get(gpr, 1);
+        let s: string = read_str();
+        var n: int = len(s);
+        if (maxlen <= 0) { maxlen = 1; }
+        if (n > maxlen - 1) { n = maxlen - 1; }
+        if (intp_check(m, buf, n + 1)) {
+            if (n > 0) { memcpy(m->buf + buf, cast<*byte>(s), n); }
+            *(m->buf + buf + n) = 0;
+        }
+        free(s);
+        return n;
+    }
+    if (str_eq(name, "bs_read_alloc")) {
+        let s: string = read_str();
+        var n: int = len(s);
+        if (n > 1023) { n = 1023; }
+        let p: int = intp_alloc(m, n + 1);
+        if (!m->has_error && intp_check(m, p, n + 1)) {
+            if (n > 0) { memcpy(m->buf + p, cast<*byte>(s), n); }
+            *(m->buf + p + n) = 0;
+        }
+        free(s);
+        return p;
+    }
+    if (str_eq(name, "bs_read_int")) {
+        let s: string = read_str();
+        let v: int = intp_parse_int(s);
+        free(s);
+        return v;
+    }
+    if (str_eq(name, "bs_open")) {
+        let pa: int = vec_get(gpr, 0);
+        let n: int = intp_cstr_len(m, pa);
+        if (m->has_error) { return -1; }
+        let pstr: *byte = cast<*byte>(malloc(n + 1));
+        if (n > 0) { memcpy(pstr, m->buf + pa, n); }
+        *(pstr + n) = 0;
+        let mode: int = vec_get(gpr, 1);
+        let h: *void = open(cast<string>(pstr), mode);
+        free(pstr);
+        if (h == null || cast<int>(h) == -1) { return -1; }
+        let idx: int = m->files.len;
+        vec_push(&m->files, cast<int>(h));
+        return idx + 16;
+    }
+    if (str_eq(name, "bs_file_read")) {
+        let fid: int = vec_get(gpr, 0) - 16;
+        let buf: int = vec_get(gpr, 1);
+        let n: int = vec_get(gpr, 2);
+        if (fid < 0 || fid >= m->files.len) { return 0; }
+        let h: *void = cast<*void>(vec_get(&m->files, fid));
+        if (h == null) { return 0; }
+        if (!intp_check(m, buf, n)) { return 0; }
+        return read(h, m->buf + buf, n);
+    }
+    if (str_eq(name, "bs_file_write")) {
+        let fid: int = vec_get(gpr, 0) - 16;
+        let buf: int = vec_get(gpr, 1);
+        let n: int = vec_get(gpr, 2);
+        if (fid < 0 || fid >= m->files.len) { return 0; }
+        let h: *void = cast<*void>(vec_get(&m->files, fid));
+        if (h == null) { return 0; }
+        if (!intp_check(m, buf, n)) { return 0; }
+        return write(h, m->buf + buf, n);
+    }
+    if (str_eq(name, "bs_close")) {
+        let fid: int = vec_get(gpr, 0) - 16;
+        if (fid >= 0 && fid < m->files.len) {
+            let h: *void = cast<*void>(vec_get(&m->files, fid));
+            if (h != null) {
+                close(h);
+                vec_set(&m->files, fid, 0);
+            }
+        }
+        return 0;
+    }
+    if (str_eq(name, "bs_file_size")) {
+        let fid: int = vec_get(gpr, 0) - 16;
+        if (fid < 0 || fid >= m->files.len) { return 0; }
+        let h: *void = cast<*void>(vec_get(&m->files, fid));
+        if (h == null) { return 0; }
+        return file_size(h);
+    }
+    if (str_eq(name, "bs_argc")) {
+        return m->arg_ptrs.len;
+    }
+    if (str_eq(name, "bs_argv")) {
+        let idx: int = vec_get(gpr, 0);
+        if (idx < 0 || idx >= m->arg_ptrs.len) { return 0; }
+        return vec_get(&m->arg_ptrs, idx);
+    }
+    if (str_eq(name, "bs_memcpy")) {
+        let d: int = vec_get(gpr, 0);
+        intp_copy(m, d, vec_get(gpr, 1), vec_get(gpr, 2));
+        return d;
+    }
+    if (str_eq(name, "bs_memset")) {
+        let d: int = vec_get(gpr, 0);
+        let ch: int = vec_get(gpr, 1) & 0xFF;
+        let n: int = vec_get(gpr, 2);
+        if (intp_check(m, d, n) && n > 0) {
+            memset(m->buf + d, ch, n);
+        }
+        return d;
+    }
+    if (str_eq(name, "bs_memcmp")) {
+        let a: int = vec_get(gpr, 0);
+        let b: int = vec_get(gpr, 1);
+        let n: int = vec_get(gpr, 2);
+        if (!intp_check(m, a, n) || !intp_check(m, b, n)) { return 0; }
+        for (var i: int = 0; i < n; i++) {
+            let ca: int = cast<int>(*(m->buf + a + i)) & 0xFF;
+            let cb: int = cast<int>(*(m->buf + b + i)) & 0xFF;
+            if (ca != cb) { return ca - cb; }
+        }
+        return 0;
+    }
+    if (str_eq(name, "bs_strcmp")) {
+        let a: int = vec_get(gpr, 0);
+        let b: int = vec_get(gpr, 1);
+        let na: int = intp_cstr_len(m, a);
+        let nb: int = intp_cstr_len(m, b);
+        if (m->has_error) { return 0; }
+        var n: int = na;
+        if (nb < n) { n = nb; }
+        for (var i: int = 0; i < n; i++) {
+            let ca: int = cast<int>(*(m->buf + a + i)) & 0xFF;
+            let cb: int = cast<int>(*(m->buf + b + i)) & 0xFF;
+            if (ca != cb) { return ca - cb; }
+        }
+        return na - nb;
+    }
+    if (str_eq(name, "bs_strcpy")) {
+        let d: int = vec_get(gpr, 0);
+        let s: int = vec_get(gpr, 1);
+        let n: int = intp_cstr_len(m, s);
+        if (m->has_error) { return d; }
+        intp_copy(m, d, s, n);
+        intp_store(m, d + n, 0, ir_kind_prim(IR_I8));
+        return d;
+    }
+    if (str_eq(name, "bs_malloc")) {
+        return intp_alloc(m, vec_get(gpr, 0));
+    }
+    if (str_eq(name, "bs_free")) {
+        return 0;
+    }
+    return intp_fail(m, "interpreter: unsupported runtime helper");
+}
+
+// ---------------- interpreter execution ----------------
+
+func intp_truthy(f: *IrFunc, r: int, v: *PtrVec) -> bool {
+    let x: int = vec_get(v, r);
+    if (ir_kind_is_float(ir_func_kind(f, r))) {
+        if (opt_f_nan(x)) { return true; }
+        return opt_bits_to_f(x) != 0.0;
+    }
+    return x != 0;
+}
+
+func intp_call(
+    m: *IntpMachine,
+    name: string,
+    args: *PtrVec,
+    kinds: *PtrVec,
+    variadic: bool,
+    has_ret_ptr: bool,
+    ret_ptr: int
+) -> int {
+    if (m->depth >= 1000) {
+        return intp_fail(m, "stack overflow (recursion too deep)");
+    }
+    var fptr: int = 0;
+    if (!map_get(&m->prog, name, &fptr)) {
+        return intp_fail(m, "interpreter: unknown function");
+    }
+    let f: *IrFunc = cast<*IrFunc>(fptr);
+    m->depth++;
+
+    var pos0: int = 0;
+    if (has_ret_ptr) { pos0 = 1; }
+    var arena_tmp: Arena = arena_new();
+    var slots: PtrVec = vec_new(args->len);
+    var nstack: int = 0;
+    var npos: int = 0;
+    if (variadic) {
+        npos = args->len + pos0;
+    } else {
+        ir_abi_slots(&arena_tmp, kinds, pos0, &slots);
+        for (var i: int = 0; i < slots.len; i++) {
+            let sl: *IrSlot = cast<*IrSlot>(vec_get(&slots, i));
+            if (sl->kind == SLOT_STACK) { nstack++; }
+        }
+    }
+    var n_above: int = nstack;
+    if (npos > n_above) { n_above = npos; }
+    let above: int = 48 + 8 * n_above + 8;
+
+    let start: int = m->sp;
+    let base: int = start + f->frame;
+    let end_: int = intp_align_up(base + above, 16);
+    if (end_ >= m->heap) {
+        vec_free(&slots);
+    arena_free(&arena_tmp);
+        arena_free(&arena_tmp);
+        m->depth--;
+        return intp_fail(m, "stack overflow (recursion too deep?)");
+    }
+    m->sp = end_;
+    intp_zero(m, start, end_ - start);
+
+    var gpr: int[4] = [0, 0, 0, 0];
+    var xmm: int[4] = [0, 0, 0, 0];
+    if (has_ret_ptr) { gpr[0] = ret_ptr; }
+
+    if (variadic) {
+        for (var i: int = 0; i < args->len; i++) {
+            intp_write_u64(m, base + 16 + 8 * (pos0 + i), vec_get(args, i));
+        }
+        if (has_ret_ptr && f->has_ret_buf) {
+            intp_write_u64(m, base + f->ret_buf_disp, ret_ptr);
+        }
+    } else {
+        for (var i: int = 0; i < slots.len; i++) {
+            let sl: *IrSlot = cast<*IrSlot>(vec_get(&slots, i));
+            let av: int = vec_get(args, i);
+            if (sl->kind == SLOT_GPR) { gpr[sl->idx] = av; }
+            else if (sl->kind == SLOT_XMM) { xmm[sl->idx] = av; }
+            else { intp_write_u64(m, base + 48 + 8 * sl->idx, av); }
+        }
+        for (var i: int = 0; i < f->param_homes.len; i++) {
+            let h: *IrHome = cast<*IrHome>(vec_get(&f->param_homes, i));
+            let addr: int = base + h->disp;
+            if (h->is_xmm) {
+                intp_write_u64(m, addr, xmm[h->reg]);
+            } else {
+                var ridx: int = 0;
+                if (h->reg == RDX) { ridx = 1; }
+                else if (h->reg == R8) { ridx = 2; }
+                else if (h->reg == R9) { ridx = 3; }
+                let val: int = gpr[ridx];
+                if (h->width == 1) { intp_store(m, addr, val, ir_kind_prim(IR_I8)); }
+                else if (h->width == 2) { intp_store(m, addr, val, ir_kind_prim(IR_I16)); }
+                else if (h->width == 4) { intp_store(m, addr, val, ir_kind_prim(IR_I32)); }
+                else { intp_write_u64(m, addr, val); }
+            }
+        }
+    }
+    vec_free(&slots);
+    arena_free(&arena_tmp);
+
+    var v: PtrVec = vec_new(f->kinds.len);
+    for (var i: int = 0; i < f->kinds.len; i++) { vec_push(&v, 0); }
+    vec_set(&v, IR_FRAME, base);
+    vec_set(&v, IR_DATA, m->data_base);
+    vec_set(&v, IR_RDATA, m->rdata_base);
+
+    var res: int = 0;
+    var bi: int = 0;
+    while (!m->has_error) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let i: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            switch (i->op) {
+                case INST_CONST:
+                case INST_FCONST:
+                    vec_set(&v, i->dst, i->a);
+                    break;
+                case INST_ADDR_GLOBAL:
+                    vec_set(&v, i->dst, m->data_base + i->a);
+                    break;
+                case INST_ADDR_RDATA:
+                    vec_set(&v, i->dst, m->rdata_base + i->a);
+                    break;
+                case INST_ADDR_LOCAL:
+                    vec_set(&v, i->dst, base + i->disp);
+                    break;
+                case INST_LEA_BASE:
+                    vec_set(&v, i->dst, vec_get(&v, i->a) + i->disp);
+                    break;
+                case INST_LEA: {
+                    let b: int = vec_get(&v, i->a);
+                    let idx: int = vec_get(&v, i->b);
+                    vec_set(&v, i->dst, b + (idx << i->scale) + i->disp);
+                    break;
+                }
+                case INST_ZERO:
+                    intp_zero(m, vec_get(&v, i->a), i->bytes);
+                    break;
+                case INST_COPY:
+                    vec_set(&v, i->dst, vec_get(&v, i->a));
+                    break;
+                case INST_LOAD:
+                    vec_set(&v, i->dst, intp_load(m, vec_get(&v, i->a) + i->disp, i->kind1));
+                    break;
+                case INST_STORE:
+                    intp_store(m, vec_get(&v, i->a) + i->disp, vec_get(&v, i->b), i->kind1);
+                    break;
+                case INST_MEMCOPY:
+                    intp_copy(m, vec_get(&v, i->a), vec_get(&v, i->b), i->bytes);
+                    break;
+                case INST_BIN: {
+                    let x: int = vec_get(&v, i->a);
+                    let y: int = vec_get(&v, i->b);
+                    var r: int = 0;
+                    switch (i->subop) {
+                        case IBIN_ADD: r = x + y; break;
+                        case IBIN_SUB: r = x - y; break;
+                        case IBIN_MUL: r = x * y; break;
+                        case IBIN_AND: r = x & y; break;
+                        case IBIN_OR:  r = x | y; break;
+                        case IBIN_XOR: r = x ^ y; break;
+                        case IBIN_SHL: r = x << (y & 63); break;
+                        case IBIN_SHR: {
+                            let s: int = y & 63;
+                            if (s == 0) { r = x; }
+                            else { r = (x >> s) & ((1 << (64 - s)) - 1); }
+                            break;
+                        }
+                        default: r = x >> (y & 63); break;
+                    }
+                    vec_set(&v, i->dst, r);
+                    break;
+                }
+                case INST_IDIV: {
+                    let x: int = vec_get(&v, i->a);
+                    let y: int = vec_get(&v, i->b);
+                    if (y == 0) { intp_fail(m, "integer division by zero"); break; }
+                    if (i->flag1) {
+                        // unsigned: fast signed path when both non-negative
+                        if (x >= 0 && y >= 0) {
+                            if (i->flag2) { vec_set(&v, i->dst, x % y); }
+                            else { vec_set(&v, i->dst, x / y); }
+                        } else {
+                            // exact restoring 64-bit unsigned division
+                            var q: int = 0;
+                            var rem: int = 0;
+                            var bit: int = 63;
+                            while (bit >= 0) {
+                                rem = (rem << 1) | ((x >> bit) & 1);
+                                if (opt_cmp_i(ICMP_GE, rem, y, true) != 0) {
+                                    rem = rem - y;
+                                    q = q | (1 << bit);
+                                }
+                                bit--;
+                            }
+                            if (i->flag2) { vec_set(&v, i->dst, rem); }
+                            else { vec_set(&v, i->dst, q); }
+                        }
+                    } else {
+                        if (x == (1 << 63) && y == -1) { intp_fail(m, "integer overflow in division"); break; }
+                        if (i->flag2) { vec_set(&v, i->dst, x % y); }
+                        else { vec_set(&v, i->dst, x / y); }
+                    }
+                    break;
+                }
+                case INST_FBIN: {
+                    let fx: float = opt_bits_to_f(vec_get(&v, i->a));
+                    let fy: float = opt_bits_to_f(vec_get(&v, i->b));
+                    var fr: float = 0.0;
+                    switch (i->subop) {
+                        case FBIN_ADD: fr = fx + fy; break;
+                        case FBIN_SUB: fr = fx - fy; break;
+                        case FBIN_MUL: fr = fx * fy; break;
+                        default:       fr = fx / fy; break;
+                    }
+                    vec_set(&v, i->dst, opt_f_to_bits(fr));
+                    break;
+                }
+                case INST_ICMP:
+                    vec_set(&v, i->dst, opt_cmp_i(i->subop, vec_get(&v, i->a), vec_get(&v, i->b), i->flag1));
+                    break;
+                case INST_FCMP:
+                    vec_set(&v, i->dst, opt_cmp_f(i->subop, vec_get(&v, i->a), vec_get(&v, i->b)));
+                    break;
+                case INST_UN: {
+                    let x: int = vec_get(&v, i->a);
+                    var r: int = 0;
+                    if (i->subop == IUN_NEG) { r = -x; }
+                    else if (i->subop == IUN_NOT) { if (x == 0) { r = 1; } }
+                    else { r = ~x; }
+                    vec_set(&v, i->dst, r);
+                    break;
+                }
+                case INST_FUN: {
+                    let bx: int = vec_get(&v, i->a);
+                    if (i->subop == FUN_NEG) {
+                        vec_set(&v, i->dst, bx ^ (1 << 63));
+                    } else {
+                        var r: int = 0;
+                        if (!opt_f_nan(bx) && opt_bits_to_f(bx) == 0.0) { r = 1; }
+                        vec_set(&v, i->dst, r);
+                    }
+                    break;
+                }
+                case INST_CAST: {
+                    let x: int = vec_get(&v, i->a);
+                    let ff: bool = ir_kind_is_float(i->kind1);
+                    let tf: bool = ir_kind_is_float(i->kind2);
+                    if (ff && !tf) {
+                        vec_set(&v, i->dst, intp_f64_to_i64(opt_bits_to_f(x)));
+                    } else if (!ff && tf) {
+                        vec_set(&v, i->dst, opt_f_to_bits(to_float(x)));
+                    } else {
+                        vec_set(&v, i->dst, x);
+                    }
+                    break;
+                }
+                case INST_CALL: {
+                    var vals: PtrVec = vec_new(i->args.len);
+                    for (var ak: int = 0; ak < i->args.len; ak++) {
+                        vec_push(&vals, vec_get(&v, vec_get(&i->args, ak)));
+                    }
+                    var rp: int = 0;
+                    if (i->flag2) { rp = base + i->ret_slot; }
+                    let r: int = intp_call(m, i->name, &vals, &i->kinds, i->flag1, i->flag2, rp);
+                    vec_free(&vals);
+                    if (i->has_dst && !m->has_error) { vec_set(&v, i->dst, r); }
+                    break;
+                }
+                case INST_RTCALL: {
+                    var gpr_a: PtrVec = vec_new(i->args.len);
+                    for (var ak: int = 0; ak < i->args.len; ak++) {
+                        vec_push(&gpr_a, vec_get(&v, vec_get(&i->args, ak)));
+                    }
+                    var xv: int = 0;
+                    if (i->flag2) { xv = vec_get(&v, i->a); }
+                    let r: int = intp_rt(m, i->name, &gpr_a, i->flag2, xv);
+                    vec_free(&gpr_a);
+                    if (i->has_dst && !m->has_error) { vec_set(&v, i->dst, r); }
+                    break;
+                }
+                default:
+                    break;
+            }
+            if (m->has_error) { break; }
+        }
+        if (m->has_error) { break; }
+
+        if (blk->term.kind == TERM_GOTO) {
+            bi = blk->term.b1;
+        } else if (blk->term.kind == TERM_BRANCH) {
+            if (intp_truthy(f, blk->term.val, &v)) { bi = blk->term.b1; }
+            else { bi = blk->term.b2; }
+        } else if (blk->term.kind == TERM_RET) {
+            if (blk->term.has_val) {
+                let x: int = vec_get(&v, blk->term.val);
+                if (ir_kind_is_agg(f->ret) && f->has_ret_buf) {
+                    let dst: int = intp_read_u64(m, base + f->ret_buf_disp);
+                    intp_copy(m, dst, x, f->ret_buf_size);
+                    res = dst;
+                } else {
+                    res = x;
+                }
+            }
+            break;
+        } else if (blk->term.kind == TERM_TRAP) {
+            intp_fail(m, "reached an unreachable instruction");
+            break;
+        } else {
+            intp_fail(m, "internal: block has no terminator");
+            break;
+        }
+    }
+
+    vec_free(&v);
+    m->sp = start;
+    m->depth--;
+    return res;
+}
+
+func intp_run(mod: *IrModule, dump: bool, args: *PtrVec, err: *string) -> int {
+    let rdata_base: int = INTP_RDATA_BASE;
+    let data_base: int = intp_align_up(rdata_base + mod->rdata.len + 0x100, 0x1000);
+    if (data_base + mod->data.len >= INTP_STACK_BASE) {
+        *err = "global data does not fit in interpreter address space";
+        return 1;
+    }
+    let cap: int = INTP_HEAP_BASE + 0x10000;
+    let buf: *byte = cast<*byte>(malloc(cap));
+    memset(buf, 0, cap);
+    if (mod->rdata.len > 0) { memcpy(buf + rdata_base, mod->rdata.data, mod->rdata.len); }
+    if (mod->data.len > 0)  { memcpy(buf + data_base, mod->data.data, mod->data.len); }
+
+    var m: IntpMachine = IntpMachine {
+        buf: buf,
+        cap: cap,
+        data_base: data_base,
+        rdata_base: rdata_base,
+        sp: INTP_STACK_BASE,
+        heap: INTP_HEAP_BASE,
+        files: vec_new(8),
+        args: args,
+        arg_ptrs: vec_new(args->len),
+        out_buf: buf_new(256),
+        prog: map_new(mod->fns.len * 2 + 16),
+        depth: 0,
+        has_error: false,
+        error_msg: ""
+    };
+
+    for (var i: int = 0; i < args->len; i++) {
+        let s: string = cast<string>(vec_get(args, i));
+        let p: int = intp_alloc(&m, len(s) + 1);
+        if (len(s) > 0 && intp_check(&m, p, len(s) + 1)) {
+            memcpy(m.buf + p, cast<*byte>(s), len(s));
+            *(m.buf + p + len(s)) = 0;
+        }
+        vec_push(&m.arg_ptrs, p);
+    }
+
+    var a_dump: Arena = arena_new();
+    for (var i: int = 0; i < mod->fns.len; i++) {
+        let f: *IrFunc = cast<*IrFunc>(vec_get(&mod->fns, i));
+        if (dump) {
+            print(ir_func_dump(&a_dump, f));
+        }
+        map_set(&m.prog, f->name, cast<int>(f));
+    }
+
+    var empty_a: PtrVec = vec_new(0);
+    var empty_k: PtrVec = vec_new(0);
+    let code: int = intp_call(&m, "__blumsc_entry", &empty_a, &empty_k, false, false, 0);
+    vec_free(&empty_a);
+    vec_free(&empty_k);
+
+    if (m.out_buf.len > 0) {
+        intp_flush_line(&m);
+    }
+
+    let exit_code: int = (code << 32) >> 32;
+    if (m.has_error) { *err = m.error_msg; }
+
+    arena_free(&a_dump);
+    for (var i: int = 0; i < m.files.len; i++) {
+        let h: *void = cast<*void>(vec_get(&m.files, i));
+        if (h != null) { close(h); }
+    }
+    vec_free(&m.files);
+    vec_free(&m.arg_ptrs);
+    buf_free(&m.out_buf);
+    map_free(&m.prog);
+    free(m.buf);
+
+    if (m.has_error) { return -1; }
+    return exit_code;
+}

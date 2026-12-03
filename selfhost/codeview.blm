@@ -1,0 +1,217 @@
+// CodeView .debug$S builder for Windows COFF objects.
+// Mirrors `src/codeview.rs`.
+
+struct CvProc {
+    name: string;
+    start: int;
+    size: int;
+}
+
+func cv_subsection(out: *ByteBuf, kind: int, payload: *ByteBuf) {
+    buf_push_u32(out, kind);
+    buf_push_u32(out, payload->len);
+    if (payload->len > 0) {
+        buf_push_bytes(out, payload->data, payload->len);
+    }
+    while ((out->len % 4) != 0) {
+        buf_push(out, 0);
+    }
+}
+
+func cv_record(out: *ByteBuf, kind: int, body: *ByteBuf) {
+    buf_push_u16(out, body->len + 2);
+    buf_push_u16(out, kind);
+    if (body->len > 0) {
+        buf_push_bytes(out, body->data, body->len);
+    }
+}
+
+func cv_sort_exports_by_off(arr: *PtrVec) {
+    for (var i: int = 1; i < arr->len; i++) {
+        let kp: int = vec_get(arr, i);
+        let k: *ExportSym = cast<*ExportSym>(kp);
+        var j: int = i - 1;
+        while (j >= 0) {
+            let cur: *ExportSym = cast<*ExportSym>(vec_get(arr, j));
+            if (cur->off <= k->off) { break; }
+            vec_set(arr, j + 1, cast<int>(cur));
+            j--;
+        }
+        vec_set(arr, j + 1, kp);
+    }
+}
+
+func cv_collect_procs(arena: *Arena, exports: *PtrVec, entry: int, text_len: int, out_procs: *PtrVec) {
+    var all: PtrVec = vec_new(exports->len + 1);
+    for (var i: int = 0; i < exports->len; i++) {
+        let e: *ExportSym = cast<*ExportSym>(vec_get(exports, i));
+        if (!e->is_global) {
+            vec_push(&all, cast<int>(e));
+        }
+    }
+    let st: *ExportSym = cast<*ExportSym>(arena_alloc(arena, sizeof(ExportSym)));
+    st->name = "blumsc_start";
+    st->is_global = false;
+    st->off = entry;
+    vec_push(&all, cast<int>(st));
+
+    cv_sort_exports_by_off(&all);
+
+    var has_prev: bool = false;
+    var prev_start: int = 0;
+    for (var i: int = 0; i < all.len; i++) {
+        let cur: *ExportSym = cast<*ExportSym>(vec_get(&all, i));
+        if (has_prev && prev_start == cur->off) {
+            continue;
+        }
+        has_prev = true;
+        prev_start = cur->off;
+        var next_start: int = text_len;
+        if (i + 1 < all.len) {
+            let nxt: *ExportSym = cast<*ExportSym>(vec_get(&all, i + 1));
+            next_start = nxt->off;
+        }
+        var sz: int = next_start - cur->off;
+        if (sz < 0) { sz = 0; }
+        let p: *CvProc = cast<*CvProc>(arena_alloc(arena, sizeof(CvProc)));
+        p->name = cur->name;
+        p->start = cur->off;
+        p->size = sz;
+        vec_push(out_procs, cast<int>(p));
+    }
+    vec_free(&all);
+}
+
+func cv_sort_lines_by_off(arr: *PtrVec) {
+    for (var i: int = 1; i < arr->len; i++) {
+        let kp: int = vec_get(arr, i);
+        let k: *LineRec = cast<*LineRec>(kp);
+        var j: int = i - 1;
+        while (j >= 0) {
+            let cur: *LineRec = cast<*LineRec>(vec_get(arr, j));
+            if (cur->off <= k->off) { break; }
+            vec_set(arr, j + 1, cast<int>(cur));
+            j--;
+        }
+        vec_set(arr, j + 1, kp);
+    }
+}
+
+func cv_build(
+    arena: *Arena,
+    exports: *PtrVec,
+    entry: int,
+    lines: *PtrVec,
+    source: string,
+    text_len: int
+) -> ByteBuf {
+    var procs: PtrVec = vec_new(exports->len + 1);
+    cv_collect_procs(arena, exports, entry, text_len, &procs);
+
+    var out: ByteBuf = buf_new(512);
+    buf_push_u32(&out, 4); // CV_SIGNATURE_C13
+
+    var strings: ByteBuf = buf_new(len(source) + 2);
+    if (len(source) > 0) { buf_push_bytes(&strings, cast<*byte>(source), len(source)); }
+    buf_push(&strings, 0);
+    cv_subsection(&out, 0xF3, &strings); // DEBUG_S_STRINGTABLE
+    buf_free(&strings);
+
+    var checksums: ByteBuf = buf_new(8);
+    buf_push_zeros(&checksums, 6);
+    cv_subsection(&out, 0xF4, &checksums); // DEBUG_S_FILECHKSMS
+    buf_free(&checksums);
+
+    var sym: ByteBuf = buf_new(512);
+    var body: ByteBuf = buf_new(128);
+    buf_push_u32(&body, 0);
+    if (len(source) > 0) { buf_push_bytes(&body, cast<*byte>(source), len(source)); }
+    buf_push(&body, 0);
+    cv_record(&sym, 0x1101, &body); // S_OBJNAME
+
+    body.len = 0;
+    buf_push_u32(&body, 1);    // CV_CFL_CXX
+    buf_push_u16(&body, 0xD0); // CV_CFL_X64
+    for (var i: int = 0; i < 8; i++) {
+        buf_push_u16(&body, 0);
+    }
+    let prod: string = "blumsc 1.1.0";
+    buf_push_bytes(&body, cast<*byte>(prod), len(prod));
+    buf_push(&body, 0);
+    cv_record(&sym, 0x113C, &body); // S_COMPILE3
+
+    var empty_body: ByteBuf = buf_new(4);
+    for (var i: int = 0; i < procs.len; i++) {
+        let p: *CvProc = cast<*CvProc>(vec_get(&procs, i));
+        let gp_start: int = sym.len;
+        body.len = 0;
+        buf_push_u32(&body, 0);
+        buf_push_u32(&body, gp_start + 4 + 35 + len(p->name) + 1);
+        buf_push_u32(&body, 0);
+        buf_push_u32(&body, p->size);
+        buf_push_u32(&body, 0);
+        buf_push_u32(&body, p->size);
+        buf_push_u32(&body, 0);
+        buf_push_u32(&body, p->start);
+        buf_push_u16(&body, 1);
+        buf_push(&body, 0);
+        if (len(p->name) > 0) { buf_push_bytes(&body, cast<*byte>(p->name), len(p->name)); }
+        buf_push(&body, 0);
+        cv_record(&sym, 0x1110, &body); // S_GPROC32
+        cv_record(&sym, 0x0006, &empty_body); // S_END
+    }
+    cv_subsection(&out, 0xF1, &sym); // DEBUG_S_SYMBOLS
+    buf_free(&body);
+    buf_free(&empty_body);
+    buf_free(&sym);
+
+    var line_payload: ByteBuf = buf_new(lines->len * 8 + 64);
+    for (var i: int = 0; i < procs.len; i++) {
+        let p: *CvProc = cast<*CvProc>(vec_get(&procs, i));
+        var marks: PtrVec = vec_new(16);
+        for (var j: int = 0; j < lines->len; j++) {
+            let r: *LineRec = cast<*LineRec>(vec_get(lines, j));
+            if (r->off >= p->start && r->off < p->start + p->size) {
+                vec_push(&marks, cast<int>(r));
+            }
+        }
+        if (marks.len == 0) {
+            vec_free(&marks);
+            continue;
+        }
+        cv_sort_lines_by_off(&marks);
+        var dedup: PtrVec = vec_new(marks.len);
+        var has_po: bool = false;
+        var po: int = 0;
+        for (var j: int = 0; j < marks.len; j++) {
+            let r: *LineRec = cast<*LineRec>(vec_get(&marks, j));
+            if (!has_po || r->off != po) {
+                vec_push(&dedup, cast<int>(r));
+                has_po = true;
+                po = r->off;
+            }
+        }
+        vec_free(&marks);
+
+        buf_push_u32(&line_payload, p->start);
+        buf_push_u16(&line_payload, 1);
+        buf_push_u16(&line_payload, 0);
+        buf_push_u32(&line_payload, p->size);
+
+        buf_push_u32(&line_payload, 0);
+        buf_push_u32(&line_payload, dedup.len);
+        buf_push_u32(&line_payload, 12 + 8 * dedup.len);
+        for (var j: int = 0; j < dedup.len; j++) {
+            let r: *LineRec = cast<*LineRec>(vec_get(&dedup, j));
+            buf_push_u32(&line_payload, r->off - p->start);
+            buf_push_u32(&line_payload, r->line | 0x80000000);
+        }
+        vec_free(&dedup);
+    }
+    if (line_payload.len > 0) {
+        cv_subsection(&out, 0xF2, &line_payload); // DEBUG_S_LINES
+    }
+    buf_free(&line_payload);
+    vec_free(&procs);
+    return out;
+}

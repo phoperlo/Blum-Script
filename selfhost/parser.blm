@@ -1,0 +1,1119 @@
+// Recursive-descent parser for BlumScript.  Mirrors `src/parser.rs`.
+
+struct ScopeNode {
+    bindings: StrMap;
+    prev: *ScopeNode;
+}
+
+struct Parser {
+    arena: *Arena;
+    ts: *TokenStream;
+    pos: int;
+    consts: StrMap;
+    enum_types: StrMap;
+    scope: *ScopeNode;
+    has_error: bool;
+    error_msg: string;
+    error_line: int;
+}
+
+func parser_new(a: *Arena, ts: *TokenStream) -> Parser {
+    let root: *ScopeNode = cast<*ScopeNode>(arena_alloc(a, sizeof(ScopeNode)));
+    root->bindings = map_new(32);
+    root->prev = null;
+    return Parser {
+        arena: a,
+        ts: ts,
+        pos: 0,
+        consts: map_new(64),
+        enum_types: map_new(32),
+        scope: root,
+        has_error: false,
+        error_msg: "",
+        error_line: 0
+    };
+}
+
+func p_push_scope(p: *Parser) {
+    let s: *ScopeNode = cast<*ScopeNode>(arena_alloc(p->arena, sizeof(ScopeNode)));
+    s->bindings = map_new(16);
+    s->prev = p->scope;
+    p->scope = s;
+}
+
+func p_pop_scope(p: *Parser) {
+    if (p->scope->prev != null) {
+        free(p->scope->bindings.entries);
+        p->scope = p->scope->prev;
+    }
+}
+
+func p_declare(p: *Parser, name: string, is_let: bool) {
+    var v: int = 0;
+    if (is_let) { v = 1; }
+    map_set(&p->scope->bindings, name, v);
+}
+
+func p_is_let(p: *Parser, name: string) -> bool {
+    var cur: *ScopeNode = p->scope;
+    while (cur != null) {
+        var v: int = 0;
+        if (map_get(&cur->bindings, name, &v)) {
+            return v != 0;
+        }
+        cur = cur->prev;
+    }
+    return false;
+}
+
+func p_fail(p: *Parser, msg: string) {
+    if (!p->has_error) {
+        p->has_error = true;
+        p->error_msg = msg;
+        p->error_line = (p->ts->items + p->pos)->line;
+    }
+}
+
+func p_check_mutable(p: *Parser, name: string) -> bool {
+    if (p_is_let(p, name)) {
+        p_fail(p, str_concat(p->arena, "cannot assign to immutable binding: ", name));
+        return false;
+    }
+    return true;
+}
+
+func p_peek(p: *Parser) -> *Token {
+    return p->ts->items + p->pos;
+}
+
+func p_peek_at(p: *Parser, off: int) -> *Token {
+    var idx: int = p->pos + off;
+    if (idx >= p->ts->len) { idx = p->ts->len - 1; }
+    return p->ts->items + idx;
+}
+
+func p_advance(p: *Parser) -> *Token {
+    let t: *Token = p->ts->items + p->pos;
+    if (p->pos < p->ts->len - 1) {
+        p->pos++;
+    }
+    return t;
+}
+
+func p_eat(p: *Parser, kind: int) -> bool {
+    if (p_peek(p)->kind == kind) {
+        p_advance(p);
+        return true;
+    }
+    return false;
+}
+
+func p_expect(p: *Parser, kind: int) -> bool {
+    if (p_peek(p)->kind == kind) {
+        p_advance(p);
+        return true;
+    }
+    p_fail(p, str_concat(p->arena, "unexpected token, expected ", tok_kind_name(kind)));
+    return false;
+}
+
+func p_expect_ident(p: *Parser) -> string {
+    let t: *Token = p_advance(p);
+    if (t->kind == TOK_IDENT) {
+        return t->str_val;
+    }
+    p_fail(p, str_concat(p->arena, "expected identifier, got ", tok_kind_name(t->kind)));
+    return "";
+}
+
+func is_primitive_type_name(name: string) -> bool {
+    return str_eq(name, "int") || str_eq(name, "uint") || str_eq(name, "float") ||
+           str_eq(name, "double") || str_eq(name, "bool") || str_eq(name, "char") ||
+           str_eq(name, "byte") || str_eq(name, "void") || str_eq(name, "string");
+}
+
+func parse_type(p: *Parser) -> *TypeInfo {
+    if (p_eat(p, TOK_STAR)) {
+        let inner: *TypeInfo = parse_type(p);
+        if (p->has_error) { return null; }
+        return ty_ptr(p->arena, inner);
+    }
+    let t: *Token = p_advance(p);
+    if (t->kind != TOK_IDENT) {
+        p_fail(p, "expected type name");
+        return null;
+    }
+    let name: string = t->str_val;
+    var ty: *TypeInfo = null;
+    if (map_has(&p->enum_types, name)) {
+        ty = ty_prim(p->arena, TY_INT);
+    } else if (str_eq(name, "int")) {
+        ty = ty_prim(p->arena, TY_INT);
+    } else if (str_eq(name, "uint")) {
+        ty = ty_prim(p->arena, TY_UINT);
+    } else if (str_eq(name, "float") || str_eq(name, "double")) {
+        ty = ty_prim(p->arena, TY_FLOAT);
+    } else if (str_eq(name, "bool")) {
+        ty = ty_prim(p->arena, TY_BOOL);
+    } else if (str_eq(name, "char")) {
+        ty = ty_prim(p->arena, TY_CHAR);
+    } else if (str_eq(name, "byte")) {
+        ty = ty_prim(p->arena, TY_BYTE);
+    } else if (str_eq(name, "void")) {
+        ty = ty_prim(p->arena, TY_VOID);
+    } else if (str_eq(name, "string")) {
+        ty = ty_prim(p->arena, TY_STRING);
+    } else {
+        ty = ty_named(p->arena, name);
+    }
+
+    if (p_eat(p, TOK_LBRACKET)) {
+        let sz: *Token = p_peek(p);
+        if (sz->kind != TOK_INT) {
+            p_fail(p, "array size must be an integer literal");
+            return null;
+        }
+        let n: int = sz->int_val;
+        p_advance(p);
+        if (!p_expect(p, TOK_RBRACKET)) { return null; }
+        ty = ty_array(p->arena, ty, n);
+    }
+    return ty;
+}
+
+func eval_const_expr(p: *Parser, e: *ExprNode) -> int {
+    if (p->has_error || e == null) { return 0; }
+    switch (e->kind) {
+        case EX_INT:  return e->int_val;
+        case EX_CHAR: return e->int_val;
+        case EX_BOOL: return e->int_val;
+        case EX_IDENT: {
+            var v: int = 0;
+            if (!map_get(&p->consts, e->str_val, &v)) {
+                p_fail(p, str_concat(p->arena, "not an enum constant: ", e->str_val));
+                return 0;
+            }
+            return v;
+        }
+        case EX_UNARY: {
+            let x: int = eval_const_expr(p, e->left);
+            if (e->op == UOP_NEG) { return -x; }
+            if (e->op == UOP_BIT_NOT) { return ~x; }
+            p_fail(p, "unsupported unary operator in enum constant");
+            return 0;
+        }
+        case EX_BINARY: {
+            let a: int = eval_const_expr(p, e->left);
+            let b: int = eval_const_expr(p, e->right);
+            if (p->has_error) { return 0; }
+            switch (e->op) {
+                case OP_ADD: return a + b;
+                case OP_SUB: return a - b;
+                case OP_MUL: return a * b;
+                case OP_DIV:
+                    if (b == 0) { p_fail(p, "division by zero in enum constant"); return 0; }
+                    return a / b;
+                case OP_MOD:
+                    if (b == 0) { p_fail(p, "division by zero in enum constant"); return 0; }
+                    return a % b;
+                case OP_BIT_AND: return a & b;
+                case OP_BIT_OR:  return a | b;
+                case OP_BIT_XOR: return a ^ b;
+                case OP_SHL:     return a << b;
+                case OP_SHR:     return a >> b;
+                default:
+                    p_fail(p, "unsupported operator in enum constant");
+                    return 0;
+            }
+        }
+        default:
+            p_fail(p, "enum value must be a constant integer expression");
+            return 0;
+    }
+}
+
+func parse_primary(p: *Parser) -> *ExprNode {
+    let t: *Token = p_advance(p);
+    switch (t->kind) {
+        case TOK_INT: {
+            let e: *ExprNode = mk_expr(p->arena, EX_INT);
+            e->int_val = t->int_val;
+            return e;
+        }
+        case TOK_FLOAT: {
+            let e: *ExprNode = mk_expr(p->arena, EX_FLOAT);
+            e->float_bits = t->float_bits;
+            e->str_val = t->str_val;
+            return e;
+        }
+        case TOK_STR: {
+            let e: *ExprNode = mk_expr(p->arena, EX_STR);
+            e->str_val = t->str_val;
+            e->int_val = t->int_val;
+            return e;
+        }
+        case TOK_CHAR: {
+            let e: *ExprNode = mk_expr(p->arena, EX_CHAR);
+            e->int_val = t->char_val;
+            return e;
+        }
+        case TOK_TRUE: {
+            let e: *ExprNode = mk_expr(p->arena, EX_BOOL);
+            e->int_val = 1;
+            return e;
+        }
+        case TOK_FALSE: {
+            let e: *ExprNode = mk_expr(p->arena, EX_BOOL);
+            e->int_val = 0;
+            return e;
+        }
+        case TOK_NULL:
+            return mk_expr(p->arena, EX_NULL);
+        case TOK_IDENT: {
+            var cv: int = 0;
+            if (map_get(&p->consts, t->str_val, &cv)) {
+                let e: *ExprNode = mk_expr(p->arena, EX_INT);
+                e->int_val = cv;
+                return e;
+            }
+            let e: *ExprNode = mk_expr(p->arena, EX_IDENT);
+            e->str_val = t->str_val;
+            return e;
+        }
+        case TOK_LBRACKET: {
+            let e: *ExprNode = mk_expr(p->arena, EX_ARRAY_LIT);
+            e->list = vec_new(8);
+            if (p_peek(p)->kind != TOK_RBRACKET) {
+                while (!p->has_error) {
+                    if (p_peek(p)->kind == TOK_RBRACKET) { break; }
+                    let elem: *ExprNode = parse_expr(p);
+                    if (p->has_error) { return null; }
+                    vec_push(&e->list, cast<int>(elem));
+                    if (p_eat(p, TOK_COMMA)) { continue; }
+                    break;
+                }
+            }
+            if (!p_expect(p, TOK_RBRACKET)) { return null; }
+            return e;
+        }
+        case TOK_LPAREN: {
+            let e: *ExprNode = parse_expr(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_RPAREN)) { return null; }
+            return e;
+        }
+        case TOK_CAST: {
+            if (!p_expect(p, TOK_LT)) { return null; }
+            let ty: *TypeInfo = parse_type(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_GT)) { return null; }
+            if (!p_expect(p, TOK_LPAREN)) { return null; }
+            let inner: *ExprNode = parse_expr(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_RPAREN)) { return null; }
+            let e: *ExprNode = mk_expr(p->arena, EX_CAST);
+            e->ty = ty;
+            e->left = inner;
+            return e;
+        }
+        case TOK_SIZEOF: {
+            if (!p_expect(p, TOK_LPAREN)) { return null; }
+            var is_type: bool = false;
+            let pk: *Token = p_peek(p);
+            if (pk->kind == TOK_IDENT && is_primitive_type_name(pk->str_val)) {
+                is_type = true;
+            } else if (pk->kind == TOK_STAR) {
+                let p1: *Token = p_peek_at(p, 1);
+                if (p1->kind == TOK_IDENT && is_primitive_type_name(p1->str_val)) {
+                    is_type = true;
+                }
+            }
+            var e: *ExprNode = null;
+            if (is_type) {
+                let ty: *TypeInfo = parse_type(p);
+                if (p->has_error) { return null; }
+                e = mk_expr(p->arena, EX_SIZEOF);
+                e->ty = ty;
+            } else {
+                let inner: *ExprNode = parse_expr(p);
+                if (p->has_error) { return null; }
+                e = mk_expr(p->arena, EX_SIZEOF_EXPR);
+                e->left = inner;
+            }
+            if (!p_expect(p, TOK_RPAREN)) { return null; }
+            return e;
+        }
+        default:
+            p_fail(p, str_concat(p->arena, "unexpected token in expression: ", tok_kind_name(t->kind)));
+            return null;
+    }
+}
+
+func parse_postfix(p: *Parser) -> *ExprNode {
+    var e: *ExprNode = parse_primary(p);
+    if (p->has_error) { return null; }
+    while (!p->has_error) {
+        let k: int = p_peek(p)->kind;
+        if (k == TOK_LPAREN) {
+            if (e->kind != EX_IDENT) {
+                p_fail(p, "only named functions can be called");
+                return null;
+            }
+            p_advance(p);
+            let call: *ExprNode = mk_expr(p->arena, EX_CALL);
+            call->str_val = e->str_val;
+            call->list = vec_new(8);
+            if (p_peek(p)->kind != TOK_RPAREN) {
+                while (!p->has_error) {
+                    let arg: *ExprNode = parse_expr(p);
+                    if (p->has_error) { return null; }
+                    vec_push(&call->list, cast<int>(arg));
+                    if (p_eat(p, TOK_COMMA)) { continue; }
+                    break;
+                }
+            }
+            if (!p_expect(p, TOK_RPAREN)) { return null; }
+            e = call;
+        } else if (k == TOK_LBRACE && e->kind == EX_IDENT) {
+            p_advance(p);
+            let sl: *ExprNode = mk_expr(p->arena, EX_STRUCT_LIT);
+            sl->str_val = e->str_val;
+            sl->names = vec_new(8);
+            sl->list = vec_new(8);
+            if (p_peek(p)->kind != TOK_RBRACE) {
+                while (!p->has_error) {
+                    if (p_peek(p)->kind == TOK_RBRACE) { break; }
+                    let fname: string = p_expect_ident(p);
+                    if (p->has_error) { return null; }
+                    if (!p_expect(p, TOK_COLON)) { return null; }
+                    let fval: *ExprNode = parse_expr(p);
+                    if (p->has_error) { return null; }
+                    vec_push(&sl->names, cast<int>(fname));
+                    vec_push(&sl->list, cast<int>(fval));
+                    if (p_eat(p, TOK_COMMA)) { continue; }
+                    break;
+                }
+            }
+            if (!p_expect(p, TOK_RBRACE)) { return null; }
+            e = sl;
+        } else if (k == TOK_LBRACKET) {
+            p_advance(p);
+            let idx: *ExprNode = parse_expr(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_RBRACKET)) { return null; }
+            let ix: *ExprNode = mk_expr(p->arena, EX_INDEX);
+            ix->left = e;
+            ix->right = idx;
+            e = ix;
+        } else if (k == TOK_DOT) {
+            p_advance(p);
+            let field: string = p_expect_ident(p);
+            if (p->has_error) { return null; }
+            let m: *ExprNode = mk_expr(p->arena, EX_MEMBER);
+            m->left = e;
+            m->str_val = field;
+            e = m;
+        } else if (k == TOK_ARROW) {
+            p_advance(p);
+            let field: string = p_expect_ident(p);
+            if (p->has_error) { return null; }
+            let m: *ExprNode = mk_expr(p->arena, EX_ARROW);
+            m->left = e;
+            m->str_val = field;
+            e = m;
+        } else if (k == TOK_PLUS_PLUS) {
+            if (e->kind == EX_IDENT) {
+                if (!p_check_mutable(p, e->str_val)) { return null; }
+            }
+            p_advance(p);
+            let id: *ExprNode = mk_expr(p->arena, EX_INC_DEC);
+            id->left = e;
+            id->int_val = 1;
+            id->postfix = true;
+            e = id;
+        } else if (k == TOK_MINUS_MINUS) {
+            if (e->kind == EX_IDENT) {
+                if (!p_check_mutable(p, e->str_val)) { return null; }
+            }
+            p_advance(p);
+            let id: *ExprNode = mk_expr(p->arena, EX_INC_DEC);
+            id->left = e;
+            id->int_val = -1;
+            id->postfix = true;
+            e = id;
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+func parse_unary(p: *Parser) -> *ExprNode {
+    let k: int = p_peek(p)->kind;
+    if (k == TOK_PLUS_PLUS) {
+        p_advance(p);
+        let inner: *ExprNode = parse_unary(p);
+        if (p->has_error) { return null; }
+        if (inner->kind == EX_IDENT) {
+            if (!p_check_mutable(p, inner->str_val)) { return null; }
+        }
+        let e: *ExprNode = mk_expr(p->arena, EX_INC_DEC);
+        e->left = inner;
+        e->int_val = 1;
+        e->postfix = false;
+        return e;
+    }
+    if (k == TOK_MINUS_MINUS) {
+        p_advance(p);
+        let inner: *ExprNode = parse_unary(p);
+        if (p->has_error) { return null; }
+        if (inner->kind == EX_IDENT) {
+            if (!p_check_mutable(p, inner->str_val)) { return null; }
+        }
+        let e: *ExprNode = mk_expr(p->arena, EX_INC_DEC);
+        e->left = inner;
+        e->int_val = -1;
+        e->postfix = false;
+        return e;
+    }
+    var uop: int = 0;
+    if (k == TOK_MINUS) { uop = UOP_NEG; }
+    else if (k == TOK_NOT) { uop = UOP_NOT; }
+    else if (k == TOK_TILDE) { uop = UOP_BIT_NOT; }
+    else if (k == TOK_STAR) { uop = UOP_DEREF; }
+    else if (k == TOK_AMP) { uop = UOP_ADDR_OF; }
+    if (uop != 0) {
+        p_advance(p);
+        let inner: *ExprNode = parse_unary(p);
+        if (p->has_error) { return null; }
+        let e: *ExprNode = mk_expr(p->arena, EX_UNARY);
+        e->op = uop;
+        e->left = inner;
+        return e;
+    }
+    return parse_postfix(p);
+}
+
+func parse_multiplicative(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_unary(p);
+    while (!p->has_error) {
+        let k: int = p_peek(p)->kind;
+        var op: int = 0;
+        if (k == TOK_STAR) { op = OP_MUL; }
+        else if (k == TOK_SLASH) { op = OP_DIV; }
+        else if (k == TOK_PERCENT) { op = OP_MOD; }
+        else { break; }
+        p_advance(p);
+        let right: *ExprNode = parse_unary(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = op;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_additive(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_multiplicative(p);
+    while (!p->has_error) {
+        let k: int = p_peek(p)->kind;
+        var op: int = 0;
+        if (k == TOK_PLUS) { op = OP_ADD; }
+        else if (k == TOK_MINUS) { op = OP_SUB; }
+        else { break; }
+        p_advance(p);
+        let right: *ExprNode = parse_multiplicative(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = op;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_shift(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_additive(p);
+    while (!p->has_error) {
+        let k: int = p_peek(p)->kind;
+        var op: int = 0;
+        if (k == TOK_SHL) { op = OP_SHL; }
+        else if (k == TOK_SHR) { op = OP_SHR; }
+        else { break; }
+        p_advance(p);
+        let right: *ExprNode = parse_additive(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = op;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_relational(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_shift(p);
+    while (!p->has_error) {
+        let k: int = p_peek(p)->kind;
+        var op: int = 0;
+        if (k == TOK_LT) { op = OP_LT; }
+        else if (k == TOK_GT) { op = OP_GT; }
+        else if (k == TOK_LE) { op = OP_LE; }
+        else if (k == TOK_GE) { op = OP_GE; }
+        else { break; }
+        p_advance(p);
+        let right: *ExprNode = parse_shift(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = op;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_equality(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_relational(p);
+    while (!p->has_error) {
+        let k: int = p_peek(p)->kind;
+        var op: int = 0;
+        if (k == TOK_EQ_EQ) { op = OP_EQ; }
+        else if (k == TOK_NOT_EQ) { op = OP_NE; }
+        else { break; }
+        p_advance(p);
+        let right: *ExprNode = parse_relational(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = op;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_bitand(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_equality(p);
+    while (!p->has_error && p_eat(p, TOK_AMP)) {
+        let right: *ExprNode = parse_equality(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = OP_BIT_AND;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_bitxor(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_bitand(p);
+    while (!p->has_error && p_eat(p, TOK_CARET)) {
+        let right: *ExprNode = parse_bitand(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = OP_BIT_XOR;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_bitor(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_bitxor(p);
+    while (!p->has_error && p_eat(p, TOK_PIPE)) {
+        let right: *ExprNode = parse_bitxor(p);
+        let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+        b->op = OP_BIT_OR;
+        b->left = left;
+        b->right = right;
+        left = b;
+    }
+    return left;
+}
+
+func parse_and(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_bitor(p);
+    while (!p->has_error) {
+        if (p_eat(p, TOK_AND) || p_eat(p, TOK_AMP_AMP)) {
+            let right: *ExprNode = parse_bitor(p);
+            let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+            b->op = OP_AND;
+            b->left = left;
+            b->right = right;
+            left = b;
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+func parse_or(p: *Parser) -> *ExprNode {
+    var left: *ExprNode = parse_and(p);
+    while (!p->has_error) {
+        if (p_eat(p, TOK_OR) || p_eat(p, TOK_PIPE_PIPE)) {
+            let right: *ExprNode = parse_and(p);
+            let b: *ExprNode = mk_expr(p->arena, EX_BINARY);
+            b->op = OP_OR;
+            b->left = left;
+            b->right = right;
+            left = b;
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+func parse_assignment(p: *Parser) -> *ExprNode {
+    let lhs: *ExprNode = parse_or(p);
+    if (p->has_error) { return null; }
+    if (p_eat(p, TOK_ASSIGN)) {
+        let rhs: *ExprNode = parse_assignment(p);
+        if (p->has_error) { return null; }
+        if (lhs->kind == EX_IDENT) {
+            if (!p_check_mutable(p, lhs->str_val)) { return null; }
+            let e: *ExprNode = mk_expr(p->arena, EX_ASSIGN);
+            e->str_val = lhs->str_val;
+            e->left = rhs;
+            return e;
+        }
+        let e: *ExprNode = mk_expr(p->arena, EX_ASSIGN_LVALUE);
+        e->left = lhs;
+        e->right = rhs;
+        return e;
+    }
+    let k: int = p_peek(p)->kind;
+    var op: int = 0;
+    if (k == TOK_PLUS_ASSIGN) { op = OP_ADD; }
+    else if (k == TOK_MINUS_ASSIGN) { op = OP_SUB; }
+    else if (k == TOK_STAR_ASSIGN) { op = OP_MUL; }
+    else if (k == TOK_SLASH_ASSIGN) { op = OP_DIV; }
+    else if (k == TOK_PERCENT_ASSIGN) { op = OP_MOD; }
+    else if (k == TOK_AMP_ASSIGN) { op = OP_BIT_AND; }
+    else if (k == TOK_PIPE_ASSIGN) { op = OP_BIT_OR; }
+    else if (k == TOK_CARET_ASSIGN) { op = OP_BIT_XOR; }
+    else if (k == TOK_SHL_ASSIGN) { op = OP_SHL; }
+    else if (k == TOK_SHR_ASSIGN) { op = OP_SHR; }
+    if (op != 0) {
+        if (lhs->kind == EX_IDENT) {
+            if (!p_check_mutable(p, lhs->str_val)) { return null; }
+        }
+        p_advance(p);
+        let rhs: *ExprNode = parse_assignment(p);
+        if (p->has_error) { return null; }
+        let e: *ExprNode = mk_expr(p->arena, EX_ASSIGN_OP);
+        e->op = op;
+        e->left = lhs;
+        e->right = rhs;
+        return e;
+    }
+    return lhs;
+}
+
+func parse_expr(p: *Parser) -> *ExprNode {
+    return parse_assignment(p);
+}
+
+func parse_block(p: *Parser) -> PtrVec {
+    var stmts: PtrVec = vec_new(16);
+    if (!p_expect(p, TOK_LBRACE)) { return stmts; }
+    p_push_scope(p);
+    while (!p->has_error && p_peek(p)->kind != TOK_RBRACE && p_peek(p)->kind != TOK_EOF) {
+        let ln: int = p_peek(p)->line;
+        if (ln != 0) {
+            let ls: *StmtNode = mk_stmt(p->arena, ST_LINE);
+            ls->line = ln;
+            vec_push(&stmts, cast<int>(ls));
+        }
+        let st: *StmtNode = parse_stmt(p);
+        if (p->has_error) { break; }
+        vec_push(&stmts, cast<int>(st));
+    }
+    p_expect(p, TOK_RBRACE);
+    p_pop_scope(p);
+    return stmts;
+}
+
+func parse_var_decl(p: *Parser) -> *StmtNode {
+    let is_let: bool = p_peek(p)->kind == TOK_LET;
+    p_advance(p);
+    let name: string = p_expect_ident(p);
+    if (p->has_error) { return null; }
+    var ty: *TypeInfo = null;
+    if (p_eat(p, TOK_COLON)) {
+        ty = parse_type(p);
+        if (p->has_error) { return null; }
+    }
+    var init: *ExprNode = null;
+    if (p_eat(p, TOK_ASSIGN)) {
+        init = parse_expr(p);
+        if (p->has_error) { return null; }
+    } else {
+        init = mk_expr(p->arena, EX_INT);
+        init->int_val = 0;
+    }
+    if (!p_expect(p, TOK_SEMI)) { return null; }
+    p_declare(p, name, is_let);
+    var kind: int = ST_VAR;
+    if (is_let) { kind = ST_LET; }
+    let s: *StmtNode = mk_stmt(p->arena, kind);
+    s->name = name;
+    s->ty = ty;
+    s->expr = init;
+    return s;
+}
+
+func parse_func_decl(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_FUNC);
+    let name: string = p_expect_ident(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_LPAREN)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_FUNC);
+    s->name = name;
+    s->params = vec_new(8);
+    s->param_types = vec_new(8);
+    s->variadic = false;
+    if (p_peek(p)->kind != TOK_RPAREN) {
+        while (!p->has_error) {
+            if (p_peek(p)->kind == TOK_DOT) {
+                p_advance(p);
+                p_expect(p, TOK_DOT);
+                p_expect(p, TOK_DOT);
+                s->variadic = true;
+                break;
+            }
+            let pname: string = p_expect_ident(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_COLON)) { return null; }
+            let pty: *TypeInfo = parse_type(p);
+            if (p->has_error) { return null; }
+            vec_push(&s->params, cast<int>(pname));
+            vec_push(&s->param_types, cast<int>(pty));
+            if (p_eat(p, TOK_COMMA)) { continue; }
+            break;
+        }
+    }
+    if (!p_expect(p, TOK_RPAREN)) { return null; }
+    if (p_eat(p, TOK_ARROW)) {
+        s->ty = parse_type(p);
+        if (p->has_error) { return null; }
+    } else {
+        s->ty = ty_prim(p->arena, TY_VOID);
+    }
+    s->body = parse_block(p);
+    return s;
+}
+
+func parse_struct_decl(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_STRUCT);
+    let name: string = p_expect_ident(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_LBRACE)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_STRUCT);
+    s->name = name;
+    s->params = vec_new(8);
+    s->param_types = vec_new(8);
+    while (!p->has_error && p_peek(p)->kind != TOK_RBRACE && p_peek(p)->kind != TOK_EOF) {
+        let fn_: string = p_expect_ident(p);
+        if (p->has_error) { return null; }
+        if (!p_expect(p, TOK_COLON)) { return null; }
+        let ft: *TypeInfo = parse_type(p);
+        if (p->has_error) { return null; }
+        if (!p_expect(p, TOK_SEMI)) { return null; }
+        vec_push(&s->params, cast<int>(fn_));
+        vec_push(&s->param_types, cast<int>(ft));
+    }
+    if (!p_expect(p, TOK_RBRACE)) { return null; }
+    p_eat(p, TOK_SEMI);
+    return s;
+}
+
+func parse_enum_decl(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_ENUM);
+    let name: string = p_expect_ident(p);
+    if (p->has_error) { return null; }
+    map_set(&p->enum_types, name, 1);
+    if (!p_expect(p, TOK_LBRACE)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_ENUM);
+    s->name = name;
+    s->params = vec_new(8);
+    s->enum_vals = vec_new(8);
+    var next: int = 0;
+    while (!p->has_error && p_peek(p)->kind != TOK_RBRACE && p_peek(p)->kind != TOK_EOF) {
+        let cname: string = p_expect_ident(p);
+        if (p->has_error) { return null; }
+        var val: int = next;
+        if (p_eat(p, TOK_ASSIGN)) {
+            let e: *ExprNode = parse_expr(p);
+            if (p->has_error) { return null; }
+            val = eval_const_expr(p, e);
+            if (p->has_error) { return null; }
+        }
+        map_set(&p->consts, cname, val);
+        vec_push(&s->params, cast<int>(cname));
+        vec_push(&s->enum_vals, val);
+        next = val + 1;
+        if (p_eat(p, TOK_COMMA)) { continue; }
+        break;
+    }
+    if (!p_expect(p, TOK_RBRACE)) { return null; }
+    p_eat(p, TOK_SEMI);
+    return s;
+}
+
+func parse_if(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_IF);
+    if (!p_expect(p, TOK_LPAREN)) { return null; }
+    let cond: *ExprNode = parse_expr(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_RPAREN)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_IF);
+    s->expr = cond;
+    s->body = parse_block(p);
+    if (p->has_error) { return null; }
+    if (p_eat(p, TOK_ELSE)) {
+        if (p_peek(p)->kind == TOK_IF) {
+            s->else_body = vec_new(2);
+            let nested: *StmtNode = parse_stmt(p);
+            if (p->has_error) { return null; }
+            vec_push(&s->else_body, cast<int>(nested));
+        } else {
+            s->else_body = parse_block(p);
+        }
+    } else {
+        s->else_body = vec_new(1);
+    }
+    return s;
+}
+
+func parse_while(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_WHILE);
+    if (!p_expect(p, TOK_LPAREN)) { return null; }
+    let cond: *ExprNode = parse_expr(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_RPAREN)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_WHILE);
+    s->expr = cond;
+    s->body = parse_block(p);
+    return s;
+}
+
+func parse_do_while(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_DO);
+    let s: *StmtNode = mk_stmt(p->arena, ST_DO_WHILE);
+    s->body = parse_block(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_WHILE)) { return null; }
+    if (!p_expect(p, TOK_LPAREN)) { return null; }
+    s->expr = parse_expr(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_RPAREN)) { return null; }
+    p_expect(p, TOK_SEMI);
+    return s;
+}
+
+func parse_switch(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_SWITCH);
+    if (!p_expect(p, TOK_LPAREN)) { return null; }
+    let subj: *ExprNode = parse_expr(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_RPAREN)) { return null; }
+    if (!p_expect(p, TOK_LBRACE)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_SWITCH);
+    s->expr = subj;
+    s->cases = vec_new(8);
+    var seen_default: bool = false;
+    while (!p->has_error && p_peek(p)->kind != TOK_RBRACE && p_peek(p)->kind != TOK_EOF) {
+        let sc: *SwitchCaseNode = cast<*SwitchCaseNode>(arena_alloc(p->arena, sizeof(SwitchCaseNode)));
+        if (p_eat(p, TOK_CASE)) {
+            sc->value = parse_expr(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_COLON)) { return null; }
+        } else if (p_eat(p, TOK_DEFAULT)) {
+            if (!p_expect(p, TOK_COLON)) { return null; }
+            if (seen_default) {
+                p_fail(p, "duplicate default in switch");
+                return null;
+            }
+            seen_default = true;
+            sc->value = null;
+        } else {
+            p_fail(p, "expected case or default in switch");
+            return null;
+        }
+        sc->body = vec_new(8);
+        while (!p->has_error) {
+            let k: int = p_peek(p)->kind;
+            if (k == TOK_CASE || k == TOK_DEFAULT || k == TOK_RBRACE || k == TOK_EOF) { break; }
+            let ln: int = p_peek(p)->line;
+            if (ln != 0) {
+                let ls: *StmtNode = mk_stmt(p->arena, ST_LINE);
+                ls->line = ln;
+                vec_push(&sc->body, cast<int>(ls));
+            }
+            let st: *StmtNode = parse_stmt(p);
+            if (p->has_error) { return null; }
+            vec_push(&sc->body, cast<int>(st));
+        }
+        vec_push(&s->cases, cast<int>(sc));
+    }
+    p_expect(p, TOK_RBRACE);
+    return s;
+}
+
+func parse_simple_stmt(p: *Parser) -> *StmtNode {
+    let k: int = p_peek(p)->kind;
+    if (k == TOK_LET || k == TOK_VAR) {
+        let is_let: bool = k == TOK_LET;
+        p_advance(p);
+        let name: string = p_expect_ident(p);
+        if (p->has_error) { return null; }
+        var ty: *TypeInfo = null;
+        if (p_eat(p, TOK_COLON)) {
+            ty = parse_type(p);
+            if (p->has_error) { return null; }
+        }
+        var init: *ExprNode = null;
+        if (p_eat(p, TOK_ASSIGN)) {
+            init = parse_expr(p);
+            if (p->has_error) { return null; }
+        } else {
+            init = mk_expr(p->arena, EX_INT);
+            init->int_val = 0;
+        }
+        p_declare(p, name, is_let);
+        var sk: int = ST_VAR;
+        if (is_let) { sk = ST_LET; }
+        let s: *StmtNode = mk_stmt(p->arena, sk);
+        s->name = name;
+        s->ty = ty;
+        s->expr = init;
+        return s;
+    }
+    if (k == TOK_IDENT && p_peek_at(p, 1)->kind == TOK_ASSIGN) {
+        let name: string = p_peek(p)->str_val;
+        if (!p_check_mutable(p, name)) { return null; }
+        p_advance(p);
+        p_advance(p);
+        let rhs: *ExprNode = parse_expr(p);
+        if (p->has_error) { return null; }
+        let s: *StmtNode = mk_stmt(p->arena, ST_ASSIGN);
+        s->name = name;
+        s->expr = rhs;
+        return s;
+    }
+    let e: *ExprNode = parse_expr(p);
+    if (p->has_error) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_EXPR);
+    s->expr = e;
+    return s;
+}
+
+func parse_for(p: *Parser) -> *StmtNode {
+    p_expect(p, TOK_FOR);
+    if (!p_expect(p, TOK_LPAREN)) { return null; }
+    p_push_scope(p);
+    let init: *StmtNode = parse_simple_stmt(p);
+    if (p->has_error) { p_pop_scope(p); return null; }
+    if (!p_expect(p, TOK_SEMI)) { p_pop_scope(p); return null; }
+    let cond: *ExprNode = parse_expr(p);
+    if (p->has_error) { p_pop_scope(p); return null; }
+    if (!p_expect(p, TOK_SEMI)) { p_pop_scope(p); return null; }
+    let upd: *StmtNode = parse_simple_stmt(p);
+    if (p->has_error) { p_pop_scope(p); return null; }
+    if (!p_expect(p, TOK_RPAREN)) { p_pop_scope(p); return null; }
+    let body: PtrVec = parse_block(p);
+    p_pop_scope(p);
+    let s: *StmtNode = mk_stmt(p->arena, ST_FOR);
+    s->init_stmt = init;
+    s->expr = cond;
+    s->update_stmt = upd;
+    s->body = body;
+    return s;
+}
+
+func parse_stmt(p: *Parser) -> *StmtNode {
+    let k: int = p_peek(p)->kind;
+    if (k == TOK_LET || k == TOK_VAR) { return parse_var_decl(p); }
+    if (k == TOK_FUNC) { return parse_func_decl(p); }
+    if (k == TOK_STRUCT) { return parse_struct_decl(p); }
+    if (k == TOK_ENUM) { return parse_enum_decl(p); }
+    if (k == TOK_IF) { return parse_if(p); }
+    if (k == TOK_WHILE) { return parse_while(p); }
+    if (k == TOK_DO) { return parse_do_while(p); }
+    if (k == TOK_SWITCH) { return parse_switch(p); }
+    if (k == TOK_FOR) { return parse_for(p); }
+    if (k == TOK_RETURN) {
+        p_advance(p);
+        let s: *StmtNode = mk_stmt(p->arena, ST_RETURN);
+        if (p_eat(p, TOK_SEMI)) {
+            s->expr = null;
+        } else {
+            s->expr = parse_expr(p);
+            if (p->has_error) { return null; }
+            if (!p_expect(p, TOK_SEMI)) { return null; }
+        }
+        return s;
+    }
+    if (k == TOK_BREAK) {
+        p_advance(p);
+        p_expect(p, TOK_SEMI);
+        return mk_stmt(p->arena, ST_BREAK);
+    }
+    if (k == TOK_CONTINUE) {
+        p_advance(p);
+        p_expect(p, TOK_SEMI);
+        return mk_stmt(p->arena, ST_CONTINUE);
+    }
+    if (k == TOK_ASM_RAW) {
+        let raw: string = p_advance(p)->str_val;
+        let s: *StmtNode = mk_stmt(p->arena, ST_ASM);
+        s->name = raw;
+        return s;
+    }
+    if (k == TOK_ASM) {
+        p_fail(p, "asm must be followed by a brace block");
+        return null;
+    }
+    if (k == TOK_LBRACE) {
+        let s: *StmtNode = mk_stmt(p->arena, ST_BLOCK);
+        s->body = parse_block(p);
+        return s;
+    }
+    if (k == TOK_IDENT && p_peek_at(p, 1)->kind == TOK_ASSIGN) {
+        let name: string = p_peek(p)->str_val;
+        if (!p_check_mutable(p, name)) { return null; }
+        p_advance(p);
+        p_advance(p);
+        let rhs: *ExprNode = parse_expr(p);
+        if (p->has_error) { return null; }
+        if (!p_expect(p, TOK_SEMI)) { return null; }
+        let s: *StmtNode = mk_stmt(p->arena, ST_ASSIGN);
+        s->name = name;
+        s->expr = rhs;
+        return s;
+    }
+    let e: *ExprNode = parse_expr(p);
+    if (p->has_error) { return null; }
+    if (!p_expect(p, TOK_SEMI)) { return null; }
+    let s: *StmtNode = mk_stmt(p->arena, ST_EXPR);
+    s->expr = e;
+    return s;
+}
+
+func parse_program(p: *Parser) -> PtrVec {
+    var stmts: PtrVec = vec_new(32);
+    while (!p->has_error && p_peek(p)->kind != TOK_EOF) {
+        let ln: int = p_peek(p)->line;
+        if (ln != 0) {
+            let ls: *StmtNode = mk_stmt(p->arena, ST_LINE);
+            ls->line = ln;
+            vec_push(&stmts, cast<int>(ls));
+        }
+        let st: *StmtNode = parse_stmt(p);
+        if (p->has_error) { break; }
+        vec_push(&stmts, cast<int>(st));
+    }
+    return stmts;
+}

@@ -1,0 +1,105 @@
+// Type representation for the self-hosted BlumScript compiler.
+
+enum TypeKind {
+    TY_VOID = 1,
+    TY_BOOL,
+    TY_CHAR,
+    TY_BYTE,
+    TY_INT,
+    TY_UINT,
+    TY_FLOAT,
+    TY_STRING,
+    TY_PTR,
+    TY_ARRAY,
+    TY_NAMED
+}
+
+struct TypeInfo {
+    kind: int;
+    elem: *TypeInfo;
+    arr_len: int;
+    name: string;
+}
+
+func ty_prim(a: *Arena, kind: int) -> *TypeInfo {
+    let t: *TypeInfo = cast<*TypeInfo>(arena_alloc(a, sizeof(TypeInfo)));
+    t->kind = kind;
+    t->elem = null;
+    t->arr_len = 0;
+    t->name = "";
+    return t;
+}
+
+func ty_ptr(a: *Arena, inner: *TypeInfo) -> *TypeInfo {
+    let t: *TypeInfo = cast<*TypeInfo>(arena_alloc(a, sizeof(TypeInfo)));
+    t->kind = TY_PTR;
+    t->elem = inner;
+    t->arr_len = 0;
+    t->name = "";
+    return t;
+}
+
+func ty_array(a: *Arena, inner: *TypeInfo, len_: int) -> *TypeInfo {
+    let t: *TypeInfo = cast<*TypeInfo>(arena_alloc(a, sizeof(TypeInfo)));
+    t->kind = TY_ARRAY;
+    t->elem = inner;
+    t->arr_len = len_;
+    t->name = "";
+    return t;
+}
+
+func ty_named(a: *Arena, name: string) -> *TypeInfo {
+    let t: *TypeInfo = cast<*TypeInfo>(arena_alloc(a, sizeof(TypeInfo)));
+    t->kind = TY_NAMED;
+    t->elem = null;
+    t->arr_len = 0;
+    t->name = name;
+    return t;
+}
+
+func ty_is_pointer(t: *TypeInfo) -> bool {
+    return t->kind == TY_PTR || t->kind == TY_STRING;
+}
+
+func ty_is_float(t: *TypeInfo) -> bool {
+    return t->kind == TY_FLOAT;
+}
+
+func ty_is_intlike(t: *TypeInfo) -> bool {
+    return t->kind == TY_INT || t->kind == TY_UINT || t->kind == TY_CHAR || t->kind == TY_BYTE || t->kind == TY_BOOL;
+}
+
+func ty_is_numeric(t: *TypeInfo) -> bool {
+    return ty_is_intlike(t) || t->kind == TY_FLOAT;
+}
+
+func ty_is_aggregate(t: *TypeInfo) -> bool {
+    return t->kind == TY_NAMED || t->kind == TY_ARRAY;
+}
+
+func ty_eq(a: *TypeInfo, b: *TypeInfo) -> bool {
+    if (a == b) { return true; }
+    if (a == null || b == null) { return false; }
+    if (a->kind != b->kind) { return false; }
+    if (a->kind == TY_PTR) { return ty_eq(a->elem, b->elem); }
+    if (a->kind == TY_ARRAY) { return a->arr_len == b->arr_len && ty_eq(a->elem, b->elem); }
+    if (a->kind == TY_NAMED) { return str_eq(a->name, b->name); }
+    return true;
+}
+
+func ty_name(t: *TypeInfo) -> string {
+    switch (t->kind) {
+        case TY_VOID:   return "void";
+        case TY_BOOL:   return "bool";
+        case TY_CHAR:   return "char";
+        case TY_BYTE:   return "byte";
+        case TY_INT:    return "int";
+        case TY_UINT:   return "uint";
+        case TY_FLOAT:  return "float";
+        case TY_STRING: return "string";
+        case TY_PTR:    return "*";
+        case TY_ARRAY:  return "[]";
+        case TY_NAMED:  return t->name;
+        default:        return "?";
+    }
+}

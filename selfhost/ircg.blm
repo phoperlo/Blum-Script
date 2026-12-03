@@ -1,0 +1,874 @@
+// IR -> x86-64 machine-code emitter for the self-hosted compiler.
+// Mirrors `src/ircg.rs`.
+
+enum IcgScratch {
+    ICG_SGP1 = 0,  // RAX
+    ICG_SGP2 = 10, // R10
+    ICG_SX1 = 15,  // XMM15
+    ICG_SX2 = 14   // XMM14
+}
+
+struct IcgEmit {
+    as_: *Asm;
+    f: *IrFunc;
+    a: *RaAlloc;
+    fns: *StrMap;
+    rt: *StrMap;
+    ictx: *IgCtx;
+    labels: PtrVec;
+    has_error: bool;
+    error_msg: string;
+}
+
+func icg_loc(e: *IcgEmit, v: int) -> RaLoc {
+    return ra_loc(e->a, v);
+}
+
+func icg_kind(e: *IcgEmit, v: int) -> IrKind {
+    return ir_func_kind(e->f, v);
+}
+
+func icg_load_mem_reg(e: *IcgEmit, dst: int, base: int, disp: int, k: IrKind) {
+    let w: int = ir_kind_mem_width(k);
+    if (w == 1) { asm_load8zx(e->as_, dst, base, disp); }
+    else if (w == 2) { asm_load16zx(e->as_, dst, base, disp); }
+    else if (w == 4) { asm_load32(e->as_, dst, base, disp); }
+    else { asm_load(e->as_, dst, base, disp); }
+}
+
+func icg_store_kind_reg(e: *IcgEmit, base: int, disp: int, reg: int, k: IrKind) {
+    let w: int = ir_kind_mem_width(k);
+    if (w == 1) { asm_store8(e->as_, base, disp, reg); }
+    else if (w == 2) { asm_store16(e->as_, base, disp, reg); }
+    else if (w == 4) { asm_store32(e->as_, base, disp, reg); }
+    else { asm_store(e->as_, base, disp, reg); }
+}
+
+func icg_gp_src(e: *IcgEmit, v: int, scratch: int) -> int {
+    let l: RaLoc = icg_loc(e, v);
+    if (l.kind == LOC_GP) { return l.val; }
+    if (l.kind == LOC_SLOT) {
+        icg_load_mem_reg(e, scratch, RBP, l.val, icg_kind(e, v));
+        return scratch;
+    }
+    return scratch;
+}
+
+func icg_dst_gp(e: *IcgEmit, v: int) -> int {
+    let l: RaLoc = icg_loc(e, v);
+    if (l.kind == LOC_GP) { return l.val; }
+    return ICG_SGP1;
+}
+
+func icg_put_gp(e: *IcgEmit, v: int, r: int) {
+    let l: RaLoc = icg_loc(e, v);
+    if (l.kind == LOC_SLOT) {
+        icg_store_kind_reg(e, RBP, l.val, r, icg_kind(e, v));
+    }
+}
+
+func icg_xmm_src(e: *IcgEmit, v: int, scratch: int) -> int {
+    let l: RaLoc = icg_loc(e, v);
+    if (l.kind == LOC_XMM) { return l.val; }
+    if (l.kind == LOC_SLOT) {
+        asm_movsd_xmm_mem(e->as_, scratch, RBP, l.val);
+        return scratch;
+    }
+    return scratch;
+}
+
+func icg_dst_xmm(e: *IcgEmit, v: int) -> int {
+    let l: RaLoc = icg_loc(e, v);
+    if (l.kind == LOC_XMM) { return l.val; }
+    return ICG_SX1;
+}
+
+func icg_put_xmm(e: *IcgEmit, v: int, x: int) {
+    let l: RaLoc = icg_loc(e, v);
+    if (l.kind == LOC_SLOT) {
+        asm_movsd_mem_xmm(e->as_, RBP, l.val, x);
+    }
+}
+
+func icg_load_rip_reg(e: *IcgEmit, dst: int, fix_kind: int, fix_val: int, k: IrKind) {
+    let w: int = ir_kind_mem_width(k);
+    if (w == 1) {
+        asm_load8zx_rip(e->as_, dst, fix_kind, fix_val);
+    } else if (w == 2 || w == 4) {
+        var t: int = ICG_SGP2;
+        if (dst == ICG_SGP2) { t = ICG_SGP1; }
+        asm_lea_rip(e->as_, t, fix_kind, fix_val);
+        if (w == 2) { asm_load16zx(e->as_, dst, t, 0); }
+        else { asm_load32(e->as_, dst, t, 0); }
+    } else {
+        asm_load_rip(e->as_, dst, fix_kind, fix_val);
+    }
+}
+
+func icg_store_rip_reg(e: *IcgEmit, fix_kind: int, fix_val: int, src: int, k: IrKind) {
+    let w: int = ir_kind_mem_width(k);
+    if (w == 1) {
+        asm_store_rip8(e->as_, src, fix_kind, fix_val);
+    } else if (w == 2 || w == 4) {
+        var t: int = ICG_SGP2;
+        if (src == ICG_SGP2) { t = ICG_SGP1; }
+        asm_lea_rip(e->as_, t, fix_kind, fix_val);
+        if (w == 2) { asm_store16(e->as_, t, 0, src); }
+        else { asm_store32(e->as_, t, 0, src); }
+    } else {
+        asm_store_rip(e->as_, src, fix_kind, fix_val);
+    }
+}
+
+func icg_load_operand(e: *IcgEmit, dst: int, base: int, disp: int, k: IrKind) {
+    if (ir_kind_is_float(k)) {
+        if (base == IR_FRAME) { asm_movsd_xmm_mem(e->as_, dst, RBP, disp); }
+        else if (base == IR_DATA) { asm_movsd_xmm_rip(e->as_, dst, FIX_DATA, disp); }
+        else if (base == IR_RDATA) { asm_movsd_xmm_rip(e->as_, dst, FIX_RDATA, disp); }
+        else {
+            let b: int = icg_gp_src(e, base, ICG_SGP2);
+            asm_movsd_xmm_mem(e->as_, dst, b, disp);
+        }
+    } else {
+        if (base == IR_FRAME) { icg_load_mem_reg(e, dst, RBP, disp, k); }
+        else if (base == IR_DATA) { icg_load_rip_reg(e, dst, FIX_DATA, disp, k); }
+        else if (base == IR_RDATA) { icg_load_rip_reg(e, dst, FIX_RDATA, disp, k); }
+        else {
+            let b: int = icg_gp_src(e, base, ICG_SGP2);
+            icg_load_mem_reg(e, dst, b, disp, k);
+        }
+    }
+}
+
+func icg_store_operand(e: *IcgEmit, base: int, disp: int, src: int, k: IrKind) {
+    if (ir_kind_is_float(k)) {
+        let x: int = icg_xmm_src(e, src, ICG_SX1);
+        if (base == IR_FRAME) { asm_movsd_mem_xmm(e->as_, RBP, disp, x); }
+        else if (base == IR_DATA) { asm_movsd_mem_xmm_rip(e->as_, FIX_DATA, disp, x); }
+        else if (base == IR_RDATA) { asm_movsd_mem_xmm_rip(e->as_, FIX_RDATA, disp, x); }
+        else {
+            let b: int = icg_gp_src(e, base, ICG_SGP2);
+            asm_movsd_mem_xmm(e->as_, b, disp, x);
+        }
+    } else {
+        let r: int = icg_gp_src(e, src, ICG_SGP1);
+        if (base == IR_FRAME) { icg_store_kind_reg(e, RBP, disp, r, k); }
+        else if (base == IR_DATA) { icg_store_rip_reg(e, FIX_DATA, disp, r, k); }
+        else if (base == IR_RDATA) { icg_store_rip_reg(e, FIX_RDATA, disp, r, k); }
+        else {
+            let b: int = icg_gp_src(e, base, ICG_SGP2);
+            icg_store_kind_reg(e, b, disp, r, k);
+        }
+    }
+}
+
+func icg_cc_code(cc: int, unsign: bool) -> int {
+    if (cc == ICMP_EQ) { return CC_E; }
+    if (cc == ICMP_NE) { return CC_NE; }
+    if (!unsign) {
+        if (cc == ICMP_LT) { return CC_L; }
+        if (cc == ICMP_LE) { return CC_LE; }
+        if (cc == ICMP_GT) { return CC_G; }
+        return CC_GE;
+    }
+    if (cc == ICMP_LT) { return CC_B; }
+    if (cc == ICMP_LE) { return CC_BE; }
+    if (cc == ICMP_GT) { return CC_A; }
+    return CC_AE;
+}
+
+func icg_fcc_code(cc: int) -> int {
+    if (cc == ICMP_EQ) { return CC_E; }
+    if (cc == ICMP_NE) { return CC_NE; }
+    if (cc == ICMP_LT) { return CC_B; }
+    if (cc == ICMP_LE) { return CC_BE; }
+    if (cc == ICMP_GT) { return CC_A; }
+    return CC_AE;
+}
+
+func icg_shift(e: *IcgEmit, op: int, r: int) {
+    if (op == IBIN_SHL) { asm_shl_cl(e->as_, r); }
+    else if (op == IBIN_SHR) { asm_shr_cl(e->as_, r); }
+    else { asm_sar_cl(e->as_, r); }
+}
+
+func icg_alu(e: *IcgEmit, op: int, dst: int, src: int) {
+    switch (op) {
+        case IBIN_ADD: asm_add_rr(e->as_, dst, src); break;
+        case IBIN_SUB: asm_sub_rr(e->as_, dst, src); break;
+        case IBIN_MUL: asm_imul_rr(e->as_, dst, src); break;
+        case IBIN_AND: asm_and_rr(e->as_, dst, src); break;
+        case IBIN_OR:  asm_or_rr(e->as_, dst, src); break;
+        default:       asm_xor_rr(e->as_, dst, src); break;
+    }
+}
+
+func icg_bin(e: *IcgEmit, dst: int, op: int, a: int, b: int) {
+    let dr: int = icg_dst_gp(e, dst);
+    let ra: int = icg_gp_src(e, a, ICG_SGP1);
+    let rb: int = icg_gp_src(e, b, ICG_SGP2);
+
+    if (op == IBIN_SHL || op == IBIN_SHR || op == IBIN_SAR) {
+        if (dr == RCX) {
+            if (ra != ICG_SGP1) { asm_mov_rr(e->as_, ICG_SGP1, ra); }
+            asm_mov_rr(e->as_, RCX, rb);
+            icg_shift(e, op, ICG_SGP1);
+            asm_mov_rr(e->as_, dr, ICG_SGP1);
+        } else if (dr == rb) {
+            asm_mov_rr(e->as_, ICG_SGP2, rb);
+            if (dr != ra) { asm_mov_rr(e->as_, dr, ra); }
+            asm_mov_rr(e->as_, RCX, ICG_SGP2);
+            icg_shift(e, op, dr);
+        } else {
+            if (dr != ra) { asm_mov_rr(e->as_, dr, ra); }
+            asm_mov_rr(e->as_, RCX, rb);
+            icg_shift(e, op, dr);
+        }
+        icg_put_gp(e, dst, dr);
+        return;
+    }
+
+    if (dr == rb && dr != ra) {
+        asm_mov_rr(e->as_, ICG_SGP2, rb);
+        if (dr != ra) { asm_mov_rr(e->as_, dr, ra); }
+        icg_alu(e, op, dr, ICG_SGP2);
+    } else {
+        if (dr != ra) { asm_mov_rr(e->as_, dr, ra); }
+        icg_alu(e, op, dr, rb);
+    }
+    icg_put_gp(e, dst, dr);
+}
+
+func icg_idiv(e: *IcgEmit, dst: int, a: int, b: int, unsign: bool, rem: bool) {
+    let rb: int = icg_gp_src(e, b, ICG_SGP2);
+    if (rb != ICG_SGP2) { asm_mov_rr(e->as_, ICG_SGP2, rb); }
+    let ra: int = icg_gp_src(e, a, ICG_SGP1);
+    if (ra != ICG_SGP1) { asm_mov_rr(e->as_, ICG_SGP1, ra); }
+    asm_mov_rr(e->as_, RCX, ICG_SGP2);
+    if (unsign) {
+        asm_xor_rr(e->as_, RDX, RDX);
+        asm_div_r(e->as_, RCX);
+    } else {
+        asm_cqo(e->as_);
+        asm_idiv_r(e->as_, RCX);
+    }
+    var src: int = RAX;
+    if (rem) { src = RDX; }
+    let dr: int = icg_dst_gp(e, dst);
+    if (dr != src) { asm_mov_rr(e->as_, dr, src); }
+    icg_put_gp(e, dst, dr);
+}
+
+func icg_fold_fbin(e: *IcgEmit, op: int, dst: int, src: int) {
+    switch (op) {
+        case FBIN_ADD: asm_addsd(e->as_, dst, src); break;
+        case FBIN_SUB: asm_subsd(e->as_, dst, src); break;
+        case FBIN_MUL: asm_mulsd(e->as_, dst, src); break;
+        default:       asm_divsd(e->as_, dst, src); break;
+    }
+}
+
+func icg_fbin(e: *IcgEmit, dst: int, op: int, a: int, b: int) {
+    let dx: int = icg_dst_xmm(e, dst);
+    let xa: int = icg_xmm_src(e, a, ICG_SX1);
+    let xb: int = icg_xmm_src(e, b, ICG_SX2);
+    if (dx == xb && dx != xa) {
+        asm_movsd_xmm_xmm(e->as_, ICG_SX2, xb);
+        asm_movsd_xmm_xmm(e->as_, ICG_SX1, xa);
+        icg_fold_fbin(e, op, ICG_SX1, ICG_SX2);
+        asm_movsd_xmm_xmm(e->as_, dx, ICG_SX1);
+    } else {
+        if (dx != xa) { asm_movsd_xmm_xmm(e->as_, dx, xa); }
+        icg_fold_fbin(e, op, dx, xb);
+    }
+    icg_put_xmm(e, dst, dx);
+}
+
+func icg_parallel_moves(e: *IcgEmit, dsts: *PtrVec, srcs: *PtrVec) {
+    while (true) {
+        var w: int = 0;
+        for (var i: int = 0; i < dsts->len; i++) {
+            let d: int = vec_get(dsts, i);
+            let s: int = vec_get(srcs, i);
+            if (d != s) {
+                vec_set(dsts, w, d);
+                vec_set(srcs, w, s);
+                w++;
+            }
+        }
+        dsts->len = w;
+        srcs->len = w;
+        if (w == 0) { return; }
+
+        var free_idx: int = -1;
+        for (var i: int = 0; i < w; i++) {
+            let d: int = vec_get(dsts, i);
+            var used_as_src: bool = false;
+            for (var j: int = 0; j < w; j++) {
+                if (vec_get(srcs, j) == d) { used_as_src = true; break; }
+            }
+            if (!used_as_src) { free_idx = i; break; }
+        }
+        if (free_idx >= 0) {
+            let d: int = vec_get(dsts, free_idx);
+            let s: int = vec_get(srcs, free_idx);
+            for (var k: int = free_idx; k + 1 < w; k++) {
+                vec_set(dsts, k, vec_get(dsts, k + 1));
+                vec_set(srcs, k, vec_get(srcs, k + 1));
+            }
+            dsts->len = w - 1;
+            srcs->len = w - 1;
+            asm_mov_rr(e->as_, d, s);
+            continue;
+        }
+        let s0: int = vec_get(srcs, 0);
+        var tmp: int = ICG_SGP2;
+        if (s0 == ICG_SGP2) { tmp = ICG_SGP1; }
+        asm_mov_rr(e->as_, tmp, s0);
+        for (var i: int = 0; i < w; i++) {
+            if (vec_get(srcs, i) == s0) { vec_set(srcs, i, tmp); }
+        }
+    }
+}
+
+func icg_call(e: *IcgEmit, i: *IrInst) {
+    var lbl: int = 0;
+    if (!map_get(e->fns, i->name, &lbl)) {
+        e->has_error = true;
+        e->error_msg = str_concat(e->as_->arena, "internal: unknown function ", i->name);
+        return;
+    }
+
+    let n: int = i->args.len;
+    var pos0: int = 0;
+    if (i->flag2) { pos0 = 1; }
+    var slots: PtrVec = vec_new(n);
+    ir_abi_slots(e->as_->arena, &i->kinds, pos0, &slots);
+
+    var data_off: PtrVec = vec_new(n);
+    var cursor: int = n * 8;
+    for (var k: int = 0; k < n; k++) {
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        if (ir_kind_is_agg(*kp) && ir_kind_size(*kp) > 8) {
+            vec_push(&data_off, cursor);
+            cursor += ((ir_kind_size(*kp) + 7) / 8) * 8;
+        } else {
+            vec_push(&data_off, 0);
+        }
+    }
+    let staging: int = cursor;
+    var nstack: int = 0;
+    if (i->flag1) {
+        for (var k: int = 0; k < n; k++) {
+            if (pos0 + k >= 4) { nstack++; }
+        }
+    } else {
+        for (var k: int = 0; k < slots.len; k++) {
+            let sl: *IrSlot = cast<*IrSlot>(vec_get(&slots, k));
+            if (sl->kind == SLOT_STACK) { nstack++; }
+        }
+    }
+    let outgoing: int = 32 + nstack * 8;
+    let total: int = staging + outgoing;
+    let pad: int = (16 - (total % 16)) % 16;
+
+    if (pad != 0) { asm_sub_rsp(e->as_, pad); }
+    if (staging != 0) { asm_sub_rsp(e->as_, staging); }
+
+    for (var k: int = 0; k < n; k++) {
+        let at: int = k * 8;
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        let arg_v: int = vec_get(&i->args, k);
+        if (ir_kind_is_float(*kp)) {
+            let x: int = icg_xmm_src(e, arg_v, ICG_SX1);
+            asm_movsd_mem_xmm(e->as_, RSP, at, x);
+        } else {
+            let r: int = icg_gp_src(e, arg_v, ICG_SGP2);
+            asm_store(e->as_, RSP, at, r);
+        }
+    }
+    for (var k: int = 0; k < n; k++) {
+        let at: int = k * 8;
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        if (ir_kind_is_agg(*kp) && ir_kind_size(*kp) > 8) {
+            asm_load(e->as_, RSI, RSP, at);
+            asm_lea(e->as_, RDI, RSP, vec_get(&data_off, k));
+            asm_mov_imm64(e->as_, RCX, ir_kind_size(*kp));
+            asm_rep_movsb(e->as_);
+            asm_lea(e->as_, ICG_SGP1, RSP, vec_get(&data_off, k));
+            asm_store(e->as_, RSP, at, ICG_SGP1);
+        }
+    }
+
+    asm_sub_rsp(e->as_, outgoing);
+    let base: int = outgoing;
+    let regs: int[4] = [RCX, RDX, R8, R9];
+    let xmms: int[4] = [XMM0, XMM1, XMM2, XMM3];
+
+    if (i->flag1) {
+        for (var k: int = 0; k < n; k++) {
+            let pos: int = pos0 + k;
+            let src: int = base + k * 8;
+            if (pos < 4) {
+                asm_load(e->as_, regs[pos], RSP, src);
+            } else {
+                asm_load(e->as_, ICG_SGP1, RSP, src);
+                asm_store(e->as_, RSP, 32 + (pos - 4) * 8, ICG_SGP1);
+            }
+            let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+            if (ir_kind_is_float(*kp) && k < 4) {
+                asm_movsd_xmm_mem(e->as_, xmms[k], RSP, src);
+            }
+        }
+    } else {
+        for (var k: int = 0; k < slots.len; k++) {
+            let sl: *IrSlot = cast<*IrSlot>(vec_get(&slots, k));
+            if (sl->kind == SLOT_STACK) {
+                asm_load(e->as_, ICG_SGP1, RSP, base + k * 8);
+                asm_store(e->as_, RSP, 32 + sl->idx * 8, ICG_SGP1);
+            }
+        }
+        for (var k: int = 0; k < slots.len; k++) {
+            let sl: *IrSlot = cast<*IrSlot>(vec_get(&slots, k));
+            if (sl->kind == SLOT_GPR) {
+                asm_load(e->as_, regs[sl->idx], RSP, base + k * 8);
+            } else if (sl->kind == SLOT_XMM) {
+                asm_movsd_xmm_mem(e->as_, xmms[sl->idx], RSP, base + k * 8);
+            }
+        }
+    }
+    if (i->flag2) {
+        asm_lea(e->as_, RCX, RBP, i->ret_slot);
+    }
+
+    asm_call_rel(e->as_, lbl);
+    let cleanup: int = outgoing + staging + pad;
+    if (cleanup != 0) { asm_add_rsp(e->as_, cleanup); }
+
+    if (i->has_dst) {
+        if (ir_kind_is_float(i->kind1)) {
+            let dx: int = icg_dst_xmm(e, i->dst);
+            if (dx != XMM0) { asm_movsd_xmm_xmm(e->as_, dx, XMM0); }
+            icg_put_xmm(e, i->dst, dx);
+        } else {
+            let dr: int = icg_dst_gp(e, i->dst);
+            if (dr != RAX) { asm_mov_rr(e->as_, dr, RAX); }
+            icg_put_gp(e, i->dst, dr);
+        }
+    }
+
+    vec_free(&slots);
+    vec_free(&data_off);
+}
+
+func icg_rtcall(e: *IcgEmit, i: *IrInst) {
+    var lbl: int = 0;
+    if (!map_get(e->rt, i->name, &lbl)) {
+        e->has_error = true;
+        e->error_msg = str_concat(e->as_->arena, "internal: unknown runtime ", i->name);
+        return;
+    }
+    let targets: int[3] = [RCX, RDX, R8];
+    var dsts: PtrVec = vec_new(3);
+    var srcs: PtrVec = vec_new(3);
+    for (var k: int = 0; k < i->args.len && k < 3; k++) {
+        let s: int = icg_gp_src(e, vec_get(&i->args, k), ICG_SGP2);
+        vec_push(&dsts, targets[k]);
+        vec_push(&srcs, s);
+    }
+    icg_parallel_moves(e, &dsts, &srcs);
+    vec_free(&dsts);
+    vec_free(&srcs);
+
+    if (i->flag2) {
+        let x: int = icg_xmm_src(e, i->a, ICG_SX1);
+        if (x != XMM0) { asm_movsd_xmm_xmm(e->as_, XMM0, x); }
+    }
+    asm_call_rel(e->as_, lbl);
+    if (i->has_dst) {
+        let dr: int = icg_dst_gp(e, i->dst);
+        if (dr != RAX) { asm_mov_rr(e->as_, dr, RAX); }
+        icg_put_gp(e, i->dst, dr);
+    }
+}
+
+func icg_inst(e: *IcgEmit, i: *IrInst) {
+    switch (i->op) {
+        case INST_LINE:
+            asm_line(e->as_, i->a);
+            break;
+        case INST_CONST: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_mov_imm64(e->as_, dr, i->a);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_FCONST: {
+            let off: int = ig_intern_f64_bits(e->ictx, i->a);
+            let dx: int = icg_dst_xmm(e, i->dst);
+            asm_movsd_xmm_rip(e->as_, dx, FIX_RDATA, off);
+            icg_put_xmm(e, i->dst, dx);
+            break;
+        }
+        case INST_ADDR_GLOBAL: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_lea_rip(e->as_, dr, FIX_DATA, i->a);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_ADDR_RDATA: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_lea_rip(e->as_, dr, FIX_RDATA, i->a);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_ADDR_LOCAL: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_lea(e->as_, dr, RBP, i->disp);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_LEA_BASE: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            if (i->a == IR_FRAME) {
+                asm_lea(e->as_, dr, RBP, i->disp);
+            } else if (i->a == IR_DATA) {
+                asm_lea_rip(e->as_, dr, FIX_DATA, 0);
+                if (i->disp != 0) { asm_add_imm32(e->as_, dr, i->disp); }
+            } else if (i->a == IR_RDATA) {
+                asm_lea_rip(e->as_, dr, FIX_RDATA, 0);
+                if (i->disp != 0) { asm_add_imm32(e->as_, dr, i->disp); }
+            } else {
+                let b: int = icg_gp_src(e, i->a, ICG_SGP2);
+                asm_lea(e->as_, dr, b, i->disp);
+            }
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_ZERO: {
+            if (i->bytes == 0) { return; }
+            let p: int = icg_gp_src(e, i->a, ICG_SGP2);
+            if (p != ICG_SGP1) { asm_mov_rr(e->as_, ICG_SGP1, p); }
+            let words: int = (i->bytes + 7) / 8;
+            asm_mov_imm64(e->as_, RCX, words);
+            asm_mov_imm32_reg(e->as_, ICG_SGP2, 0);
+            let top: int = asm_label(e->as_);
+            asm_bind(e->as_, top);
+            asm_store(e->as_, ICG_SGP1, 0, ICG_SGP2);
+            asm_add_imm32(e->as_, ICG_SGP1, 8);
+            asm_dec_r(e->as_, RCX);
+            asm_jcc(e->as_, CC_NE, top);
+            break;
+        }
+        case INST_COPY: {
+            let k: IrKind = icg_kind(e, i->dst);
+            if (ir_kind_is_float(k)) {
+                let x: int = icg_xmm_src(e, i->a, ICG_SX1);
+                let l: RaLoc = icg_loc(e, i->dst);
+                if (l.kind == LOC_XMM) {
+                    if (l.val != x) { asm_movsd_xmm_xmm(e->as_, l.val, x); }
+                } else if (l.kind == LOC_SLOT) {
+                    asm_movsd_mem_xmm(e->as_, RBP, l.val, x);
+                }
+            } else {
+                let r: int = icg_gp_src(e, i->a, ICG_SGP2);
+                let dr: int = icg_dst_gp(e, i->dst);
+                if (dr != r) { asm_mov_rr(e->as_, dr, r); }
+                icg_put_gp(e, i->dst, dr);
+            }
+            break;
+        }
+        case INST_LOAD:
+            if (ir_kind_is_float(i->kind1)) {
+                let dx: int = icg_dst_xmm(e, i->dst);
+                icg_load_operand(e, dx, i->a, i->disp, i->kind1);
+                icg_put_xmm(e, i->dst, dx);
+            } else {
+                let dr: int = icg_dst_gp(e, i->dst);
+                icg_load_operand(e, dr, i->a, i->disp, i->kind1);
+                icg_put_gp(e, i->dst, dr);
+            }
+            break;
+        case INST_STORE:
+            icg_store_operand(e, i->a, i->disp, i->b, i->kind1);
+            break;
+        case INST_MEMCOPY: {
+            if (i->bytes == 0) { return; }
+            let d: int = icg_gp_src(e, i->a, ICG_SGP1);
+            if (d != ICG_SGP1) { asm_mov_rr(e->as_, ICG_SGP1, d); }
+            let s: int = icg_gp_src(e, i->b, ICG_SGP2);
+            asm_mov_rr(e->as_, RSI, s);
+            asm_mov_rr(e->as_, RDI, ICG_SGP1);
+            asm_mov_imm64(e->as_, RCX, i->bytes);
+            asm_rep_movsb(e->as_);
+            break;
+        }
+        case INST_BIN:
+            icg_bin(e, i->dst, i->subop, i->a, i->b);
+            break;
+        case INST_IDIV:
+            icg_idiv(e, i->dst, i->a, i->b, i->flag1, i->flag2);
+            break;
+        case INST_FBIN:
+            icg_fbin(e, i->dst, i->subop, i->a, i->b);
+            break;
+        case INST_ICMP: {
+            let ra: int = icg_gp_src(e, i->a, ICG_SGP1);
+            let rb: int = icg_gp_src(e, i->b, ICG_SGP2);
+            asm_cmp_rr(e->as_, ra, rb);
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_setcc_r(e->as_, icg_cc_code(i->subop, i->flag1), dr);
+            asm_movzx_rr8(e->as_, dr, dr);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_FCMP: {
+            let xa: int = icg_xmm_src(e, i->a, ICG_SX1);
+            let xb: int = icg_xmm_src(e, i->b, ICG_SX2);
+            asm_ucomisd(e->as_, xa, xb);
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_setcc_r(e->as_, icg_fcc_code(i->subop), dr);
+            asm_movzx_rr8(e->as_, dr, dr);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_UN: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            let ra: int = icg_gp_src(e, i->a, ICG_SGP2);
+            if (i->subop == IUN_NEG) {
+                if (dr != ra) { asm_mov_rr(e->as_, dr, ra); }
+                asm_neg_r(e->as_, dr);
+            } else if (i->subop == IUN_NOT) {
+                asm_test_rr(e->as_, ra, ra);
+                asm_setcc_r(e->as_, CC_E, dr);
+                asm_movzx_rr8(e->as_, dr, dr);
+            } else {
+                if (dr != ra) { asm_mov_rr(e->as_, dr, ra); }
+                asm_not_r(e->as_, dr);
+            }
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_FUN: {
+            let x: int = icg_xmm_src(e, i->a, ICG_SX1);
+            if (i->subop == FUN_NEG) {
+                asm_movq_r64_xmm(e->as_, ICG_SGP1, x);
+                asm_mov_imm64(e->as_, ICG_SGP2, 1 << 63);
+                asm_xor_rr(e->as_, ICG_SGP1, ICG_SGP2);
+                let dx: int = icg_dst_xmm(e, i->dst);
+                asm_movq_xmm_r64(e->as_, dx, ICG_SGP1);
+                icg_put_xmm(e, i->dst, dx);
+            } else {
+                asm_xorpd(e->as_, ICG_SX2, ICG_SX2);
+                asm_ucomisd(e->as_, x, ICG_SX2);
+                asm_setcc_r(e->as_, CC_E, ICG_SGP2);
+                let ok: int = asm_label(e->as_);
+                asm_jcc(e->as_, CC_NP, ok);
+                asm_mov_imm32_reg(e->as_, ICG_SGP2, 0);
+                asm_bind(e->as_, ok);
+                let dr: int = icg_dst_gp(e, i->dst);
+                asm_movzx_rr8(e->as_, dr, ICG_SGP2);
+                icg_put_gp(e, i->dst, dr);
+            }
+            break;
+        }
+        case INST_LEA: {
+            let dr: int = icg_dst_gp(e, i->dst);
+            var breg: int = RBP;
+            if (i->a == IR_FRAME) {
+                breg = RBP;
+            } else if (i->a == IR_DATA || i->a == IR_RDATA) {
+                var t: int = ICG_SGP2;
+                if (dr == ICG_SGP2) { t = ICG_SGP1; }
+                var fk: int = FIX_RDATA;
+                if (i->a == IR_DATA) { fk = FIX_DATA; }
+                asm_lea_rip(e->as_, t, fk, 0);
+                breg = t;
+            } else {
+                breg = icg_gp_src(e, i->a, ICG_SGP2);
+            }
+            let ireg: int = icg_gp_src(e, i->b, ICG_SGP1);
+            asm_emit_mem_sib1(e->as_, 0x8D, true, dr, breg, ireg, 1 << i->scale, i->disp);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_CAST: {
+            let ff: bool = ir_kind_is_float(i->kind1);
+            let tf: bool = ir_kind_is_float(i->kind2);
+            if (ff && tf) {
+                let x: int = icg_xmm_src(e, i->a, ICG_SX1);
+                let dx: int = icg_dst_xmm(e, i->dst);
+                if (dx != x) { asm_movsd_xmm_xmm(e->as_, dx, x); }
+                icg_put_xmm(e, i->dst, dx);
+            } else if (!ff && !tf) {
+                let r: int = icg_gp_src(e, i->a, ICG_SGP2);
+                let dr: int = icg_dst_gp(e, i->dst);
+                if (dr != r) { asm_mov_rr(e->as_, dr, r); }
+                icg_put_gp(e, i->dst, dr);
+            } else if (!ff && tf) {
+                let r: int = icg_gp_src(e, i->a, ICG_SGP2);
+                let dx: int = icg_dst_xmm(e, i->dst);
+                asm_cvtsi2sd(e->as_, dx, r);
+                icg_put_xmm(e, i->dst, dx);
+            } else {
+                let x: int = icg_xmm_src(e, i->a, ICG_SX1);
+                let dr: int = icg_dst_gp(e, i->dst);
+                asm_cvttsd2si(e->as_, dr, x);
+                icg_put_gp(e, i->dst, dr);
+            }
+            break;
+        }
+        case INST_CALL:
+            icg_call(e, i);
+            break;
+        case INST_RTCALL:
+            icg_rtcall(e, i);
+            break;
+        default:
+            break;
+    }
+}
+
+func icg_epilogue(e: *IcgEmit) {
+    for (var i: int = 0; i < e->f->saves.len; i++) {
+        let sv: *IrSave = cast<*IrSave>(vec_get(&e->f->saves, i));
+        asm_load(e->as_, sv->reg, RBP, sv->disp);
+    }
+    asm_leave(e->as_);
+    asm_ret(e->as_);
+}
+
+func icg_term(e: *IcgEmit, t: *IrTerm) {
+    if (t->kind == TERM_GOTO) {
+        asm_jmp(e->as_, vec_get(&e->labels, t->b1));
+    } else if (t->kind == TERM_BRANCH) {
+        let lt: int = vec_get(&e->labels, t->b1);
+        let lf: int = vec_get(&e->labels, t->b2);
+        if (ir_kind_is_float(icg_kind(e, t->val))) {
+            let x: int = icg_xmm_src(e, t->val, ICG_SX1);
+            asm_xorpd(e->as_, ICG_SX2, ICG_SX2);
+            asm_ucomisd(e->as_, x, ICG_SX2);
+            let truthy: int = asm_label(e->as_);
+            asm_jcc(e->as_, CC_P, truthy);
+            asm_jcc(e->as_, CC_E, lf);
+            asm_jmp(e->as_, lt);
+            asm_bind(e->as_, truthy);
+            asm_jmp(e->as_, lt);
+        } else {
+            let r: int = icg_gp_src(e, t->val, ICG_SGP2);
+            asm_test_rr(e->as_, r, r);
+            asm_jcc(e->as_, CC_NE, lt);
+            asm_jmp(e->as_, lf);
+        }
+    } else if (t->kind == TERM_RET) {
+        if (t->has_val) {
+            if (ir_kind_is_agg(e->f->ret) && e->f->has_ret_buf) {
+                let src: int = icg_gp_src(e, t->val, ICG_SGP2);
+                asm_mov_rr(e->as_, RSI, src);
+                asm_load(e->as_, RDI, RBP, e->f->ret_buf_disp);
+                asm_mov_imm64(e->as_, RCX, e->f->ret_buf_size);
+                asm_rep_movsb(e->as_);
+                asm_load(e->as_, RAX, RBP, e->f->ret_buf_disp);
+            } else if (ir_kind_is_float(e->f->ret)) {
+                let x: int = icg_xmm_src(e, t->val, ICG_SX1);
+                if (x != XMM0) { asm_movsd_xmm_xmm(e->as_, XMM0, x); }
+            } else {
+                let r: int = icg_gp_src(e, t->val, ICG_SGP2);
+                if (r != RAX) { asm_mov_rr(e->as_, RAX, r); }
+            }
+        } else {
+            asm_mov_imm64(e->as_, RAX, 0);
+        }
+        icg_epilogue(e);
+    } else if (t->kind == TERM_TRAP) {
+        asm_ud2(e->as_);
+    }
+}
+
+func icg_emit_fn(
+    as_: *Asm,
+    f: *IrFunc,
+    a: *RaAlloc,
+    fn_lbl: int,
+    fns: *StrMap,
+    rt: *StrMap,
+    ictx: *IgCtx,
+    err: *string
+) -> bool {
+    var labels: PtrVec = vec_new(f->blocks.len);
+    for (var i: int = 0; i < f->blocks.len; i++) {
+        vec_push(&labels, asm_label(as_));
+    }
+
+    var first_line: int = 0;
+    for (var bi: int = 0; bi < f->blocks.len && first_line == 0; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->op == INST_LINE) {
+                first_line = inst->a;
+                break;
+            }
+        }
+    }
+    if (first_line > 0) {
+        asm_line(as_, first_line);
+    }
+
+    asm_bind(as_, fn_lbl);
+    asm_push_r(as_, RBP);
+    asm_mov_rr(as_, RBP, RSP);
+    let fsz: int = ((f->frame + 15) / 16) * 16;
+    if (fsz != 0) {
+        asm_sub_rsp(as_, fsz);
+    }
+
+    for (var i: int = 0; i < f->param_homes.len; i++) {
+        let h: *IrHome = cast<*IrHome>(vec_get(&f->param_homes, i));
+        if (h->is_xmm) {
+            asm_movsd_mem_xmm(as_, RBP, h->disp, h->reg);
+        } else if (h->width == 1) {
+            asm_store8(as_, RBP, h->disp, h->reg);
+        } else if (h->width == 2) {
+            asm_store16(as_, RBP, h->disp, h->reg);
+        } else if (h->width == 4) {
+            asm_store32(as_, RBP, h->disp, h->reg);
+        } else {
+            asm_store(as_, RBP, h->disp, h->reg);
+        }
+    }
+    for (var i: int = 0; i < f->saves.len; i++) {
+        let sv: *IrSave = cast<*IrSave>(vec_get(&f->saves, i));
+        asm_store(as_, RBP, sv->disp, sv->reg);
+    }
+
+    var em: IcgEmit = IcgEmit {
+        as_: as_,
+        f: f,
+        a: a,
+        fns: fns,
+        rt: rt,
+        ictx: ictx,
+        labels: labels,
+        has_error: false,
+        error_msg: ""
+    };
+
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        asm_bind(as_, vec_get(&em.labels, bi));
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            icg_inst(&em, cast<*IrInst>(vec_get(&blk->insts, ii)));
+            if (em.has_error) { break; }
+        }
+        if (em.has_error) { break; }
+        if (blk->term.kind != TERM_NONE) {
+            icg_term(&em, &blk->term);
+        }
+    }
+
+    let ok: bool = !em.has_error;
+    if (!ok) { *err = em.error_msg; }
+    vec_free(&em.labels);
+    return ok;
+}

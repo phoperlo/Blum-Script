@@ -1,4 +1,4 @@
-//! Source loading: `import "file.blm";` expansion and process execution.
+﻿//! Source loading: `import "file.blm";` expansion and process execution.
 
 use std::collections::HashSet;
 use std::fs;
@@ -43,9 +43,33 @@ fn expand(path: &Path, seen: &mut HashSet<PathBuf>, depth: usize) -> Result<Stri
     Ok(out)
 }
 
-pub fn run_exe(path: &Path) -> Result<i32, String> {
+pub fn run_exe(path: &Path, args: &[String]) -> Result<i32, String> {
+    // Native images run directly.  A PE32+ image on a Unix host is not
+    // executable by the kernel, so fall back to Wine for those.
+    #[cfg(windows)]
     let status = std::process::Command::new(path)
+        .args(args)
         .status()
         .map_err(|e| format!("cannot run '{}': {}", path.display(), e))?;
+
+    #[cfg(not(windows))]
+    let status = {
+        let is_pe = fs::read(path)
+            .map(|b| b.starts_with(b"MZ"))
+            .unwrap_or(false);
+        if is_pe {
+            std::process::Command::new("wine")
+                .arg(path)
+                .args(args)
+                .status()
+                .map_err(|e| format!("cannot run '{}' with wine: {}", path.display(), e))?
+        } else {
+            std::process::Command::new(path)
+                .args(args)
+                .status()
+                .map_err(|e| format!("cannot run '{}': {}", path.display(), e))?
+        }
+    };
+
     Ok(status.code().unwrap_or(1))
 }

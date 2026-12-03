@@ -1,0 +1,907 @@
+// Three-address intermediate representation (IR) for the self-hosted compiler.
+// Mirrors `src/ir.rs`.
+
+enum IrPseudo {
+    IR_FRAME = 0,
+    IR_DATA = 1,
+    IR_RDATA = 2,
+    IR_FIRST_VREG = 3
+}
+
+enum IrKindTag {
+    IR_I8 = 1,
+    IR_I16 = 2,
+    IR_I32 = 3,
+    IR_I64 = 4,
+    IR_U64 = 5,
+    IR_F64 = 6,
+    IR_PTR = 7,
+    IR_AGG = 8
+}
+
+struct IrKind {
+    tag: int;
+    size: int;
+}
+
+func ir_kind_make(tag: int, size: int) -> IrKind {
+    return IrKind { tag: tag, size: size };
+}
+
+func ir_kind_prim(tag: int) -> IrKind {
+    var sz: int = 8;
+    if (tag == IR_I8) { sz = 1; }
+    else if (tag == IR_I16) { sz = 2; }
+    else if (tag == IR_I32) { sz = 4; }
+    return IrKind { tag: tag, size: sz };
+}
+
+func ir_kind_agg(size: int) -> IrKind {
+    return IrKind { tag: IR_AGG, size: size };
+}
+
+func ir_kind_box(a: *Arena, k: IrKind) -> *IrKind {
+    let p: *IrKind = cast<*IrKind>(arena_alloc(a, sizeof(IrKind)));
+    *p = k;
+    return p;
+}
+
+func ir_kind_size(k: IrKind) -> int {
+    if (k.tag == IR_I8) { return 1; }
+    if (k.tag == IR_I16) { return 2; }
+    if (k.tag == IR_I32) { return 4; }
+    if (k.tag == IR_AGG) { return k.size; }
+    return 8;
+}
+
+func ir_kind_is_float(k: IrKind) -> bool { return k.tag == IR_F64; }
+func ir_kind_is_agg(k: IrKind) -> bool { return k.tag == IR_AGG; }
+func ir_kind_is_ptr(k: IrKind) -> bool { return k.tag == IR_PTR; }
+func ir_kind_is_unsigned(k: IrKind) -> bool { return k.tag == IR_U64 || k.tag == IR_PTR; }
+
+func ir_kind_mem_width(k: IrKind) -> int {
+    if (k.tag == IR_AGG) { return 0; }
+    let s: int = ir_kind_size(k);
+    if (s > 8) { return 8; }
+    return s;
+}
+
+func ir_kind_name(k: IrKind) -> string {
+    switch (k.tag) {
+        case IR_I8:  return "i8";
+        case IR_I16: return "i16";
+        case IR_I32: return "i32";
+        case IR_I64: return "i64";
+        case IR_U64: return "u64";
+        case IR_F64: return "f64";
+        case IR_PTR: return "ptr";
+        default:     return "agg";
+    }
+}
+
+enum IrIBin {
+    IBIN_ADD = 1,
+    IBIN_SUB = 2,
+    IBIN_MUL = 3,
+    IBIN_AND = 4,
+    IBIN_OR = 5,
+    IBIN_XOR = 6,
+    IBIN_SHL = 7,
+    IBIN_SHR = 8,
+    IBIN_SAR = 9
+}
+
+enum IrFBin {
+    FBIN_ADD = 1,
+    FBIN_SUB = 2,
+    FBIN_MUL = 3,
+    FBIN_DIV = 4
+}
+
+enum IrCmp {
+    ICMP_EQ = 1,
+    ICMP_NE = 2,
+    ICMP_LT = 3,
+    ICMP_LE = 4,
+    ICMP_GT = 5,
+    ICMP_GE = 6
+}
+
+enum IrIUn {
+    IUN_NEG = 1,
+    IUN_NOT = 2,
+    IUN_BITNOT = 3
+}
+
+enum IrFUn {
+    FUN_NEG = 1,
+    FUN_NOT = 2
+}
+
+enum IrInstOp {
+    INST_CONST = 1,
+    INST_FCONST = 2,
+    INST_ADDR_GLOBAL = 3,
+    INST_ADDR_RDATA = 4,
+    INST_ADDR_LOCAL = 5,
+    INST_LEA_BASE = 6,
+    INST_ZERO = 7,
+    INST_COPY = 8,
+    INST_LOAD = 9,
+    INST_STORE = 10,
+    INST_MEMCOPY = 11,
+    INST_BIN = 12,
+    INST_IDIV = 13,
+    INST_FBIN = 14,
+    INST_ICMP = 15,
+    INST_FCMP = 16,
+    INST_UN = 17,
+    INST_FUN = 18,
+    INST_LEA = 19,
+    INST_CAST = 20,
+    INST_CALL = 21,
+    INST_LINE = 22,
+    INST_RTCALL = 23
+}
+
+struct IrInst {
+    op: int;
+    has_dst: bool;
+    dst: int;
+    a: int;
+    b: int;
+    subop: int;
+    disp: int;
+    scale: int;
+    bytes: int;
+    flag1: bool;
+    flag2: bool;
+    ret_slot: int;
+    kind1: IrKind;
+    kind2: IrKind;
+    name: string;
+    args: PtrVec;
+    kinds: PtrVec;
+}
+
+func ir_inst_alloc(ar: *Arena, op: int) -> *IrInst {
+    let i: *IrInst = cast<*IrInst>(arena_alloc(ar, sizeof(IrInst)));
+    i->op = op;
+    i->args = PtrVec { data: null, len: 0, cap: 0 };
+    i->kinds = PtrVec { data: null, len: 0, cap: 0 };
+    i->name = "";
+    i->kind1 = ir_kind_prim(IR_I64);
+    i->kind2 = ir_kind_prim(IR_I64);
+    return i;
+}
+
+func ir_mk_const(ar: *Arena, dst: int, imm: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_CONST);
+    i->has_dst = true; i->dst = dst; i->a = imm;
+    return i;
+}
+
+func ir_mk_fconst(ar: *Arena, dst: int, fbits: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_FCONST);
+    i->has_dst = true; i->dst = dst; i->a = fbits;
+    return i;
+}
+
+func ir_mk_addr_global(ar: *Arena, dst: int, off: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_ADDR_GLOBAL);
+    i->has_dst = true; i->dst = dst; i->a = off;
+    return i;
+}
+
+func ir_mk_addr_rdata(ar: *Arena, dst: int, off: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_ADDR_RDATA);
+    i->has_dst = true; i->dst = dst; i->a = off;
+    return i;
+}
+
+func ir_mk_addr_local(ar: *Arena, dst: int, disp: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_ADDR_LOCAL);
+    i->has_dst = true; i->dst = dst; i->disp = disp;
+    return i;
+}
+
+func ir_mk_lea_base(ar: *Arena, dst: int, base: int, disp: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_LEA_BASE);
+    i->has_dst = true; i->dst = dst; i->a = base; i->disp = disp;
+    return i;
+}
+
+func ir_mk_zero(ar: *Arena, dst_addr: int, bytes: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_ZERO);
+    i->a = dst_addr; i->bytes = bytes;
+    return i;
+}
+
+func ir_mk_line(ar: *Arena, line: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_LINE);
+    i->a = line;
+    return i;
+}
+
+func ir_mk_copy(ar: *Arena, dst: int, src: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_COPY);
+    i->has_dst = true; i->dst = dst; i->a = src;
+    return i;
+}
+
+func ir_mk_load(ar: *Arena, dst: int, base: int, disp: int, k: IrKind) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_LOAD);
+    i->has_dst = true; i->dst = dst; i->a = base; i->disp = disp; i->kind1 = k;
+    return i;
+}
+
+func ir_mk_store(ar: *Arena, base: int, disp: int, src: int, k: IrKind) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_STORE);
+    i->a = base; i->disp = disp; i->b = src; i->kind1 = k;
+    return i;
+}
+
+func ir_mk_memcopy(ar: *Arena, dst_addr: int, src_addr: int, bytes: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_MEMCOPY);
+    i->a = dst_addr; i->b = src_addr; i->bytes = bytes;
+    return i;
+}
+
+func ir_mk_bin(ar: *Arena, dst: int, op: int, a: int, b: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_BIN);
+    i->has_dst = true; i->dst = dst; i->subop = op; i->a = a; i->b = b;
+    return i;
+}
+
+func ir_mk_idiv(ar: *Arena, dst: int, a: int, b: int, unsign: bool, rem: bool) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_IDIV);
+    i->has_dst = true; i->dst = dst; i->a = a; i->b = b; i->flag1 = unsign; i->flag2 = rem;
+    return i;
+}
+
+func ir_mk_fbin(ar: *Arena, dst: int, op: int, a: int, b: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_FBIN);
+    i->has_dst = true; i->dst = dst; i->subop = op; i->a = a; i->b = b;
+    return i;
+}
+
+func ir_mk_icmp(ar: *Arena, dst: int, cc: int, a: int, b: int, unsign: bool) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_ICMP);
+    i->has_dst = true; i->dst = dst; i->subop = cc; i->a = a; i->b = b; i->flag1 = unsign;
+    return i;
+}
+
+func ir_mk_fcmp(ar: *Arena, dst: int, cc: int, a: int, b: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_FCMP);
+    i->has_dst = true; i->dst = dst; i->subop = cc; i->a = a; i->b = b;
+    return i;
+}
+
+func ir_mk_un(ar: *Arena, dst: int, op: int, a: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_UN);
+    i->has_dst = true; i->dst = dst; i->subop = op; i->a = a;
+    return i;
+}
+
+func ir_mk_fun(ar: *Arena, dst: int, op: int, a: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_FUN);
+    i->has_dst = true; i->dst = dst; i->subop = op; i->a = a;
+    return i;
+}
+
+func ir_mk_lea(ar: *Arena, dst: int, base: int, index: int, scale: int, disp: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_LEA);
+    i->has_dst = true; i->dst = dst; i->a = base; i->b = index; i->scale = scale; i->disp = disp;
+    return i;
+}
+
+func ir_mk_cast(ar: *Arena, dst: int, from_k: IrKind, to_k: IrKind, src: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_CAST);
+    i->has_dst = true; i->dst = dst; i->kind1 = from_k; i->kind2 = to_k; i->a = src;
+    return i;
+}
+
+func ir_mk_call(
+    ar: *Arena,
+    has_dst: bool,
+    dst: int,
+    name: string,
+    args: PtrVec,
+    kinds: PtrVec,
+    variadic: bool,
+    ret: IrKind,
+    has_ret_slot: bool,
+    ret_slot: int
+) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_CALL);
+    i->has_dst = has_dst; i->dst = dst; i->name = name;
+    i->args = args; i->kinds = kinds;
+    i->flag1 = variadic; i->kind1 = ret;
+    i->flag2 = has_ret_slot; i->ret_slot = ret_slot;
+    return i;
+}
+
+func ir_mk_rtcall(ar: *Arena, has_dst: bool, dst: int, name: string, gpr: PtrVec, has_xmm: bool, xmm: int) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_RTCALL);
+    i->has_dst = has_dst; i->dst = dst; i->name = name;
+    i->args = gpr; i->flag2 = has_xmm; i->a = xmm;
+    return i;
+}
+
+enum IrGpMask {
+    GP_AX = 1,
+    GP_CX = 2,
+    GP_DX = 4,
+    GP_BX = 8,
+    GP_SP = 16,
+    GP_BP = 32,
+    GP_SI = 64,
+    GP_DI = 128,
+    GP_R8 = 256,
+    GP_R9 = 512,
+    GP_R10 = 1024,
+    GP_R11 = 2048,
+    GP_R12 = 4096,
+    GP_R13 = 8192,
+    GP_R14 = 16384,
+    GP_R15 = 32768,
+    GP_CALLEE_SAVED = 61640, // BX | SI | DI | R12 | R13 | R14 | R15
+    GP_CALLER_SAVED = 3847,  // AX | CX | DX | R8 | R9 | R10 | R11
+    GP_ALLOC = 65487         // CALLEE | CALLER
+}
+
+func ir_inst_has_effect(i: *IrInst) -> bool {
+    let op: int = i->op;
+    return op == INST_STORE || op == INST_MEMCOPY || op == INST_ZERO ||
+           op == INST_CALL || op == INST_RTCALL || op == INST_LINE;
+}
+
+func ir_inst_is_pure(i: *IrInst) -> bool {
+    return !ir_inst_has_effect(i);
+}
+
+func ir_inst_uses(i: *IrInst, out: *PtrVec) {
+    out->len = 0;
+    switch (i->op) {
+        case INST_CONST:
+        case INST_FCONST:
+        case INST_ADDR_GLOBAL:
+        case INST_ADDR_RDATA:
+        case INST_ADDR_LOCAL:
+        case INST_LINE:
+            break;
+        case INST_LEA_BASE:
+        case INST_COPY:
+        case INST_LOAD:
+        case INST_UN:
+        case INST_FUN:
+        case INST_CAST:
+            vec_push(out, i->a);
+            break;
+        case INST_ZERO:
+            vec_push(out, i->a);
+            break;
+        case INST_STORE:
+            vec_push(out, i->a);
+            vec_push(out, i->b);
+            break;
+        case INST_MEMCOPY:
+        case INST_BIN:
+        case INST_IDIV:
+        case INST_FBIN:
+        case INST_ICMP:
+        case INST_FCMP:
+        case INST_LEA:
+            vec_push(out, i->a);
+            vec_push(out, i->b);
+            break;
+        case INST_CALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                vec_push(out, vec_get(&i->args, k));
+            }
+            break;
+        case INST_RTCALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                vec_push(out, vec_get(&i->args, k));
+            }
+            if (i->flag2) {
+                vec_push(out, i->a);
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+func ir_inst_clobbers(i: *IrInst) -> int {
+    switch (i->op) {
+        case INST_IDIV:
+            return GP_AX | GP_DX | GP_CX;
+        case INST_ZERO:
+            return GP_AX | GP_CX;
+        case INST_BIN:
+            if (i->subop == IBIN_SHL || i->subop == IBIN_SHR || i->subop == IBIN_SAR) {
+                return GP_AX | GP_CX;
+            }
+            return GP_AX;
+        case INST_ICMP:
+        case INST_FCMP:
+        case INST_UN:
+        case INST_CAST:
+            return GP_AX;
+        case INST_FUN:
+            return GP_AX | GP_R11;
+        case INST_MEMCOPY:
+            return GP_AX | GP_CX | GP_DX | GP_SI | GP_DI;
+        case INST_CALL: {
+            var m: int = GP_CALLER_SAVED;
+            for (var k: int = 0; k < i->kinds.len; k++) {
+                let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+                if (ir_kind_is_agg(*kp) && ir_kind_size(*kp) > 8) {
+                    m = m | GP_SI | GP_DI;
+                    break;
+                }
+            }
+            return m;
+        }
+        case INST_RTCALL:
+            return GP_CALLER_SAVED;
+        default:
+            return 0;
+    }
+}
+
+func ir_inst_clobbers_xmm(i: *IrInst) -> bool {
+    return i->op == INST_CALL || i->op == INST_RTCALL || i->op == INST_MEMCOPY;
+}
+
+enum IrSlotKind {
+    SLOT_GPR = 1,
+    SLOT_XMM = 2,
+    SLOT_STACK = 3
+}
+
+struct IrSlot {
+    kind: int;
+    idx: int;
+}
+
+func ir_abi_slots(ar: *Arena, kinds: *PtrVec, gpr_start: int, out: *PtrVec) {
+    out->len = 0;
+    for (var i: int = 0; i < kinds->len; i++) {
+        let kp: *IrKind = cast<*IrKind>(vec_get(kinds, i));
+        let pos: int = gpr_start + i;
+        let sl: *IrSlot = cast<*IrSlot>(arena_alloc(ar, sizeof(IrSlot)));
+        if (pos < 4) {
+            if (ir_kind_is_float(*kp)) {
+                sl->kind = SLOT_XMM;
+                sl->idx = pos;
+            } else {
+                sl->kind = SLOT_GPR;
+                sl->idx = pos;
+            }
+        } else {
+            sl->kind = SLOT_STACK;
+            sl->idx = pos - 4;
+        }
+        vec_push(out, cast<int>(sl));
+    }
+}
+
+enum IrTermKind {
+    TERM_NONE = 0,
+    TERM_GOTO = 1,
+    TERM_BRANCH = 2,
+    TERM_RET = 3,
+    TERM_TRAP = 4
+}
+
+struct IrTerm {
+    kind: int;
+    b1: int;
+    b2: int;
+    val: int;
+    has_val: bool;
+}
+
+func ir_term_none() -> IrTerm {
+    return IrTerm { kind: TERM_NONE, b1: 0, b2: 0, val: 0, has_val: false };
+}
+
+func ir_term_uses(t: *IrTerm, out: *PtrVec) {
+    out->len = 0;
+    if (t->kind == TERM_BRANCH) {
+        vec_push(out, t->val);
+    } else if (t->kind == TERM_RET && t->has_val) {
+        vec_push(out, t->val);
+    }
+}
+
+func ir_term_succs(t: *IrTerm, out: *PtrVec) {
+    out->len = 0;
+    if (t->kind == TERM_GOTO) {
+        vec_push(out, t->b1);
+    } else if (t->kind == TERM_BRANCH) {
+        vec_push(out, t->b1);
+        vec_push(out, t->b2);
+    }
+}
+
+struct IrBlock {
+    insts: PtrVec;
+    term: IrTerm;
+    label: string;
+}
+
+struct IrHome {
+    is_xmm: bool;
+    reg: int;
+    disp: int;
+    width: int;
+}
+
+struct IrSave {
+    reg: int;
+    disp: int;
+}
+
+struct IrFunc {
+    arena: *Arena;
+    name: string;
+    kinds: PtrVec;
+    blocks: PtrVec;
+    variadic: bool;
+    ret: IrKind;
+    frame: int;
+    saves: PtrVec;
+    param_homes: PtrVec;
+    has_ret_buf: bool;
+    ret_buf_disp: int;
+    ret_buf_size: int;
+}
+
+func ir_func_kind(f: *IrFunc, v: int) -> IrKind {
+    let kp: *IrKind = cast<*IrKind>(vec_get(&f->kinds, v));
+    return *kp;
+}
+
+func ir_func_inst_count(f: *IrFunc) -> int {
+    var total: int = 0;
+    for (var i: int = 0; i < f->blocks.len; i++) {
+        let b: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, i));
+        total += b->insts.len + 1;
+    }
+    return total;
+}
+
+// ---------------- Builder ----------------
+
+struct IrBuilder {
+    arena: *Arena;
+    f: *IrFunc;
+    cur: int;
+}
+
+func ir_b_new(a: *Arena, name: string, ret: IrKind, variadic: bool) -> IrBuilder {
+    let f: *IrFunc = cast<*IrFunc>(arena_alloc(a, sizeof(IrFunc)));
+    f->arena = a;
+    f->name = name;
+    f->kinds = vec_new(32);
+    for (var i: int = 0; i < 3; i++) {
+        vec_push(&f->kinds, cast<int>(ir_kind_box(a, ir_kind_prim(IR_PTR))));
+    }
+    f->blocks = vec_new(16);
+    let b0: *IrBlock = cast<*IrBlock>(arena_alloc(a, sizeof(IrBlock)));
+    b0->insts = vec_new(16);
+    b0->term = ir_term_none();
+    b0->label = "";
+    vec_push(&f->blocks, cast<int>(b0));
+
+    f->variadic = variadic;
+    f->ret = ret;
+    f->frame = 0;
+    f->saves = vec_new(8);
+    f->param_homes = vec_new(8);
+    f->has_ret_buf = false;
+    f->ret_buf_disp = 0;
+    f->ret_buf_size = 0;
+
+    return IrBuilder { arena: a, f: f, cur: 0 };
+}
+
+func ir_b_cur_block(b: *IrBuilder) -> *IrBlock {
+    return cast<*IrBlock>(vec_get(&b->f->blocks, b->cur));
+}
+
+func ir_b_vreg(b: *IrBuilder, k: IrKind) -> int {
+    let id: int = b->f->kinds.len;
+    vec_push(&b->f->kinds, cast<int>(ir_kind_box(b->arena, k)));
+    return id;
+}
+
+func ir_b_push(b: *IrBuilder, i: *IrInst) {
+    let blk: *IrBlock = ir_b_cur_block(b);
+    vec_push(&blk->insts, cast<int>(i));
+}
+
+func ir_b_set_term(b: *IrBuilder, t: IrTerm) {
+    let blk: *IrBlock = ir_b_cur_block(b);
+    blk->term = t;
+}
+
+func ir_b_has_term(b: *IrBuilder) -> bool {
+    let blk: *IrBlock = ir_b_cur_block(b);
+    return blk->term.kind != TERM_NONE;
+}
+
+func ir_b_block(b: *IrBuilder) -> int {
+    let id: int = b->f->blocks.len;
+    let blk: *IrBlock = cast<*IrBlock>(arena_alloc(b->arena, sizeof(IrBlock)));
+    blk->insts = vec_new(16);
+    blk->term = ir_term_none();
+    blk->label = "";
+    vec_push(&b->f->blocks, cast<int>(blk));
+    b->cur = id;
+    return id;
+}
+
+func ir_b_switch(b: *IrBuilder, bid: int) {
+    b->cur = bid;
+}
+
+func ir_b_label(b: *IrBuilder, s: string) {
+    let blk: *IrBlock = ir_b_cur_block(b);
+    if (len(blk->label) == 0) {
+        blk->label = s;
+    }
+}
+
+func ir_b_alloc(b: *IrBuilder, size: int) -> int {
+    var s: int = size;
+    if (s < 1) { s = 1; }
+    s = (s + 7) & (-8);
+    b->f->frame += s;
+    return -(b->f->frame);
+}
+
+// ---------------- Dump (--emit-ir) ----------------
+
+func ir_buf_str(out: *ByteBuf, s: string) {
+    let n: int = len(s);
+    if (n > 0) { buf_push_bytes(out, cast<*byte>(s), n); }
+}
+
+func ir_buf_int(out: *ByteBuf, v: int) {
+    if (v == 0) {
+        buf_push(out, '0');
+        return;
+    }
+    var n: int = v;
+    if (n < 0) {
+        buf_push(out, '-');
+        if (n == (1 << 63)) {
+            ir_buf_str(out, "9223372036854775808");
+            return;
+        }
+        n = -n;
+    }
+    var tmp: byte[32];
+    var len_: int = 0;
+    while (n > 0) {
+        tmp[len_] = cast<byte>('0' + (n % 10));
+        len_++;
+        n = n / 10;
+    }
+    var k: int = len_ - 1;
+    while (k >= 0) {
+        buf_push(out, cast<int>(tmp[k]));
+        k--;
+    }
+}
+
+func ir_buf_signed_off(out: *ByteBuf, v: int) {
+    if (v >= 0) { buf_push(out, '+'); }
+    ir_buf_int(out, v);
+}
+
+func ir_buf_vreg(out: *ByteBuf, r: int) {
+    if (r == IR_FRAME) { ir_buf_str(out, "rbp"); return; }
+    if (r == IR_DATA)  { ir_buf_str(out, "data"); return; }
+    if (r == IR_RDATA) { ir_buf_str(out, "rdata"); return; }
+    buf_push(out, 'v');
+    ir_buf_int(out, r);
+}
+
+func ir_ibin_name(op: int) -> string {
+    switch (op) {
+        case IBIN_ADD: return "add";
+        case IBIN_SUB: return "sub";
+        case IBIN_MUL: return "mul";
+        case IBIN_AND: return "and";
+        case IBIN_OR:  return "or";
+        case IBIN_XOR: return "xor";
+        case IBIN_SHL: return "shl";
+        case IBIN_SHR: return "shr";
+        default:       return "sar";
+    }
+}
+
+func ir_fbin_name(op: int) -> string {
+    switch (op) {
+        case FBIN_ADD: return "fadd";
+        case FBIN_SUB: return "fsub";
+        case FBIN_MUL: return "fmul";
+        default:       return "fdiv";
+    }
+}
+
+func ir_cmp_name(cc: int) -> string {
+    switch (cc) {
+        case ICMP_EQ: return "eq";
+        case ICMP_NE: return "ne";
+        case ICMP_LT: return "lt";
+        case ICMP_LE: return "le";
+        case ICMP_GT: return "gt";
+        default:      return "ge";
+    }
+}
+
+func ir_fmt_inst(out: *ByteBuf, i: *IrInst) {
+    switch (i->op) {
+        case INST_CONST:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); ir_buf_int(out, i->a);
+            break;
+        case INST_FCONST:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = fbits("); ir_buf_int(out, i->a); buf_push(out, ')');
+            break;
+        case INST_ADDR_GLOBAL:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = &data+"); ir_buf_int(out, i->a);
+            break;
+        case INST_ADDR_RDATA:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = &rdata+"); ir_buf_int(out, i->a);
+            break;
+        case INST_ADDR_LOCAL:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = &rbp"); ir_buf_signed_off(out, i->disp);
+            break;
+        case INST_LEA_BASE:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = lea "); ir_buf_vreg(out, i->a); buf_push(out, ' '); ir_buf_signed_off(out, i->disp);
+            break;
+        case INST_ZERO:
+            ir_buf_str(out, "zero "); ir_buf_int(out, i->bytes); ir_buf_str(out, " @ "); ir_buf_vreg(out, i->a);
+            break;
+        case INST_LINE:
+            ir_buf_str(out, "line "); ir_buf_int(out, i->a);
+            break;
+        case INST_COPY:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = copy "); ir_buf_vreg(out, i->a);
+            break;
+        case INST_LOAD:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = load."); ir_buf_str(out, ir_kind_name(i->kind1));
+            ir_buf_str(out, " ["); ir_buf_vreg(out, i->a); buf_push(out, ']'); ir_buf_signed_off(out, i->disp);
+            break;
+        case INST_STORE:
+            ir_buf_str(out, "store."); ir_buf_str(out, ir_kind_name(i->kind1));
+            ir_buf_str(out, " ["); ir_buf_vreg(out, i->a); buf_push(out, ']'); ir_buf_signed_off(out, i->disp);
+            ir_buf_str(out, ", "); ir_buf_vreg(out, i->b);
+            break;
+        case INST_MEMCOPY:
+            ir_buf_str(out, "memcpy "); ir_buf_vreg(out, i->a); ir_buf_str(out, " <- ");
+            ir_buf_vreg(out, i->b); ir_buf_str(out, ", "); ir_buf_int(out, i->bytes);
+            break;
+        case INST_BIN:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); ir_buf_str(out, ir_ibin_name(i->subop));
+            buf_push(out, ' '); ir_buf_vreg(out, i->a); ir_buf_str(out, ", "); ir_buf_vreg(out, i->b);
+            break;
+        case INST_IDIV:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = ");
+            if (i->flag2) { ir_buf_str(out, "rem"); } else { ir_buf_str(out, "div"); }
+            if (i->flag1) { buf_push(out, 'u'); } else { buf_push(out, 's'); }
+            buf_push(out, ' '); ir_buf_vreg(out, i->a); ir_buf_str(out, ", "); ir_buf_vreg(out, i->b);
+            break;
+        case INST_FBIN:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); ir_buf_str(out, ir_fbin_name(i->subop));
+            buf_push(out, ' '); ir_buf_vreg(out, i->a); ir_buf_str(out, ", "); ir_buf_vreg(out, i->b);
+            break;
+        case INST_ICMP:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = cmp");
+            if (i->flag1) { buf_push(out, 'u'); } else { buf_push(out, 's'); }
+            ir_buf_str(out, ir_cmp_name(i->subop));
+            buf_push(out, ' '); ir_buf_vreg(out, i->a); ir_buf_str(out, ", "); ir_buf_vreg(out, i->b);
+            break;
+        case INST_FCMP:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = fcmp"); ir_buf_str(out, ir_cmp_name(i->subop));
+            buf_push(out, ' '); ir_buf_vreg(out, i->a); ir_buf_str(out, ", "); ir_buf_vreg(out, i->b);
+            break;
+        case INST_UN:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = ");
+            if (i->subop == IUN_NEG) { ir_buf_str(out, "Neg "); }
+            else if (i->subop == IUN_NOT) { ir_buf_str(out, "Not "); }
+            else { ir_buf_str(out, "BitNot "); }
+            ir_buf_vreg(out, i->a);
+            break;
+        case INST_FUN:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = ");
+            if (i->subop == FUN_NEG) { ir_buf_str(out, "fNeg "); } else { ir_buf_str(out, "fNot "); }
+            ir_buf_vreg(out, i->a);
+            break;
+        case INST_LEA:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = lea "); ir_buf_vreg(out, i->a);
+            ir_buf_str(out, " + "); ir_buf_vreg(out, i->b); buf_push(out, '*');
+            ir_buf_int(out, 1 << i->scale); buf_push(out, ' '); ir_buf_signed_off(out, i->disp);
+            break;
+        case INST_CAST:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = cast ");
+            ir_buf_str(out, ir_kind_name(i->kind1)); ir_buf_str(out, " -> ");
+            ir_buf_str(out, ir_kind_name(i->kind2)); buf_push(out, ' '); ir_buf_vreg(out, i->a);
+            break;
+        case INST_CALL:
+            if (i->has_dst) { ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); }
+            ir_buf_str(out, "call "); ir_buf_str(out, i->name); buf_push(out, '(');
+            for (var k: int = 0; k < i->args.len; k++) {
+                if (k > 0) { ir_buf_str(out, ", "); }
+                ir_buf_vreg(out, vec_get(&i->args, k));
+            }
+            buf_push(out, ')');
+            break;
+        case INST_RTCALL:
+            if (i->has_dst) { ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); }
+            ir_buf_str(out, "call @"); ir_buf_str(out, i->name); buf_push(out, '(');
+            for (var k: int = 0; k < i->args.len; k++) {
+                if (k > 0) { ir_buf_str(out, ", "); }
+                ir_buf_vreg(out, vec_get(&i->args, k));
+            }
+            if (i->flag2) {
+                if (i->args.len > 0) { ir_buf_str(out, ", "); }
+                ir_buf_str(out, "xmm "); ir_buf_vreg(out, i->a);
+            }
+            buf_push(out, ')');
+            break;
+        default:
+            break;
+    }
+}
+
+func ir_fmt_term(out: *ByteBuf, t: *IrTerm) {
+    if (t->kind == TERM_GOTO) {
+        ir_buf_str(out, "goto .B"); ir_buf_int(out, t->b1);
+    } else if (t->kind == TERM_BRANCH) {
+        ir_buf_str(out, "branch "); ir_buf_vreg(out, t->val);
+        ir_buf_str(out, " ? .B"); ir_buf_int(out, t->b1);
+        ir_buf_str(out, " : .B"); ir_buf_int(out, t->b2);
+    } else if (t->kind == TERM_RET) {
+        if (t->has_val) { ir_buf_str(out, "ret "); ir_buf_vreg(out, t->val); }
+        else { ir_buf_str(out, "ret"); }
+    } else if (t->kind == TERM_TRAP) {
+        ir_buf_str(out, "trap");
+    }
+}
+
+func ir_func_dump(a: *Arena, f: *IrFunc) -> string {
+    var out: ByteBuf = buf_new(1024);
+    ir_buf_str(&out, "func "); ir_buf_str(&out, f->name);
+    ir_buf_str(&out, "  ; ret "); ir_buf_str(&out, ir_kind_name(f->ret));
+    ir_buf_str(&out, ", frame "); ir_buf_int(&out, f->frame); ir_buf_str(&out, " bytes");
+    if (f->variadic) { ir_buf_str(&out, ", variadic"); }
+    buf_push(&out, 10);
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let b: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        ir_buf_str(&out, ".B"); ir_buf_int(&out, bi);
+        if (len(b->label) > 0) {
+            ir_buf_str(&out, "  ; "); ir_buf_str(&out, b->label);
+        }
+        buf_push(&out, 10);
+        for (var ii: int = 0; ii < b->insts.len; ii++) {
+            ir_buf_str(&out, "    ");
+            ir_fmt_inst(&out, cast<*IrInst>(vec_get(&b->insts, ii)));
+            buf_push(&out, 10);
+        }
+        if (b->term.kind != TERM_NONE) {
+            ir_buf_str(&out, "    ");
+            ir_fmt_term(&out, &b->term);
+            buf_push(&out, 10);
+        }
+    }
+    let s: string = arena_strndup(a, out.data, out.len);
+    buf_free(&out);
+    return s;
+}

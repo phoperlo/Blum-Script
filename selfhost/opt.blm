@@ -1,0 +1,647 @@
+// Middle-end IR optimizer for the self-hosted BlumScript compiler.
+// Mirrors `src/opt.rs`.
+
+func opt_def_counts(f: *IrFunc, counts: *PtrVec) {
+    counts->len = 0;
+    for (var i: int = 0; i < f->kinds.len; i++) {
+        vec_push(counts, 0);
+    }
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->has_dst) {
+                let d: int = inst->dst;
+                vec_set(counts, d, vec_get(counts, d) + 1);
+            }
+        }
+    }
+}
+
+func opt_use_counts(f: *IrFunc, counts: *PtrVec) {
+    counts->len = 0;
+    for (var i: int = 0; i < f->kinds.len; i++) {
+        vec_push(counts, 0);
+    }
+    var tmp: PtrVec = vec_new(8);
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            ir_inst_uses(inst, &tmp);
+            for (var k: int = 0; k < tmp.len; k++) {
+                let u: int = vec_get(&tmp, k);
+                if (u < counts->len) {
+                    vec_set(counts, u, vec_get(counts, u) + 1);
+                }
+            }
+        }
+        ir_term_uses(&blk->term, &tmp);
+        for (var k: int = 0; k < tmp.len; k++) {
+            let u: int = vec_get(&tmp, k);
+            if (u < counts->len) {
+                vec_set(counts, u, vec_get(counts, u) + 1);
+            }
+        }
+    }
+    vec_free(&tmp);
+}
+
+func opt_reachability(f: *IrFunc) -> int {
+    if (f->blocks.len == 0) { return 0; }
+    var seen: PtrVec = vec_new(f->blocks.len);
+    for (var i: int = 0; i < f->blocks.len; i++) { vec_push(&seen, 0); }
+    var stack: PtrVec = vec_new(f->blocks.len);
+    vec_set(&seen, 0, 1);
+    vec_push(&stack, 0);
+    var succs: PtrVec = vec_new(2);
+    while (stack.len > 0) {
+        let b: int = vec_pop(&stack);
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, b));
+        ir_term_succs(&blk->term, &succs);
+        for (var i: int = 0; i < succs.len; i++) {
+            let s: int = vec_get(&succs, i);
+            if (s >= 0 && s < seen.len && vec_get(&seen, s) == 0) {
+                vec_set(&seen, s, 1);
+                vec_push(&stack, s);
+            }
+        }
+    }
+    vec_free(&stack);
+    vec_free(&succs);
+
+    var n: int = 0;
+    for (var i: int = 0; i < f->blocks.len; i++) {
+        if (vec_get(&seen, i) == 0) {
+            let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, i));
+            if (blk->insts.len > 0 || blk->term.kind != TERM_TRAP) {
+                blk->insts.len = 0;
+                blk->term = IrTerm { kind: TERM_TRAP, b1: 0, b2: 0, val: 0, has_val: false };
+                n++;
+            }
+        }
+    }
+    vec_free(&seen);
+    return n;
+}
+
+func opt_f_finite(bits: int) -> bool {
+    return ((bits >> 52) & 0x7FF) != 0x7FF;
+}
+
+func opt_f_nan(bits: int) -> bool {
+    return (bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000;
+}
+
+func opt_bits_to_f(bits: int) -> float {
+    var b: int = bits;
+    return *cast<*float>(&b);
+}
+
+func opt_f_to_bits(v: float) -> int {
+    var f: float = v;
+    return *cast<*int>(&f);
+}
+
+func opt_cmp_i(cc: int, x: int, y: int, unsign: bool) -> int {
+    var a: int = x;
+    var b: int = y;
+    if (unsign) {
+        let flip: int = 1 << 63;
+        a = a ^ flip;
+        b = b ^ flip;
+    }
+    var r: bool = false;
+    switch (cc) {
+        case ICMP_EQ: r = a == b; break;
+        case ICMP_NE: r = a != b; break;
+        case ICMP_LT: r = a < b; break;
+        case ICMP_LE: r = a <= b; break;
+        case ICMP_GT: r = a > b; break;
+        default:      r = a >= b; break;
+    }
+    if (r) { return 1; }
+    return 0;
+}
+
+func opt_cmp_f(cc: int, bx: int, by: int) -> int {
+    if (opt_f_nan(bx) || opt_f_nan(by)) {
+        if (cc == ICMP_NE) { return 1; }
+        return 0;
+    }
+    let fx: float = opt_bits_to_f(bx);
+    let fy: float = opt_bits_to_f(by);
+    var r: bool = false;
+    switch (cc) {
+        case ICMP_EQ: r = fx == fy; break;
+        case ICMP_NE: r = fx != fy; break;
+        case ICMP_LT: r = fx < fy; break;
+        case ICMP_LE: r = fx <= fy; break;
+        case ICMP_GT: r = fx > fy; break;
+        default:      r = fx >= fy; break;
+    }
+    if (r) { return 1; }
+    return 0;
+}
+
+func opt_same_simple(a: *IrInst, b: *IrInst) -> bool {
+    if (a->op != b->op || a->has_dst != b->has_dst || a->dst != b->dst) { return false; }
+    return a->a == b->a && a->b == b->b && a->subop == b->subop && a->flag1 == b->flag1 && a->flag2 == b->flag2;
+}
+
+func opt_fold_inst(ar: *Arena, i: *IrInst, kkind: *PtrVec, kval: *PtrVec) -> *IrInst {
+    let op: int = i->op;
+    if (op == INST_COPY) {
+        let ks: int = vec_get(kkind, i->a);
+        if (ks == 1) { return ir_mk_const(ar, i->dst, vec_get(kval, i->a)); }
+        if (ks == 2) { return ir_mk_fconst(ar, i->dst, vec_get(kval, i->a)); }
+        return null;
+    }
+    if (op == INST_BIN) {
+        let ka: int = vec_get(kkind, i->a);
+        let kb: int = vec_get(kkind, i->b);
+        let sub: int = i->subop;
+        if (kb == 1) {
+            let c: int = vec_get(kval, i->b);
+            if ((sub == IBIN_ADD || sub == IBIN_OR || sub == IBIN_XOR ||
+                 sub == IBIN_SUB || sub == IBIN_SHL || sub == IBIN_SHR || sub == IBIN_SAR) && c == 0) {
+                return ir_mk_copy(ar, i->dst, i->a);
+            }
+            if (sub == IBIN_MUL && c == 1) { return ir_mk_copy(ar, i->dst, i->a); }
+            if (sub == IBIN_MUL && c == 0) { return ir_mk_const(ar, i->dst, 0); }
+            if (sub == IBIN_AND && c == -1) { return ir_mk_copy(ar, i->dst, i->a); }
+        }
+        if (ka == 1) {
+            let c: int = vec_get(kval, i->a);
+            if ((sub == IBIN_ADD || sub == IBIN_OR || sub == IBIN_XOR) && c == 0) {
+                return ir_mk_copy(ar, i->dst, i->b);
+            }
+            if (sub == IBIN_MUL && c == 1) { return ir_mk_copy(ar, i->dst, i->b); }
+            if (sub == IBIN_MUL && c == 0) { return ir_mk_const(ar, i->dst, 0); }
+            if (sub == IBIN_AND && c == -1) { return ir_mk_copy(ar, i->dst, i->b); }
+        }
+        if (ka != 1 || kb != 1) { return null; }
+        let x: int = vec_get(kval, i->a);
+        let y: int = vec_get(kval, i->b);
+        var r: int = 0;
+        switch (sub) {
+            case IBIN_ADD: r = x + y; break;
+            case IBIN_SUB: r = x - y; break;
+            case IBIN_MUL: r = x * y; break;
+            case IBIN_AND: r = x & y; break;
+            case IBIN_OR:  r = x | y; break;
+            case IBIN_XOR: r = x ^ y; break;
+            case IBIN_SHL:
+                if (y < 0 || y >= 64) { return null; }
+                r = x << y;
+                break;
+            case IBIN_SHR:
+                if (y < 0 || y >= 64) { return null; }
+                if (y == 0) { r = x; }
+                else {
+                    let mask: int = (1 << (64 - y)) - 1;
+                    r = (x >> y) & mask;
+                }
+                break;
+            default:
+                if (y < 0 || y >= 64) { return null; }
+                r = x >> y;
+                break;
+        }
+        return ir_mk_const(ar, i->dst, r);
+    }
+    if (op == INST_IDIV) {
+        if (vec_get(kkind, i->a) != 1 || vec_get(kkind, i->b) != 1) { return null; }
+        let x: int = vec_get(kval, i->a);
+        let y: int = vec_get(kval, i->b);
+        if (y == 0) { return null; }
+        if (i->flag1) {
+            if (x < 0 || y < 0) { return null; }
+            if (i->flag2) { return ir_mk_const(ar, i->dst, x % y); }
+            return ir_mk_const(ar, i->dst, x / y);
+        }
+        if (x == (1 << 63) && y == -1) { return null; }
+        if (i->flag2) { return ir_mk_const(ar, i->dst, x % y); }
+        return ir_mk_const(ar, i->dst, x / y);
+    }
+    if (op == INST_FBIN) {
+        if (vec_get(kkind, i->a) != 2 || vec_get(kkind, i->b) != 2) { return null; }
+        let fx: float = opt_bits_to_f(vec_get(kval, i->a));
+        let fy: float = opt_bits_to_f(vec_get(kval, i->b));
+        var fr: float = 0.0;
+        switch (i->subop) {
+            case FBIN_ADD: fr = fx + fy; break;
+            case FBIN_SUB: fr = fx - fy; break;
+            case FBIN_MUL: fr = fx * fy; break;
+            default:       fr = fx / fy; break;
+        }
+        let rbits: int = opt_f_to_bits(fr);
+        if (!opt_f_finite(rbits)) { return null; }
+        return ir_mk_fconst(ar, i->dst, rbits);
+    }
+    if (op == INST_ICMP) {
+        if (vec_get(kkind, i->a) != 1 || vec_get(kkind, i->b) != 1) { return null; }
+        let r: int = opt_cmp_i(i->subop, vec_get(kval, i->a), vec_get(kval, i->b), i->flag1);
+        return ir_mk_const(ar, i->dst, r);
+    }
+    if (op == INST_FCMP) {
+        if (vec_get(kkind, i->a) != 2 || vec_get(kkind, i->b) != 2) { return null; }
+        let r: int = opt_cmp_f(i->subop, vec_get(kval, i->a), vec_get(kval, i->b));
+        return ir_mk_const(ar, i->dst, r);
+    }
+    if (op == INST_UN) {
+        if (vec_get(kkind, i->a) != 1) { return null; }
+        let x: int = vec_get(kval, i->a);
+        var r: int = 0;
+        if (i->subop == IUN_NEG) { r = -x; }
+        else if (i->subop == IUN_NOT) { if (x == 0) { r = 1; } }
+        else { r = ~x; }
+        return ir_mk_const(ar, i->dst, r);
+    }
+    if (op == INST_FUN) {
+        if (vec_get(kkind, i->a) != 2) { return null; }
+        let bx: int = vec_get(kval, i->a);
+        if (i->subop == FUN_NEG) {
+            let fx: float = opt_bits_to_f(bx);
+            return ir_mk_fconst(ar, i->dst, opt_f_to_bits(-fx));
+        }
+        var r: int = 0;
+        if (!opt_f_nan(bx) && opt_bits_to_f(bx) == 0.0) { r = 1; }
+        return ir_mk_const(ar, i->dst, r);
+    }
+    if (op == INST_CAST) {
+        let kc: int = vec_get(kkind, i->a);
+        if (kc == 0) { return null; }
+        let cv: int = vec_get(kval, i->a);
+        if (i->kind1.tag == IR_F64 && i->kind2.tag == IR_F64) {
+            if (kc != 2) { return null; }
+            return ir_mk_fconst(ar, i->dst, cv);
+        }
+        if (i->kind2.tag == IR_F64) {
+            if (kc != 1) { return null; }
+            return ir_mk_fconst(ar, i->dst, opt_f_to_bits(to_float(cv)));
+        }
+        if (i->kind1.tag == IR_F64) {
+            if (kc != 2 || !opt_f_finite(cv)) { return null; }
+            return ir_mk_const(ar, i->dst, to_int(opt_bits_to_f(cv)));
+        }
+        if (kc != 1) { return null; }
+        return ir_mk_const(ar, i->dst, cv);
+    }
+    return null;
+}
+
+func opt_const_prop(f: *IrFunc) -> int {
+    let nv: int = f->kinds.len;
+    var defs: PtrVec = vec_new(nv);
+    opt_def_counts(f, &defs);
+    var kkind: PtrVec = vec_new(nv);
+    var kval: PtrVec = vec_new(nv);
+    for (var i: int = 0; i < nv; i++) { vec_push(&kkind, 0); vec_push(&kval, 0); }
+
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->op == INST_CONST && vec_get(&defs, inst->dst) == 1) {
+                vec_set(&kkind, inst->dst, 1);
+                vec_set(&kval, inst->dst, inst->a);
+            } else if (inst->op == INST_FCONST && vec_get(&defs, inst->dst) == 1) {
+                vec_set(&kkind, inst->dst, 2);
+                vec_set(&kval, inst->dst, inst->a);
+            }
+        }
+    }
+
+    var changed: int = 0;
+    for (var r: int = 0; r < 8; r++) {
+        var round: int = 0;
+        for (var bi: int = 0; bi < f->blocks.len; bi++) {
+            let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+            for (var ii: int = 0; ii < blk->insts.len; ii++) {
+                let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+                let nw: *IrInst = opt_fold_inst(f->arena, inst, &kkind, &kval);
+                if (nw != null && !opt_same_simple(nw, inst)) {
+                    if (nw->has_dst && vec_get(&defs, nw->dst) == 1) {
+                        if (nw->op == INST_CONST) {
+                            vec_set(&kkind, nw->dst, 1);
+                            vec_set(&kval, nw->dst, nw->a);
+                        } else if (nw->op == INST_FCONST) {
+                            vec_set(&kkind, nw->dst, 2);
+                            vec_set(&kval, nw->dst, nw->a);
+                        }
+                    }
+                    vec_set(&blk->insts, ii, cast<int>(nw));
+                    round++;
+                }
+            }
+        }
+        changed += round;
+        if (round == 0) { break; }
+    }
+
+    vec_free(&defs);
+    vec_free(&kkind);
+    vec_free(&kval);
+    return changed;
+}
+
+func opt_dce(f: *IrFunc) -> int {
+    let nv: int = f->kinds.len;
+    var removed: int = 0;
+    var used: PtrVec = vec_new(nv);
+    var tmp: PtrVec = vec_new(8);
+    for (var r: int = 0; r < 8; r++) {
+        used.len = 0;
+        for (var i: int = 0; i < nv; i++) { vec_push(&used, 0); }
+        for (var bi: int = 0; bi < f->blocks.len; bi++) {
+            let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+            for (var ii: int = 0; ii < blk->insts.len; ii++) {
+                ir_inst_uses(cast<*IrInst>(vec_get(&blk->insts, ii)), &tmp);
+                for (var k: int = 0; k < tmp.len; k++) {
+                    vec_set(&used, vec_get(&tmp, k), 1);
+                }
+            }
+            ir_term_uses(&blk->term, &tmp);
+            for (var k: int = 0; k < tmp.len; k++) {
+                vec_set(&used, vec_get(&tmp, k), 1);
+            }
+        }
+        var round: int = 0;
+        for (var bi: int = 0; bi < f->blocks.len; bi++) {
+            let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+            var w: int = 0;
+            for (var ii: int = 0; ii < blk->insts.len; ii++) {
+                let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+                if (inst->has_dst && ir_inst_is_pure(inst) && vec_get(&used, inst->dst) == 0) {
+                    round++;
+                } else {
+                    vec_set(&blk->insts, w, cast<int>(inst));
+                    w++;
+                }
+            }
+            blk->insts.len = w;
+        }
+        removed += round;
+        if (round == 0) { break; }
+    }
+    vec_free(&used);
+    vec_free(&tmp);
+    return removed;
+}
+
+func opt_drop_self_copies(f: *IrFunc) -> int {
+    var n: int = 0;
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        var w: int = 0;
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->op == INST_COPY && inst->dst == inst->a) {
+                n++;
+            } else {
+                vec_set(&blk->insts, w, cast<int>(inst));
+                w++;
+            }
+        }
+        blk->insts.len = w;
+    }
+    return n;
+}
+
+func opt_const_of(f: *IrFunc, defs: *PtrVec, uses: *PtrVec, v: int, out_c: *int) -> bool {
+    if (vec_get(defs, v) != 1 || vec_get(uses, v) != 1) { return false; }
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->has_dst && inst->dst == v) {
+                if (inst->op == INST_CONST) {
+                    *out_c = inst->a;
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+func opt_rewrite_def(f: *IrFunc, defs: *PtrVec, v: int, nw: *IrInst) -> bool {
+    if (vec_get(defs, v) != 1) { return false; }
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->has_dst && inst->dst == v) {
+                vec_set(&blk->insts, ii, cast<int>(nw));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+func opt_is_pow2(v: int) -> int {
+    if (v <= 0 || (v & (v - 1)) != 0) { return -1; }
+    var t: int = v;
+    var s: int = 0;
+    while ((t & 1) == 0) {
+        t = t >> 1;
+        s++;
+    }
+    return s;
+}
+
+func opt_strength_reduce(f: *IrFunc) -> int {
+    var n: int = 0;
+    var defs: PtrVec = vec_new(f->kinds.len);
+    var uses: PtrVec = vec_new(f->kinds.len);
+    opt_def_counts(f, &defs);
+    opt_use_counts(f, &uses);
+
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let cur: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (cur->op == INST_BIN && cur->subop == IBIN_MUL) {
+                var k: int = 0;
+                if (opt_const_of(f, &defs, &uses, cur->b, &k)) {
+                    let s: int = opt_is_pow2(k);
+                    if (s >= 0 && opt_rewrite_def(f, &defs, cur->b, ir_mk_const(f->arena, cur->b, s))) {
+                        vec_set(&blk->insts, ii, cast<int>(ir_mk_bin(f->arena, cur->dst, IBIN_SHL, cur->a, cur->b)));
+                        n++;
+                    }
+                } else if (opt_const_of(f, &defs, &uses, cur->a, &k)) {
+                    let s: int = opt_is_pow2(k);
+                    if (s >= 0 && opt_rewrite_def(f, &defs, cur->a, ir_mk_const(f->arena, cur->a, s))) {
+                        vec_set(&blk->insts, ii, cast<int>(ir_mk_bin(f->arena, cur->dst, IBIN_SHL, cur->b, cur->a)));
+                        n++;
+                    }
+                }
+            } else if (cur->op == INST_IDIV && cur->flag1) {
+                var k: int = 0;
+                if (opt_const_of(f, &defs, &uses, cur->b, &k)) {
+                    let s: int = opt_is_pow2(k);
+                    if (s >= 0) {
+                        var op: int = IBIN_SHR;
+                        var cst: int = s;
+                        if (cur->flag2) {
+                            op = IBIN_AND;
+                            cst = k - 1;
+                        }
+                        if (opt_rewrite_def(f, &defs, cur->b, ir_mk_const(f->arena, cur->b, cst))) {
+                            vec_set(&blk->insts, ii, cast<int>(ir_mk_bin(f->arena, cur->dst, op, cur->a, cur->b)));
+                            n++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vec_free(&defs);
+    vec_free(&uses);
+    return n;
+}
+
+func opt_algebraic(f: *IrFunc) -> int {
+    var n: int = 0;
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (inst->op == INST_BIN && inst->subop == IBIN_SUB && inst->a == inst->b) {
+                vec_set(&blk->insts, ii, cast<int>(ir_mk_const(f->arena, inst->dst, 0)));
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+func opt_replace_use(i: *IrInst, from_v: int, to_v: int) {
+    switch (i->op) {
+        case INST_COPY:
+        case INST_LOAD:
+        case INST_LEA_BASE:
+        case INST_UN:
+        case INST_FUN:
+        case INST_CAST:
+        case INST_ZERO:
+            if (i->a == from_v) { i->a = to_v; }
+            break;
+        case INST_STORE:
+        case INST_MEMCOPY:
+        case INST_BIN:
+        case INST_IDIV:
+        case INST_FBIN:
+        case INST_ICMP:
+        case INST_FCMP:
+        case INST_LEA:
+            if (i->a == from_v) { i->a = to_v; }
+            if (i->b == from_v) { i->b = to_v; }
+            break;
+        case INST_CALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                if (vec_get(&i->args, k) == from_v) { vec_set(&i->args, k, to_v); }
+            }
+            break;
+        case INST_RTCALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                if (vec_get(&i->args, k) == from_v) { vec_set(&i->args, k, to_v); }
+            }
+            if (i->flag2 && i->a == from_v) { i->a = to_v; }
+            break;
+        default:
+            break;
+    }
+}
+
+func opt_replace_use_term(t: *IrTerm, from_v: int, to_v: int) {
+    if (t->kind == TERM_BRANCH || (t->kind == TERM_RET && t->has_val)) {
+        if (t->val == from_v) { t->val = to_v; }
+    }
+}
+
+func opt_propagate_single_use_copies(f: *IrFunc) -> int {
+    var defs: PtrVec = vec_new(f->kinds.len);
+    var uses: PtrVec = vec_new(f->kinds.len);
+    opt_def_counts(f, &defs);
+    opt_use_counts(f, &uses);
+
+    var cand_dst: PtrVec = vec_new(16);
+    var cand_src: PtrVec = vec_new(16);
+
+    for (var bi: int = 0; bi < f->blocks.len; bi++) {
+        let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+        for (var ii: int = 0; ii < blk->insts.len; ii++) {
+            let i: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+            if (i->op == INST_COPY) {
+                let d: int = i->dst;
+                let s: int = i->a;
+                if (d == s || vec_get(&defs, d) != 1 || vec_get(&uses, d) != 1) { continue; }
+                if (vec_get(&defs, s) != 1) { continue; }
+                var ok: bool = false;
+                var p: int = ii - 1;
+                while (p >= 0) {
+                    let prev: *IrInst = cast<*IrInst>(vec_get(&blk->insts, p));
+                    if (prev->has_dst && prev->dst == s) { ok = true; break; }
+                    p--;
+                }
+                if (ok) {
+                    vec_push(&cand_dst, d);
+                    vec_push(&cand_src, s);
+                }
+            }
+        }
+    }
+
+    var n: int = 0;
+    for (var c: int = 0; c < cand_dst.len; c++) {
+        let dst: int = vec_get(&cand_dst, c);
+        let src: int = vec_get(&cand_src, c);
+        var removed: bool = false;
+        for (var bi: int = 0; bi < f->blocks.len; bi++) {
+            let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+            var w: int = 0;
+            for (var ii: int = 0; ii < blk->insts.len; ii++) {
+                let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
+                if (inst->op == INST_COPY && inst->dst == dst && inst->a == src) {
+                    removed = true;
+                } else {
+                    vec_set(&blk->insts, w, cast<int>(inst));
+                    w++;
+                }
+            }
+            blk->insts.len = w;
+        }
+        if (!removed) { continue; }
+        for (var bi: int = 0; bi < f->blocks.len; bi++) {
+            let blk: *IrBlock = cast<*IrBlock>(vec_get(&f->blocks, bi));
+            for (var ii: int = 0; ii < blk->insts.len; ii++) {
+                opt_replace_use(cast<*IrInst>(vec_get(&blk->insts, ii)), dst, src);
+            }
+            opt_replace_use_term(&blk->term, dst, src);
+        }
+        n++;
+    }
+
+    vec_free(&defs);
+    vec_free(&uses);
+    vec_free(&cand_dst);
+    vec_free(&cand_src);
+    return n;
+}
+
+func opt_optimize(f: *IrFunc) {
+    for (var r: int = 0; r < 8; r++) {
+        let c1: int = opt_reachability(f);
+        let c2: int = opt_const_prop(f);
+        let c3: int = opt_dce(f);
+        let c4: int = opt_drop_self_copies(f) + opt_strength_reduce(f) + opt_algebraic(f) + opt_propagate_single_use_copies(f);
+        let c5: int = opt_dce(f);
+        if (c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0) {
+            break;
+        }
+    }
+}

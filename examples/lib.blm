@@ -1,0 +1,37 @@
+// Shared library example.  There is no `main`: build it as a DLL or a .so.
+//
+//   blumsc build examples/lib.blm libblumscript.so
+//   blumsc build examples/lib.blm blumscript.dll
+//
+// Every top-level function and global is exported.  On Linux the exported
+// functions keep the BlumScript (Microsoft x64) calling convention; a C host
+// can call them through `__attribute__((ms_abi))`.
+
+var calls: int = 0;
+
+struct Pair {
+    a: int;
+    b: int;
+}
+
+func add(a: int, b: int) -> int {
+    calls++;
+    return a + b;
+}
+
+func mul(a: int, b: int) -> int {
+    calls++;
+    return a * b;
+}
+
+func pair_sum(p: *Pair) -> int {
+    return p->a + p->b;
+}
+
+func call_count() -> int {
+    return calls;
+}
+
+func scale(p: *float, k: float) {
+    *p = *p * k;
+}

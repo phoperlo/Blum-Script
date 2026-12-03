@@ -1,0 +1,423 @@
+import "std.blm";
+import "imports.blm";
+import "lexer.blm";
+import "types.blm";
+import "ast.blm";
+import "parser.blm";
+import "x64.blm";
+import "pe.blm";
+import "dwarf.blm";
+import "elf.blm";
+import "codeview.blm";
+import "coff.blm";
+import "elfobj.blm";
+import "runtime.blm";
+import "inline_asm.blm";
+import "ir.blm";
+import "irgen.blm";
+import "opt.blm";
+import "regalloc.blm";
+import "ircg.blm";
+import "interp.blm";
+import "codegen.blm";
+
+enum OutFmt {
+    FMT_NONE = 0,
+    FMT_EXE = 1,
+    FMT_DLL = 2,
+    FMT_OBJ = 3,
+    FMT_ELF = 4,
+    FMT_SO = 5,
+    FMT_ELFOBJ = 6
+}
+
+func parse_fmt_name(a: *Arena, s: string) -> int {
+    let low: string = ascii_lower(a, s);
+    if (str_eq(low, "exe") || str_eq(low, "pe") || str_eq(low, "pe32")) { return FMT_EXE; }
+    if (str_eq(low, "dll")) { return FMT_DLL; }
+    if (str_eq(low, "obj") || str_eq(low, "coff")) { return FMT_OBJ; }
+    if (str_eq(low, "elf") || str_eq(low, "elf64")) { return FMT_ELF; }
+    if (str_eq(low, "so") || str_eq(low, "shared")) { return FMT_SO; }
+    if (str_eq(low, "elfobj") || str_eq(low, "elf-o") || str_eq(low, "o")) { return FMT_ELFOBJ; }
+    return FMT_NONE;
+}
+
+func fmt_from_path(a: *Arena, p: string) -> int {
+    let ext: string = path_ext(a, p);
+    if (str_eq(ext, "exe") || str_eq(ext, "pe") || str_eq(ext, "pe32")) { return FMT_EXE; }
+    if (str_eq(ext, "dll")) { return FMT_DLL; }
+    if (str_eq(ext, "obj") || str_eq(ext, "coff")) { return FMT_OBJ; }
+    if (str_eq(ext, "o") || str_eq(ext, "elfobj")) { return FMT_ELFOBJ; }
+    if (str_eq(ext, "elf") || str_eq(ext, "elf64")) { return FMT_ELF; }
+    if (str_eq(ext, "so") || str_eq(ext, "dylib")) { return FMT_SO; }
+    return FMT_EXE;
+}
+
+func fmt_is_object(fmt: int) -> bool {
+    return fmt == FMT_OBJ || fmt == FMT_ELFOBJ;
+}
+
+func fmt_is_shared(fmt: int) -> bool {
+    return fmt == FMT_DLL || fmt == FMT_SO;
+}
+
+func fmt_is_linux(fmt: int) -> bool {
+    return fmt == FMT_ELF || fmt == FMT_SO || fmt == FMT_ELFOBJ;
+}
+
+func default_out_for_fmt(a: *Arena, input: string, fmt: int) -> string {
+    if (fmt == FMT_DLL) { return path_with_ext(a, input, "dll"); }
+    if (fmt == FMT_OBJ) { return path_with_ext(a, input, "obj"); }
+    if (fmt == FMT_ELF) { return path_with_ext(a, input, ""); }
+    if (fmt == FMT_SO) { return path_with_ext(a, input, "so"); }
+    if (fmt == FMT_ELFOBJ) { return path_with_ext(a, input, "o"); }
+    return path_with_ext(a, input, "exe");
+}
+
+func print_usage() {
+    print("BlumScript self-hosted compiler (blumsc 1.1.0)");
+    print("usage:");
+    print("  blumsc run    <file.blm> [--emit-ir] [-- <args>...]");
+    print("  blumsc build  <file.blm> [out] [-o out] [--lib|--shared] [--emit-obj] [--format <fmt>] [--emit-bytes] [--emit-ir] [--no-ir]");
+    print("  blumsc obj    <file.blm> [-o out.obj] [--format obj|elfobj]");
+    print("  blumsc hex    <file.blm>");
+    print("  blumsc check  <file.blm>");
+    print("  blumsc tokens <file.blm>");
+    print("  blumsc ast    <file.blm>");
+}
+
+func hex_nibble(n: int) -> byte {
+    let v: int = n & 15;
+    if (v < 10) { return cast<byte>('0' + v); }
+    return cast<byte>('a' + (v - 10));
+}
+
+func push_hex_fixed(b: *ByteBuf, val: int, digits: int) {
+    for (var shift: int = (digits - 1) * 4; shift >= 0; shift -= 4) {
+        buf_push(b, hex_nibble((val >> shift) & 15));
+    }
+}
+
+func print_hexdump(code: *ByteBuf, entry: int, rdata_len: int, data_len: int) {
+    var ebuf: ByteBuf = buf_new(32);
+    if (entry == 0) {
+        buf_push(&ebuf, '0');
+    } else {
+        var started: bool = false;
+        for (var s: int = 28; s >= 0; s -= 4) {
+            let d: int = (entry >> s) & 15;
+            if (d != 0 || started) {
+                started = true;
+                buf_push(&ebuf, hex_nibble(d));
+            }
+        }
+    }
+    buf_push(&ebuf, 0);
+    print("; .text  ", code->len, " bytes  entry +0x", cast<string>(ebuf.data), "  rdata ", rdata_len, "  data ", data_len);
+    buf_free(&ebuf);
+
+    var line: ByteBuf = buf_new(96);
+    var off: int = 0;
+    while (off < code->len) {
+        line.len = 0;
+        push_hex_fixed(&line, off, 8);
+        buf_push(&line, ' ');
+        buf_push(&line, ' ');
+        var chunk: int = code->len - off;
+        if (chunk > 16) { chunk = 16; }
+        for (var j: int = 0; j < chunk; j++) {
+            let b: int = cast<int>(*(code->data + off + j)) & 0xFF;
+            push_hex_fixed(&line, b, 2);
+            buf_push(&line, ' ');
+        }
+        for (var j: int = chunk; j < 16; j++) {
+            buf_push(&line, ' ');
+            buf_push(&line, ' ');
+            buf_push(&line, ' ');
+        }
+        buf_push(&line, ' ');
+        for (var j: int = 0; j < chunk; j++) {
+            let c: int = cast<int>(*(code->data + off + j)) & 0xFF;
+            if (c >= 0x20 && c < 0x7F) {
+                buf_push(&line, cast<byte>(c));
+            } else {
+                buf_push(&line, '.');
+            }
+        }
+        buf_push(&line, 0);
+        print(cast<string>(line.data));
+        off += 16;
+    }
+    buf_free(&line);
+}
+
+func main() -> int {
+    if (argc() < 2) {
+        print_usage();
+        return 1;
+    }
+    let cmd: string = argv(1);
+    if (str_eq(cmd, "-h") || str_eq(cmd, "--help") || str_eq(cmd, "help")) {
+        print_usage();
+        return 0;
+    }
+    if (str_eq(cmd, "-V") || str_eq(cmd, "--version") || str_eq(cmd, "version")) {
+        print("blumsc 1.1.0");
+        return 0;
+    }
+    if (argc() < 3) {
+        print_usage();
+        return 1;
+    }
+    let path: string = argv(2);
+    var arena: Arena = arena_new();
+    var out_path: string = "";
+    var fmt: int = FMT_NONE;
+    var library: bool = false;
+    var emit_obj: bool = str_eq(cmd, "obj");
+    var emit_bytes: bool = str_eq(cmd, "hex");
+    var use_ir: bool = true;
+    var dump_ir: bool = false;
+    var prog_args: PtrVec = vec_new(8);
+    var i: int = 3;
+    while (i < argc()) {
+        let arg: string = argv(i);
+        if (str_eq(arg, "--")) {
+            var k: int = i + 1;
+            while (k < argc()) {
+                vec_push(&prog_args, cast<int>(argv(k)));
+                k++;
+            }
+            break;
+        } else if (str_eq(arg, "-o")) {
+            if (i + 1 >= argc()) {
+                print("error: -o requires a path");
+                vec_free(&prog_args);
+                return 1;
+            }
+            out_path = argv(i + 1);
+            i += 2;
+        } else if (str_eq(arg, "--format")) {
+            if (i + 1 >= argc()) {
+                print("error: --format requires a value (exe|pe|dll|obj|coff|elf|so|elfobj)");
+                vec_free(&prog_args);
+                return 1;
+            }
+            let parsed_fmt: int = parse_fmt_name(&arena, argv(i + 1));
+            if (parsed_fmt == FMT_NONE) {
+                print("error: unknown format '", argv(i + 1), "' (exe|pe|dll|obj|coff|elf|so|elfobj)");
+                vec_free(&prog_args);
+                return 1;
+            }
+            fmt = parsed_fmt;
+            i += 2;
+        } else if (str_eq(arg, "--lib") || str_eq(arg, "--shared")) {
+            library = true;
+            i++;
+        } else if (str_eq(arg, "--emit-obj")) {
+            emit_obj = true;
+            i++;
+        } else if (str_eq(arg, "--emit-bytes") || str_eq(arg, "--emit-asm")) {
+            emit_bytes = true;
+            i++;
+        } else if (str_eq(arg, "--no-ir")) {
+            use_ir = false;
+            i++;
+        } else if (str_eq(arg, "--emit-ir")) {
+            use_ir = true;
+            dump_ir = true;
+            i++;
+        } else if (!str_starts_with(arg, "-") && len(out_path) == 0) {
+            out_path = arg;
+            i++;
+        } else {
+            print("error: unknown option '", arg, "'");
+            vec_free(&prog_args);
+            return 1;
+        }
+    }
+
+    var err: string = "";
+    let src: string = expand_imports(&arena, path, &err);
+    if (src == null) {
+        print("error: ", path, ": ", err);
+        return 1;
+    }
+
+    var ts: TokenStream = TokenStream { items: null, len: 0, cap: 0 };
+    if (!lex_source(&arena, src, &ts, &err)) {
+        print("error: ", path, ": ", err);
+        return 1;
+    }
+
+    if (str_eq(cmd, "tokens")) {
+        dump_tokens(&ts);
+        ts_free(&ts);
+        return 0;
+    }
+
+    var p: Parser = parser_new(&arena, &ts);
+    var prog: PtrVec = parse_program(&p);
+    if (p.has_error) {
+        print("error: ", path, ":", p.error_line, ": ", p.error_msg);
+        ts_free(&ts);
+        return 1;
+    }
+
+    if (str_eq(cmd, "ast")) {
+        dump_stmts(&prog, 0);
+        ts_free(&ts);
+        return 0;
+    }
+
+    if (str_eq(cmd, "run")) {
+        if (!use_ir) {
+            print("error: `run --no-ir` is not supported in selfhost; use `build`");
+            vec_free(&prog_args);
+            ts_free(&ts);
+            return 1;
+        }
+        var cg: Codegen = cg_new(&arena);
+        var ir_mod: IrModule = IrModule {
+            fns: vec_new(0),
+            data: cg.data,
+            rdata: cg.rdata
+        };
+        if (!cg_lower_module(&cg, &prog, &ir_mod)) {
+            print("error: ", path, ":", cg.cur_line, ": ", cg.error_msg);
+            vec_free(&prog_args);
+            ts_free(&ts);
+            return 1;
+        }
+        var full_args: PtrVec = vec_new(prog_args.len + 1);
+        vec_push(&full_args, cast<int>(path));
+        for (var ai: int = 0; ai < prog_args.len; ai++) {
+            vec_push(&full_args, vec_get(&prog_args, ai));
+        }
+        var rerr: string = "";
+        let code: int = intp_run(&ir_mod, dump_ir, &full_args, &rerr);
+        vec_free(&full_args);
+        vec_free(&prog_args);
+        vec_free(&ir_mod.fns);
+        ts_free(&ts);
+        if (len(rerr) > 0) {
+            print("error: ", rerr);
+            return 1;
+        }
+        return code;
+    }
+
+    if (str_eq(cmd, "check") || str_eq(cmd, "build") || str_eq(cmd, "obj") || str_eq(cmd, "hex")) {
+        if (fmt == FMT_NONE) {
+            if (len(out_path) > 0) {
+                fmt = fmt_from_path(&arena, out_path);
+            } else if (str_eq(cmd, "obj")) {
+                fmt = FMT_OBJ;
+            } else {
+                fmt = FMT_EXE;
+            }
+        }
+        if (emit_obj && !fmt_is_object(fmt)) {
+            fmt = FMT_OBJ;
+        }
+        var cg: Codegen = cg_new(&arena);
+        cg.target_linux = fmt_is_linux(fmt);
+        cg.library = library || fmt_is_shared(fmt);
+        cg.use_ir = use_ir;
+        cg.dump_ir = dump_ir;
+        if (!cg_compile(&cg, &prog)) {
+            print("error: ", path, ":", cg.cur_line, ": ", cg.error_msg);
+            vec_free(&prog_args);
+            ts_free(&ts);
+            return 1;
+        }
+        if (str_eq(cmd, "check")) {
+            print("ok: ", path);
+            vec_free(&prog_args);
+            ts_free(&ts);
+            return 0;
+        }
+        if (str_eq(cmd, "hex") && len(out_path) == 0) {
+            print_hexdump(&cg.as_.code, cg.entry, cg.rdata.len, cg.data.len);
+            vec_free(&prog_args);
+            ts_free(&ts);
+            return 0;
+        }
+        if (len(out_path) == 0) {
+            out_path = default_out_for_fmt(&arena, path, fmt);
+        }
+        if (fmt == FMT_EXE) {
+            if (!pe_write_exe(out_path, &cg.as_, &cg.rdata, &cg.data, cg.entry, &err)) {
+                print("error: ", err);
+                ts_free(&ts);
+                return 1;
+            }
+        } else if (fmt == FMT_DLL) {
+            var exports: PtrVec = vec_new(32);
+            cg_collect_exports(&cg, &exports, false);
+            var dll_name: string = path_basename(&arena, out_path);
+            if (len(dll_name) == 0) { dll_name = "blumsc.dll"; }
+            let ok_dll: bool = pe_write_dll(out_path, &cg.as_, &cg.rdata, &cg.data, cg.entry, &exports, dll_name, &err);
+            vec_free(&exports);
+            if (!ok_dll) {
+                print("error: ", err);
+                ts_free(&ts);
+                return 1;
+            }
+        } else if (fmt == FMT_OBJ) {
+            var exports: PtrVec = vec_new(32);
+            cg_collect_exports(&cg, &exports, true);
+            let ok_obj: bool = coff_write_obj(out_path, &cg.as_, &cg.rdata, &cg.data, cg.entry, &exports, path, &err);
+            vec_free(&exports);
+            if (!ok_obj) {
+                print("error: ", err);
+                ts_free(&ts);
+                return 1;
+            }
+        } else if (fmt == FMT_ELF) {
+            var exports: PtrVec = vec_new(32);
+            cg_collect_exports(&cg, &exports, true);
+            let ok_elf: bool = elf_write_exe(out_path, &cg.as_, &cg.rdata, &cg.data, cg.entry, &exports, path, &err);
+            vec_free(&exports);
+            if (!ok_elf) {
+                print("error: ", err);
+                ts_free(&ts);
+                return 1;
+            }
+        } else if (fmt == FMT_SO) {
+            var exports: PtrVec = vec_new(32);
+            cg_collect_exports(&cg, &exports, false);
+            var so_name: string = path_basename(&arena, out_path);
+            if (len(so_name) == 0) { so_name = "libblumsc.so"; }
+            let ok_so: bool = elf_write_so(out_path, &cg.as_, &cg.rdata, &cg.data, cg.entry, &exports, path, so_name, &err);
+            vec_free(&exports);
+            if (!ok_so) {
+                print("error: ", err);
+                ts_free(&ts);
+                return 1;
+            }
+        } else if (fmt == FMT_ELFOBJ) {
+            var exports: PtrVec = vec_new(32);
+            cg_collect_exports(&cg, &exports, true);
+            let ok_o: bool = elfobj_write_obj(out_path, &cg.as_, &cg.rdata, &cg.data, cg.entry, &exports, path, &err);
+            vec_free(&exports);
+            if (!ok_o) {
+                print("error: ", err);
+                ts_free(&ts);
+                return 1;
+            }
+        }
+        if (emit_bytes) {
+            print_hexdump(&cg.as_.code, cg.entry, cg.rdata.len, cg.data.len);
+        }
+        print("built: ", out_path);
+        vec_free(&prog_args);
+        ts_free(&ts);
+        return 0;
+    }
+
+    print("error: unknown command '", cmd, "'");
+    vec_free(&prog_args);
+    ts_free(&ts);
+    return 1;
+}

@@ -1,0 +1,585 @@
+// Lexer for BlumScript.  Mirrors `src/lexer.rs`.
+
+enum TokKind {
+    TOK_INT = 1,
+    TOK_FLOAT,
+    TOK_STR,
+    TOK_CHAR,
+    TOK_IDENT,
+
+    // keywords
+    TOK_LET,
+    TOK_VAR,
+    TOK_FUNC,
+    TOK_IF,
+    TOK_ELSE,
+    TOK_WHILE,
+    TOK_DO,
+    TOK_FOR,
+    TOK_SWITCH,
+    TOK_CASE,
+    TOK_DEFAULT,
+    TOK_ENUM,
+    TOK_RETURN,
+    TOK_BREAK,
+    TOK_CONTINUE,
+    TOK_TRUE,
+    TOK_FALSE,
+    TOK_NULL,
+    TOK_STRUCT,
+    TOK_IMPORT,
+    TOK_ASM,
+    TOK_ASM_RAW,
+    TOK_SIZEOF,
+    TOK_CAST,
+    TOK_AND,
+    TOK_OR,
+    TOK_NOT,
+
+    // punctuation / operators
+    TOK_LPAREN,
+    TOK_RPAREN,
+    TOK_LBRACE,
+    TOK_RBRACE,
+    TOK_LBRACKET,
+    TOK_RBRACKET,
+    TOK_SEMI,
+    TOK_COMMA,
+    TOK_COLON,
+    TOK_DOT,
+    TOK_ARROW,
+    TOK_ASSIGN,
+    TOK_PLUS_ASSIGN,
+    TOK_MINUS_ASSIGN,
+    TOK_STAR_ASSIGN,
+    TOK_SLASH_ASSIGN,
+    TOK_PERCENT_ASSIGN,
+    TOK_AMP_ASSIGN,
+    TOK_PIPE_ASSIGN,
+    TOK_CARET_ASSIGN,
+    TOK_SHL_ASSIGN,
+    TOK_SHR_ASSIGN,
+    TOK_PLUS_PLUS,
+    TOK_MINUS_MINUS,
+    TOK_PLUS,
+    TOK_MINUS,
+    TOK_STAR,
+    TOK_SLASH,
+    TOK_PERCENT,
+    TOK_LT,
+    TOK_GT,
+    TOK_LE,
+    TOK_GE,
+    TOK_EQ_EQ,
+    TOK_NOT_EQ,
+    TOK_AMP_AMP,
+    TOK_PIPE_PIPE,
+    TOK_AMP,
+    TOK_PIPE,
+    TOK_CARET,
+    TOK_TILDE,
+    TOK_SHL,
+    TOK_SHR,
+    TOK_EOF
+}
+
+struct Token {
+    kind: int;
+    int_val: int;
+    float_bits: int;
+    str_val: string;
+    char_val: int;
+    line: int;
+}
+
+struct TokenStream {
+    items: *Token;
+    len: int;
+    cap: int;
+}
+
+func ts_new(cap: int) -> TokenStream {
+    var c: int = cap;
+    if (c < 64) { c = 64; }
+    let sz: int = sizeof(Token);
+    return TokenStream { items: cast<*Token>(malloc(c * sz)), len: 0, cap: c };
+}
+
+func ts_push(ts: *TokenStream, t: Token) {
+    if (ts->len >= ts->cap) {
+        let ncap: int = ts->cap * 2;
+        let sz: int = sizeof(Token);
+        let nitems: *Token = cast<*Token>(malloc(ncap * sz));
+        memcpy(nitems, ts->items, ts->len * sz);
+        free(ts->items);
+        ts->items = nitems;
+        ts->cap = ncap;
+    }
+    *(ts->items + ts->len) = t;
+    ts->len++;
+}
+
+func ts_free(ts: *TokenStream) {
+    if (ts->items != null) {
+        free(ts->items);
+        ts->items = null;
+    }
+    ts->len = 0;
+    ts->cap = 0;
+}
+
+func mk_tok(kind: int, line: int) -> Token {
+    return Token { kind: kind, int_val: 0, float_bits: 0, str_val: "", char_val: 0, line: line };
+}
+
+func keyword_or_ident(word: string) -> int {
+    if (str_eq(word, "let"))      { return TOK_LET; }
+    if (str_eq(word, "var"))      { return TOK_VAR; }
+    if (str_eq(word, "func"))     { return TOK_FUNC; }
+    if (str_eq(word, "if"))       { return TOK_IF; }
+    if (str_eq(word, "else"))     { return TOK_ELSE; }
+    if (str_eq(word, "while"))    { return TOK_WHILE; }
+    if (str_eq(word, "do"))       { return TOK_DO; }
+    if (str_eq(word, "for"))      { return TOK_FOR; }
+    if (str_eq(word, "switch"))   { return TOK_SWITCH; }
+    if (str_eq(word, "case"))     { return TOK_CASE; }
+    if (str_eq(word, "default"))  { return TOK_DEFAULT; }
+    if (str_eq(word, "enum"))     { return TOK_ENUM; }
+    if (str_eq(word, "return"))   { return TOK_RETURN; }
+    if (str_eq(word, "break"))    { return TOK_BREAK; }
+    if (str_eq(word, "continue")) { return TOK_CONTINUE; }
+    if (str_eq(word, "true"))     { return TOK_TRUE; }
+    if (str_eq(word, "false"))    { return TOK_FALSE; }
+    if (str_eq(word, "null"))     { return TOK_NULL; }
+    if (str_eq(word, "struct"))   { return TOK_STRUCT; }
+    if (str_eq(word, "import"))   { return TOK_IMPORT; }
+    if (str_eq(word, "asm"))      { return TOK_ASM; }
+    if (str_eq(word, "sizeof"))   { return TOK_SIZEOF; }
+    if (str_eq(word, "cast"))     { return TOK_CAST; }
+    if (str_eq(word, "and"))      { return TOK_AND; }
+    if (str_eq(word, "or"))       { return TOK_OR; }
+    if (str_eq(word, "not"))      { return TOK_NOT; }
+    return TOK_IDENT;
+}
+
+func unescape_char(c: int) -> int {
+    if (c == 'n')  { return '\n'; }
+    if (c == 't')  { return '\t'; }
+    if (c == 'r')  { return '\r'; }
+    if (c == '0')  { return 0; }
+    if (c == '\\') { return '\\'; }
+    if (c == '"')  { return '"'; }
+    if (c == '\'') { return '\''; }
+    return c;
+}
+
+func lex_source(a: *Arena, src: string, out_ts: *TokenStream, err: *string) -> bool {
+    let p: *byte = cast<*byte>(src);
+    let n: int = len(src);
+    var ts: TokenStream = ts_new(256);
+    var i: int = 0;
+    var cur_line: int = 1;
+
+    while (i < n) {
+        let c: int = cast<int>(*(p + i));
+
+        // UTF-8 BOM (EF BB BF)
+        if (c == 0xEF && i + 2 < n && cast<int>(*(p + i + 1)) == 0xBB && cast<int>(*(p + i + 2)) == 0xBF) {
+            i += 3;
+            continue;
+        }
+
+        if (is_space(c)) {
+            if (c == '\n') { cur_line++; }
+            i++;
+            continue;
+        }
+
+        // single-line comment
+        if (c == '/' && i + 1 < n && cast<int>(*(p + i + 1)) == '/') {
+            i += 2;
+            while (i < n && cast<int>(*(p + i)) != '\n') {
+                i++;
+            }
+            continue;
+        }
+
+        // block comment
+        if (c == '/' && i + 1 < n && cast<int>(*(p + i + 1)) == '*') {
+            i += 2;
+            var closed: bool = false;
+            while (i + 1 < n) {
+                let cc: int = cast<int>(*(p + i));
+                if (cc == '*' && cast<int>(*(p + i + 1)) == '/') {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if (cc == '\n') { cur_line++; }
+                i++;
+            }
+            if (!closed) {
+                *err = "unterminated block comment";
+                ts_free(&ts);
+                return false;
+            }
+            continue;
+        }
+
+        let tok_line: int = cur_line;
+
+        // string literal
+        if (c == '"') {
+            i++;
+            var sbuf: ByteBuf = buf_new(32);
+            while (i < n && cast<int>(*(p + i)) != '"') {
+                let ch: int = cast<int>(*(p + i));
+                if (ch == '\\' && i + 1 < n) {
+                    i++;
+                    let esc: int = cast<int>(*(p + i));
+                    if (esc == '\n') { cur_line++; }
+                    buf_push(&sbuf, unescape_char(esc));
+                    i++;
+                } else {
+                    if (ch == '\n') { cur_line++; }
+                    buf_push(&sbuf, ch);
+                    i++;
+                }
+            }
+            if (i >= n) {
+                buf_free(&sbuf);
+                ts_free(&ts);
+                *err = "unterminated string literal";
+                return false;
+            }
+            i++;
+            var t: Token = mk_tok(TOK_STR, tok_line);
+            t.str_val = arena_strndup(a, sbuf.data, sbuf.len);
+            t.int_val = sbuf.len;
+            buf_free(&sbuf);
+            ts_push(&ts, t);
+            continue;
+        }
+
+        // char literal
+        if (c == '\'') {
+            i++;
+            if (i >= n) {
+                ts_free(&ts);
+                *err = "unterminated char literal";
+                return false;
+            }
+            var ch_val: int = 0;
+            if (cast<int>(*(p + i)) == '\\') {
+                i++;
+                if (i >= n) {
+                    ts_free(&ts);
+                    *err = "unterminated char literal";
+                    return false;
+                }
+                let esc: int = cast<int>(*(p + i));
+                if (esc == '\n') { cur_line++; }
+                ch_val = unescape_char(esc);
+                i++;
+            } else {
+                ch_val = cast<int>(*(p + i));
+                if (ch_val == '\n') { cur_line++; }
+                i++;
+            }
+            if (i >= n || cast<int>(*(p + i)) != '\'') {
+                ts_free(&ts);
+                *err = "unterminated char literal";
+                return false;
+            }
+            i++;
+            var t: Token = mk_tok(TOK_CHAR, tok_line);
+            t.char_val = ch_val;
+            ts_push(&ts, t);
+            continue;
+        }
+
+        // number literal
+        if (is_digit(c)) {
+            let start: int = i;
+            while (i < n && is_digit(cast<int>(*(p + i)))) {
+                i++;
+            }
+            // hex
+            if (i < n && (cast<int>(*(p + i)) == 'x' || cast<int>(*(p + i)) == 'X') &&
+                i + 1 < n && is_hexdigit(cast<int>(*(p + i + 1)))) {
+                i++;
+                let hstart: int = i;
+                while (i < n && is_hexdigit(cast<int>(*(p + i)))) {
+                    i++;
+                }
+                var t: Token = mk_tok(TOK_INT, tok_line);
+                t.int_val = parse_hex_i64(p + hstart, i - hstart);
+                ts_push(&ts, t);
+                continue;
+            }
+            var is_flt: bool = false;
+            if (i < n && cast<int>(*(p + i)) == '.' && i + 1 < n && is_digit(cast<int>(*(p + i + 1)))) {
+                is_flt = true;
+                i++;
+                while (i < n && is_digit(cast<int>(*(p + i)))) {
+                    i++;
+                }
+            }
+            if (is_flt) {
+                var t: Token = mk_tok(TOK_FLOAT, tok_line);
+                t.float_bits = parse_f64_bits(p + start, i - start);
+                t.str_val = arena_strndup(a, p + start, i - start);
+                ts_push(&ts, t);
+            } else {
+                var t: Token = mk_tok(TOK_INT, tok_line);
+                t.int_val = parse_dec_i64(p + start, i - start);
+                ts_push(&ts, t);
+            }
+            continue;
+        }
+
+        // identifier / keyword
+        if (is_alpha(c) || c == '_') {
+            let start: int = i;
+            while (i < n) {
+                let cc: int = cast<int>(*(p + i));
+                if (!is_alnum(cc) && cc != '_') { break; }
+                i++;
+            }
+            let word: string = arena_strndup(a, p + start, i - start);
+
+            if (str_eq(word, "asm")) {
+                var j: int = i;
+                var j_lines: int = 0;
+                while (j < n && is_space(cast<int>(*(p + j)))) {
+                    if (cast<int>(*(p + j)) == '\n') { j_lines++; }
+                    j++;
+                }
+                if (j < n && cast<int>(*(p + j)) == '{') {
+                    j++;
+                    let body_start: int = j;
+                    var depth: int = 1;
+                    while (j < n) {
+                        let bc: int = cast<int>(*(p + j));
+                        if (bc == '\n') { j_lines++; }
+                        if (bc == '{') {
+                            depth++;
+                        } else if (bc == '}') {
+                            depth--;
+                            if (depth == 0) { break; }
+                        }
+                        j++;
+                    }
+                    if (depth != 0) {
+                        ts_free(&ts);
+                        *err = "unterminated asm block";
+                        return false;
+                    }
+                    var t: Token = mk_tok(TOK_ASM_RAW, tok_line);
+                    t.str_val = arena_strndup(a, p + body_start, j - body_start);
+                    ts_push(&ts, t);
+                    cur_line += j_lines;
+                    i = j + 1;
+                    continue;
+                }
+                ts_push(&ts, mk_tok(TOK_ASM, tok_line));
+                continue;
+            }
+
+            let kk: int = keyword_or_ident(word);
+            var t: Token = mk_tok(kk, tok_line);
+            if (kk == TOK_IDENT) {
+                t.str_val = word;
+            }
+            ts_push(&ts, t);
+            continue;
+        }
+
+        // three-char operators
+        if (i + 2 < n) {
+            let c1: int = cast<int>(*(p + i + 1));
+            let c2: int = cast<int>(*(p + i + 2));
+            if (c == '<' && c1 == '<' && c2 == '=') {
+                ts_push(&ts, mk_tok(TOK_SHL_ASSIGN, tok_line));
+                i += 3;
+                continue;
+            }
+            if (c == '>' && c1 == '>' && c2 == '=') {
+                ts_push(&ts, mk_tok(TOK_SHR_ASSIGN, tok_line));
+                i += 3;
+                continue;
+            }
+        }
+
+        // two-char operators
+        if (i + 1 < n) {
+            let c1: int = cast<int>(*(p + i + 1));
+            var two: int = 0;
+            if (c == '=' && c1 == '=')      { two = TOK_EQ_EQ; }
+            else if (c == '!' && c1 == '=') { two = TOK_NOT_EQ; }
+            else if (c == '<' && c1 == '=') { two = TOK_LE; }
+            else if (c == '>' && c1 == '=') { two = TOK_GE; }
+            else if (c == '&' && c1 == '&') { two = TOK_AMP_AMP; }
+            else if (c == '|' && c1 == '|') { two = TOK_PIPE_PIPE; }
+            else if (c == '<' && c1 == '<') { two = TOK_SHL; }
+            else if (c == '>' && c1 == '>') { two = TOK_SHR; }
+            else if (c == '-' && c1 == '>') { two = TOK_ARROW; }
+            else if (c == '+' && c1 == '=') { two = TOK_PLUS_ASSIGN; }
+            else if (c == '-' && c1 == '=') { two = TOK_MINUS_ASSIGN; }
+            else if (c == '*' && c1 == '=') { two = TOK_STAR_ASSIGN; }
+            else if (c == '/' && c1 == '=') { two = TOK_SLASH_ASSIGN; }
+            else if (c == '%' && c1 == '=') { two = TOK_PERCENT_ASSIGN; }
+            else if (c == '&' && c1 == '=') { two = TOK_AMP_ASSIGN; }
+            else if (c == '|' && c1 == '=') { two = TOK_PIPE_ASSIGN; }
+            else if (c == '^' && c1 == '=') { two = TOK_CARET_ASSIGN; }
+            else if (c == '+' && c1 == '+') { two = TOK_PLUS_PLUS; }
+            else if (c == '-' && c1 == '-') { two = TOK_MINUS_MINUS; }
+            if (two != 0) {
+                ts_push(&ts, mk_tok(two, tok_line));
+                i += 2;
+                continue;
+            }
+        }
+
+        // single-char operators / punctuation
+        var one: int = 0;
+        switch (c) {
+            case '(': one = TOK_LPAREN; break;
+            case ')': one = TOK_RPAREN; break;
+            case '{': one = TOK_LBRACE; break;
+            case '}': one = TOK_RBRACE; break;
+            case '[': one = TOK_LBRACKET; break;
+            case ']': one = TOK_RBRACKET; break;
+            case ';': one = TOK_SEMI; break;
+            case ',': one = TOK_COMMA; break;
+            case ':': one = TOK_COLON; break;
+            case '.': one = TOK_DOT; break;
+            case '=': one = TOK_ASSIGN; break;
+            case '+': one = TOK_PLUS; break;
+            case '-': one = TOK_MINUS; break;
+            case '*': one = TOK_STAR; break;
+            case '/': one = TOK_SLASH; break;
+            case '%': one = TOK_PERCENT; break;
+            case '<': one = TOK_LT; break;
+            case '>': one = TOK_GT; break;
+            case '&': one = TOK_AMP; break;
+            case '|': one = TOK_PIPE; break;
+            case '^': one = TOK_CARET; break;
+            case '~': one = TOK_TILDE; break;
+            case '!': one = TOK_NOT; break;
+            default:
+                ts_free(&ts);
+                *err = "unexpected character";
+                return false;
+        }
+        ts_push(&ts, mk_tok(one, tok_line));
+        i++;
+    }
+
+    ts_push(&ts, mk_tok(TOK_EOF, cur_line));
+    *out_ts = ts;
+    return true;
+}
+
+func tok_kind_name(k: int) -> string {
+    switch (k) {
+        case TOK_INT:            return "Int";
+        case TOK_FLOAT:          return "Float";
+        case TOK_STR:            return "Str";
+        case TOK_CHAR:           return "Char";
+        case TOK_IDENT:          return "Ident";
+        case TOK_LET:            return "Let";
+        case TOK_VAR:            return "Var";
+        case TOK_FUNC:           return "Func";
+        case TOK_IF:             return "If";
+        case TOK_ELSE:           return "Else";
+        case TOK_WHILE:          return "While";
+        case TOK_DO:             return "Do";
+        case TOK_FOR:            return "For";
+        case TOK_SWITCH:         return "Switch";
+        case TOK_CASE:           return "Case";
+        case TOK_DEFAULT:        return "Default";
+        case TOK_ENUM:           return "Enum";
+        case TOK_RETURN:         return "Return";
+        case TOK_BREAK:          return "Break";
+        case TOK_CONTINUE:       return "Continue";
+        case TOK_TRUE:           return "True";
+        case TOK_FALSE:          return "False";
+        case TOK_NULL:           return "Null";
+        case TOK_STRUCT:         return "Struct";
+        case TOK_IMPORT:         return "Import";
+        case TOK_ASM:            return "Asm";
+        case TOK_ASM_RAW:        return "AsmRaw";
+        case TOK_SIZEOF:         return "Sizeof";
+        case TOK_CAST:           return "Cast";
+        case TOK_AND:            return "And";
+        case TOK_OR:             return "Or";
+        case TOK_NOT:            return "Not";
+        case TOK_LPAREN:         return "LParen";
+        case TOK_RPAREN:         return "RParen";
+        case TOK_LBRACE:         return "LBrace";
+        case TOK_RBRACE:         return "RBrace";
+        case TOK_LBRACKET:       return "LBracket";
+        case TOK_RBRACKET:       return "RBracket";
+        case TOK_SEMI:           return "Semi";
+        case TOK_COMMA:          return "Comma";
+        case TOK_COLON:          return "Colon";
+        case TOK_DOT:            return "Dot";
+        case TOK_ARROW:          return "Arrow";
+        case TOK_ASSIGN:         return "Assign";
+        case TOK_PLUS_ASSIGN:    return "PlusAssign";
+        case TOK_MINUS_ASSIGN:   return "MinusAssign";
+        case TOK_STAR_ASSIGN:    return "StarAssign";
+        case TOK_SLASH_ASSIGN:   return "SlashAssign";
+        case TOK_PERCENT_ASSIGN: return "PercentAssign";
+        case TOK_AMP_ASSIGN:     return "AmpAssign";
+        case TOK_PIPE_ASSIGN:    return "PipeAssign";
+        case TOK_CARET_ASSIGN:   return "CaretAssign";
+        case TOK_SHL_ASSIGN:     return "ShlAssign";
+        case TOK_SHR_ASSIGN:     return "ShrAssign";
+        case TOK_PLUS_PLUS:      return "PlusPlus";
+        case TOK_MINUS_MINUS:    return "MinusMinus";
+        case TOK_PLUS:           return "Plus";
+        case TOK_MINUS:          return "Minus";
+        case TOK_STAR:           return "Star";
+        case TOK_SLASH:          return "Slash";
+        case TOK_PERCENT:        return "Percent";
+        case TOK_LT:             return "Lt";
+        case TOK_GT:             return "Gt";
+        case TOK_LE:             return "Le";
+        case TOK_GE:             return "Ge";
+        case TOK_EQ_EQ:          return "EqEq";
+        case TOK_NOT_EQ:         return "NotEq";
+        case TOK_AMP_AMP:        return "AmpAmp";
+        case TOK_PIPE_PIPE:      return "PipePipe";
+        case TOK_AMP:            return "Amp";
+        case TOK_PIPE:           return "Pipe";
+        case TOK_CARET:          return "Caret";
+        case TOK_TILDE:          return "Tilde";
+        case TOK_SHL:            return "Shl";
+        case TOK_SHR:            return "Shr";
+        case TOK_EOF:            return "Eof";
+        default:                 return "Unknown";
+    }
+}
+
+func dump_tokens(ts: *TokenStream) {
+    for (var i: int = 0; i < ts->len; i++) {
+        let t: *Token = ts->items + i;
+        if (t->kind == TOK_INT) {
+            print("Int(", t->int_val, ")");
+        } else if (t->kind == TOK_FLOAT) {
+            print("Float(", t->str_val, ")");
+        } else if (t->kind == TOK_STR) {
+            print("Str(\"", t->str_val, "\")");
+        } else if (t->kind == TOK_CHAR) {
+            print("Char(", t->char_val, ")");
+        } else if (t->kind == TOK_IDENT) {
+            print("Ident(\"", t->str_val, "\")");
+        } else if (t->kind == TOK_ASM_RAW) {
+            print("AsmRaw(...)");
+        } else {
+            print(tok_kind_name(t->kind));
+        }
+    }
+}

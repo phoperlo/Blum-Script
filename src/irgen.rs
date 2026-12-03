@@ -161,6 +161,19 @@ fn walk_stmt(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
             walk_expr(c, f);
             walk_exprs(b, f);
         }
+        Stmt::DoWhile(b, c) => {
+            walk_exprs(b, f);
+            walk_expr(c, f);
+        }
+        Stmt::Switch(e, cases) => {
+            walk_expr(e, f);
+            for c in cases {
+                if let Some(v) = &c.value {
+                    walk_expr(v, f);
+                }
+                walk_exprs(&c.body, f);
+            }
+        }
         Stmt::For(i, c, u, b) => {
             walk_stmt(i, f);
             walk_expr(c, f);
@@ -176,18 +189,27 @@ fn walk_stmt(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
 fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match e {
-        Expr::Binary(_, a, b) | Expr::Index(a, b) | Expr::AssignLValue(a, b) => {
+        Expr::Binary(_, a, b)
+        | Expr::Index(a, b)
+        | Expr::AssignLValue(a, b)
+        | Expr::AssignOp(a, _, b) => {
             walk_expr(a, f);
             walk_expr(b, f);
         }
+        Expr::IncDec(x, _, _) => walk_expr(x, f),
         Expr::Unary(_, x) => walk_expr(x, f),
-        Expr::Call(_, args) => {
+        Expr::Call(_, args) | Expr::ArrayLit(args) => {
             for a in args {
                 walk_expr(a, f);
             }
         }
+        Expr::StructLit(_, fields) => {
+            for (_, a) in fields {
+                walk_expr(a, f);
+            }
+        }
         Expr::Member(o, _) | Expr::Arrow(o, _) | Expr::Assign(_, o) => walk_expr(o, f),
-        Expr::Cast(_, x) => walk_expr(x, f),
+        Expr::Cast(_, x) | Expr::SizeofExpr(x) => walk_expr(x, f),
         _ => {}
     }
 }
@@ -212,6 +234,12 @@ fn promotable(f: &FuncDecl) -> HashSet<String> {
                     decls(b, count, declared);
                 }
                 Stmt::While(_, b) => decls(b, count, declared),
+                Stmt::DoWhile(b, _) => decls(b, count, declared),
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        decls(&c.body, count, declared);
+                    }
+                }
                 Stmt::For(i, _, _, b) => {
                     decls(std::slice::from_ref(i.as_ref()), count, declared);
                     decls(b, count, declared);
@@ -224,10 +252,19 @@ fn promotable(f: &FuncDecl) -> HashSet<String> {
     decls(&f.body, &mut count, &mut declared);
 
     walk_exprs(&f.body, &mut |e| {
-        if let Expr::Unary(UnOp::AddrOf, x) = e {
-            if let Expr::Ident(n) = &**x {
-                taken.insert(n.clone());
+        match e {
+            Expr::Unary(UnOp::AddrOf, x) => {
+                if let Expr::Ident(n) = &**x {
+                    taken.insert(n.clone());
+                }
             }
+            // Compound assignment and ++/-- need an addressable place.
+            Expr::AssignOp(lv, _, _) | Expr::IncDec(lv, _, _) => {
+                if let Expr::Ident(n) = &**lv {
+                    taken.insert(n.clone());
+                }
+            }
+            _ => {}
         }
     });
 
@@ -250,6 +287,12 @@ pub fn has_inline_asm(body: &[Stmt]) -> bool {
                     go(b, found);
                 }
                 Stmt::While(_, b) => go(b, found),
+                Stmt::DoWhile(b, _) => go(b, found),
+                Stmt::Switch(_, cases) => {
+                    for c in cases {
+                        go(&c.body, found);
+                    }
+                }
                 Stmt::For(_, _, _, b) => go(b, found),
                 Stmt::Block(b) => go(b, found),
                 _ => {}
@@ -275,6 +318,7 @@ struct Gen<'a, 'b, 'c> {
     ret_ty: Type,
     ret_slot: Option<i32>,
     variadic: bool,
+    line: u32,
 }
 
 pub fn lower(f: &FuncDecl, ctx: &Ctx, it: &mut Interner) -> Result<Function, String> {
@@ -293,6 +337,7 @@ pub fn lower(f: &FuncDecl, ctx: &Ctx, it: &mut Interner) -> Result<Function, Str
         ret_ty: f.ret.clone(),
         ret_slot: None,
         variadic: f.variadic,
+        line: 0,
     };
     g.b.label(&format!("entry of {}", f.name));
 
@@ -418,7 +463,9 @@ pub fn lower(f: &FuncDecl, ctx: &Ctx, it: &mut Interner) -> Result<Function, Str
 
     // ---- body ------------------------------------------------------------
     let body = f.body.clone();
-    g.stmts(&body)?;
+    if let Err(e) = g.stmts(&body) {
+        return Err(format!("{}: {}", g.line, e));
+    }
 
     // every block needs a terminator: a block that falls off the end of the
     // function returns the default value
@@ -544,6 +591,14 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 UnOp::AddrOf => Ok(Type::Ptr(Box::new(self.ty(x)?))),
             },
             Expr::Call(name, args) => self.call_type(name, args),
+            Expr::ArrayLit(elems) => {
+                let elem = match elems.first() {
+                    Some(e) => self.ty(e)?,
+                    None => Type::Int,
+                };
+                Ok(Type::Array(Box::new(elem), elems.len()))
+            }
+            Expr::StructLit(name, _) => Ok(Type::Named(name.clone())),
             Expr::Index(b, _) => match self.ty(b)? {
                 Type::Array(e, _) => Ok(*e),
                 Type::Ptr(e) => Ok(*e),
@@ -563,9 +618,25 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 Ok(self.field_info(&s, f)?.1)
             }
             Expr::Assign(_, v) | Expr::AssignLValue(_, v) => self.ty(v),
+            Expr::AssignOp(lv, _, _) => self.ty(lv),
+            Expr::IncDec(x, _, _) => self.ty(x),
             Expr::Cast(t, _) => Ok(t.clone()),
-            Expr::Sizeof(_) => Ok(Type::Int),
+            Expr::Sizeof(_) | Expr::SizeofExpr(_) => Ok(Type::Int),
         }
+    }
+
+    /// `sizeof(Point)` arrives as `SizeofExpr(Ident("Point"))`: a bare name
+    /// that is not a variable is allowed to name a struct type.
+    fn sizeof_type(&self, e: &Expr) -> Result<Type, String> {
+        if let Expr::Ident(n) = e {
+            if self.find_local(n).is_none()
+                && !self.ctx.globals.contains_key(n)
+                && self.ctx.structs.contains_key(n)
+            {
+                return Ok(Type::Named(n.clone()));
+            }
+        }
+        self.ty(e)
     }
 
     fn call_type(&self, name: &str, args: &[Expr]) -> Result<Type, String> {
@@ -574,11 +645,16 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             "len" | "strlen" => Ok(Type::Int),
             "malloc" => Ok(Type::Ptr(Box::new(Type::Void))),
             "free" => Ok(Type::Void),
+            "memcpy" | "memset" => Ok(Type::Ptr(Box::new(Type::Void))),
+            "memcmp" | "strcmp" => Ok(Type::Int),
+            "strcpy" => Ok(Type::String),
             "to_int" => Ok(Type::Int),
             "to_float" => Ok(Type::Float),
             "read_str" => Ok(Type::String),
             "read_int" => Ok(Type::Int),
             "read_char" => Ok(Type::Char),
+            "argc" => Ok(Type::Int),
+            "argv" => Ok(Type::String),
             "va_int" => Ok(Type::Int),
             "va_float" => Ok(Type::Float),
             "open" => Ok(Type::Ptr(Box::new(Type::Void))),
@@ -1013,6 +1089,8 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             }
             Stmt::If(cond, then_b, else_b) => self.lower_if(cond, then_b, else_b),
             Stmt::While(cond, body) => self.lower_while(cond, body),
+            Stmt::DoWhile(body, cond) => self.lower_do_while(body, cond),
+            Stmt::Switch(subject, cases) => self.lower_switch(subject, cases),
             Stmt::For(init, cond, update, body) => self.lower_for(init, cond, update, body),
             Stmt::Return(v) => self.lower_return(v),
             Stmt::Break => {
@@ -1041,10 +1119,11 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             }
             Stmt::Asm(_) => Err("inline asm is not supported by the IR backend".into()),
             Stmt::Line(n) => {
+                self.line = *n;
                 self.b.push(Inst::Line(*n));
                 Ok(())
             }
-            Stmt::Func(_) | Stmt::Struct(_) => Ok(()),
+            Stmt::Func(_) | Stmt::Struct(_) | Stmt::Enum(_) => Ok(()),
         }
     }
 
@@ -1091,6 +1170,102 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
         r?;
         self.fallthrough(head);
         self.b.switch(exit);
+        Ok(())
+    }
+
+    fn lower_do_while(&mut self, body: &[Stmt], cond: &Expr) -> Result<(), String> {
+        let pre = self.b.cur();
+        let body_b = self.b.block();
+        let head = self.b.block();
+        let exit = self.b.block();
+        self.b.switch(pre);
+        self.fallthrough(body_b);
+        self.b.switch(body_b);
+        self.breaks.push(exit);
+        self.continues.push(head);
+        let r = self.stmts(body);
+        self.breaks.pop();
+        self.continues.pop();
+        r?;
+        self.fallthrough(head);
+        self.b.switch(head);
+        let (cv, _) = self.value(cond)?;
+        let cblk = self.b.cur();
+        self.b.switch(cblk);
+        self.b.set_term(Term::Branch {
+            cond: cv,
+            t: body_b,
+            f: exit,
+        });
+        self.b.switch(exit);
+        Ok(())
+    }
+
+    fn lower_switch(&mut self, subject: &Expr, cases: &[SwitchCase]) -> Result<(), String> {
+        let start = self.b.cur();
+        let (sv, st) = self.value(subject)?;
+        if matches!(st, Type::Float) {
+            return Err("switch on a floating-point value is not supported".into());
+        }
+        let end = self.b.block();
+        let case_blocks: Vec<BlockId> = cases.iter().map(|_| self.b.block()).collect();
+        let default_block = cases
+            .iter()
+            .position(|c| c.value.is_none())
+            .map(|i| case_blocks[i])
+            .unwrap_or(end);
+
+        let checks: Vec<usize> = cases
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| if c.value.is_some() { Some(i) } else { None })
+            .collect();
+        let mut cur = start;
+        for (n, &ci) in checks.iter().enumerate() {
+            self.b.switch(cur);
+            let value = cases[ci].value.as_ref().unwrap();
+            let (cv, ct) = self.value(value)?;
+            let eq = self.b.vreg(Kind::I8);
+            let unsigned = matches!(st, Type::UInt) || is_ptr(&st);
+            let cv = self.coerce(cv, &ct, &st)?;
+            self.b.push(Inst::ICmp {
+                dst: eq,
+                cc: Cmp::Eq,
+                a: sv,
+                b: cv,
+                unsigned,
+            });
+            let next = if n + 1 < checks.len() {
+                self.b.block()
+            } else {
+                default_block
+            };
+            self.b.switch(cur);
+            self.b.set_term(Term::Branch {
+                cond: eq,
+                t: case_blocks[ci],
+                f: next,
+            });
+            cur = next;
+        }
+        if checks.is_empty() {
+            self.b.switch(start);
+            self.fallthrough(default_block);
+        }
+
+        for (i, c) in cases.iter().enumerate() {
+            self.b.switch(case_blocks[i]);
+            self.breaks.push(end);
+            let r = self.stmts(&c.body);
+            self.breaks.pop();
+            r?;
+            if i + 1 < cases.len() {
+                self.fallthrough(case_blocks[i + 1]);
+            } else {
+                self.fallthrough(end);
+            }
+        }
+        self.b.switch(end);
         Ok(())
     }
 
@@ -1200,6 +1375,101 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             Expr::Binary(op, l, r) => self.binary(*op, l, r),
             Expr::Unary(op, x) => self.unary(*op, x),
             Expr::Call(n, args) => self.call(n, args),
+            Expr::ArrayLit(elems) => {
+                let elem_ty = match elems.first() {
+                    Some(e) => self.ty(e)?,
+                    None => Type::Int,
+                };
+                let esz = self.size_of(&elem_ty)?;
+                let total = esz * elems.len();
+                let slot = self.b.alloc(total.max(1));
+                let arr_ty = Type::Array(Box::new(elem_ty.clone()), elems.len());
+                let base = self.addr_of(&Place {
+                    base: FRAME,
+                    disp: slot,
+                    ty: arr_ty.clone(),
+                })?;
+                self.b.push(Inst::Zero {
+                    dst: base,
+                    bytes: total as u32,
+                });
+                let k = self.kind_of(&elem_ty)?;
+                for (i, e) in elems.iter().enumerate() {
+                    let (v, vt) = self.value(e)?;
+                    let cv = self.coerce(v, &vt, &elem_ty)?;
+                    let dst = self.b.vreg(Kind::Ptr);
+                    self.b.push(Inst::LeaBase {
+                        dst,
+                        base,
+                        disp: (i * esz) as i32,
+                    });
+                    if k.is_agg() {
+                        self.b.push(Inst::MemCopy {
+                            dst,
+                            src: cv,
+                            bytes: esz as u32,
+                        });
+                    } else {
+                        self.b.push(Inst::Store {
+                            base: dst,
+                            disp: 0,
+                            src: cv,
+                            kind: k,
+                        });
+                    }
+                }
+                Ok((base, arr_ty))
+            }
+            Expr::StructLit(name, fields) => {
+                let si = self
+                    .ctx
+                    .structs
+                    .get(name)
+                    .ok_or_else(|| format!("unknown struct '{}'", name))?;
+                let ty = Type::Named(name.clone());
+                let slot = self.b.alloc(si.size.max(1));
+                let base = self.addr_of(&Place {
+                    base: FRAME,
+                    disp: slot,
+                    ty: ty.clone(),
+                })?;
+                self.b.push(Inst::Zero {
+                    dst: base,
+                    bytes: si.size as u32,
+                });
+                for (fname, e) in fields {
+                    let (fo, ft) = si
+                        .fields
+                        .iter()
+                        .find(|(n, _, _)| n == fname)
+                        .map(|(_, t, o)| (*o, t.clone()))
+                        .ok_or_else(|| format!("struct '{}' has no field '{}'", name, fname))?;
+                    let (v, vt) = self.value(e)?;
+                    let cv = self.coerce(v, &vt, &ft)?;
+                    let k = self.kind_of(&ft)?;
+                    let dst = self.b.vreg(Kind::Ptr);
+                    self.b.push(Inst::LeaBase {
+                        dst,
+                        base,
+                        disp: fo as i32,
+                    });
+                    if k.is_agg() {
+                        self.b.push(Inst::MemCopy {
+                            dst,
+                            src: cv,
+                            bytes: self.size_of(&ft)? as u32,
+                        });
+                    } else {
+                        self.b.push(Inst::Store {
+                            base: dst,
+                            disp: 0,
+                            src: cv,
+                            kind: k,
+                        });
+                    }
+                }
+                Ok((base, ty))
+            }
             Expr::Index(..) | Expr::Member(..) | Expr::Arrow(..) => {
                 let p = self.place(e)?;
                 let v = self.load_place(&p)?;
@@ -1229,6 +1499,53 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 });
                 Ok((cv, p.ty))
             }
+            Expr::AssignOp(lv, op, rhs) => {
+                let p = self.place(lv)?;
+                if self.kind_of(&p.ty)?.is_agg() {
+                    return Err(format!(
+                        "compound assignment is not defined for '{}'",
+                        p.ty.display()
+                    ));
+                }
+                let old = self.load_place(&p)?;
+                let k = self.kind_of(&p.ty)?;
+                let (rv, rt) = self.value(rhs)?;
+                let (res, rty) = self.arith_values(*op, old, p.ty.clone(), rv, rt)?;
+                let cv = self.coerce(res, &rty, &p.ty)?;
+                self.b.push(Inst::Store {
+                    base: p.base,
+                    disp: p.disp,
+                    src: cv,
+                    kind: k,
+                });
+                Ok((cv, p.ty))
+            }
+            Expr::IncDec(lv, delta, postfix) => {
+                let p = self.place(lv)?;
+                let k = self.kind_of(&p.ty)?;
+                if k.is_agg() {
+                    return Err("++/-- is not defined for aggregate values".into());
+                }
+                let old = self.load_place(&p)?;
+                let d = if matches!(p.ty, Type::Float) {
+                    let c = self.b.vreg(Kind::F64);
+                    self.b.push(Inst::FConst(c, *delta as f64));
+                    c
+                } else {
+                    let c = self.b.vreg(Kind::I64);
+                    self.b.push(Inst::Const(c, *delta));
+                    c
+                };
+                let (newv, _) = self.arith_values(BinOp::Add, old, p.ty.clone(), d, p.ty.clone())?;
+                let cv = self.coerce(newv, &p.ty, &p.ty)?;
+                self.b.push(Inst::Store {
+                    base: p.base,
+                    disp: p.disp,
+                    src: cv,
+                    kind: k,
+                });
+                Ok((if *postfix { old } else { cv }, p.ty))
+            }
             Expr::Cast(t, x) => {
                 let (v, vt) = self.value(x)?;
                 let fk = self.kind_of(&vt)?;
@@ -1247,6 +1564,13 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             }
             Expr::Sizeof(t) => {
                 let s = self.size_of(t)?;
+                let d = self.b.vreg(Kind::I64);
+                self.b.push(Inst::Const(d, s as i64));
+                Ok((d, Type::Int))
+            }
+            Expr::SizeofExpr(x) => {
+                let t = self.sizeof_type(x)?;
+                let s = self.size_of(&t)?;
                 let d = self.b.vreg(Kind::I64);
                 self.b.push(Inst::Const(d, s as i64));
                 Ok((d, Type::Int))
@@ -1389,7 +1713,17 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
     fn arith(&mut self, op: BinOp, l: &Expr, r: &Expr) -> Result<(VReg, Type), String> {
         let (lv, lt) = self.value(l)?;
         let (rv, rt) = self.value(r)?;
+        self.arith_values(op, lv, lt, rv, rt)
+    }
 
+    fn arith_values(
+        &mut self,
+        op: BinOp,
+        lv: VReg,
+        lt: Type,
+        rv: VReg,
+        rt: Type,
+    ) -> Result<(VReg, Type), String> {
         let isf = matches!(lt, Type::Float) || matches!(rt, Type::Float);
         if isf {
             if matches!(
@@ -1615,7 +1949,13 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 Ok((d, Type::Int))
             }
             UnOp::Deref => {
-                let p = self.place(x)?;
+                let xt = self.ty(x)?;
+                let (base, _) = self.value(x)?;
+                let p = Place {
+                    base,
+                    disp: 0,
+                    ty: pointee(&xt)?,
+                };
                 let v = self.load_place(&p)?;
                 Ok((v, p.ty))
             }
@@ -1760,6 +2100,26 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 let u = self.unit();
                 Ok((u, Type::Void))
             }
+            "memcpy" | "memset" => {
+                self.expect_nargs(name, args, 3)?;
+                let g = self.rt_args(args)?;
+                let helper = if name == "memcpy" { "bs_memcpy" } else { "bs_memset" };
+                let d = self.rt(helper, g, None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::Ptr(Box::new(Type::Void))))
+            }
+            "memcmp" | "strcmp" => {
+                self.expect_nargs(name, args, if name == "memcmp" { 3 } else { 2 })?;
+                let g = self.rt_args(args)?;
+                let helper = if name == "memcmp" { "bs_memcmp" } else { "bs_strcmp" };
+                let d = self.rt(helper, g, None, Some(Kind::I64)).unwrap();
+                Ok((d, Type::Int))
+            }
+            "strcpy" => {
+                self.expect_nargs(name, args, 2)?;
+                let g = self.rt_args(args)?;
+                let d = self.rt("bs_strcpy", g, None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::String))
+            }
             "to_int" => {
                 self.expect_nargs(name, args, 1)?;
                 let (v, t) = self.value(&args[0])?;
@@ -1827,6 +2187,24 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                     kind: Kind::I8,
                 });
                 Ok((d, Type::Char))
+            }
+            "argc" => {
+                if !args.is_empty() {
+                    return Err("argc() takes no arguments".into());
+                }
+                let d = self
+                    .rt("bs_argc", Vec::new(), None, Some(Kind::I64))
+                    .unwrap();
+                Ok((d, Type::Int))
+            }
+            "argv" => {
+                self.expect_nargs(name, args, 1)?;
+                let (v, t) = self.value(&args[0])?;
+                let idx = self.coerce(v, &t, &Type::Int)?;
+                let d = self
+                    .rt("bs_argv", vec![idx], None, Some(Kind::Ptr))
+                    .unwrap();
+                Ok((d, Type::String))
             }
             "va_int" | "va_float" => {
                 if !self.variadic {

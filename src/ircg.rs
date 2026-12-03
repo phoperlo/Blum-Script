@@ -60,6 +60,19 @@ pub fn emit_fn(
         fconsts,
         labels,
     };
+    // Attribute the prologue to the first statement of the function, so the
+    // line table has no gap between neighbouring functions.
+    let first_line = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .find_map(|i| match i {
+            Inst::Line(n) => Some(*n),
+            _ => None,
+        });
+    if let Some(line) = first_line {
+        e.asm.mark_line(line);
+    }
     e.prologue(label)?;
     e.body()?;
     Ok(())
@@ -797,17 +810,21 @@ impl<'a> Emitter<'a> {
             if k.is_float() {
                 let x = self.xmm_src(args[i], SX1);
                 self.asm.movsd_mem_xmm(RSP, at, x);
-            } else if k.is_agg() && k.size() > 8 {
-                let src = self.gp_src(args[i], SGP2);
-                self.asm.mov_rr(RSI, src);
+            } else {
+                let r = self.gp_src(args[i], SGP2);
+                self.asm.store(RSP, at, r);
+            }
+        }
+        for i in 0..n {
+            let at = (i * 8) as i32;
+            let k = kinds[i];
+            if k.is_agg() && k.size() > 8 {
+                self.asm.load(RSI, RSP, at);
                 self.asm.lea(RDI, RSP, data_off[i]);
                 self.asm.mov_imm64(RCX, k.size() as i64);
                 self.asm.rep_movsb();
                 self.asm.lea(SGP1, RSP, data_off[i]);
                 self.asm.store(RSP, at, SGP1);
-            } else {
-                let r = self.gp_src(args[i], SGP2);
-                self.asm.store(RSP, at, r);
             }
         }
 
@@ -983,15 +1000,14 @@ impl<'a> Emitter<'a> {
             Term::Ret(v) => {
                 match v {
                     Some(v) => {
-                        if self.f.ret.is_agg() {
-                            if let Some((slot, bytes)) = self.f.ret_buf {
-                                let src = self.gp_src(*v, SGP2);
-                                self.asm.mov_rr(RSI, src);
-                                self.asm.load(RDI, RBP, slot);
-                                self.asm.mov_imm64(RCX, bytes as i64);
-                                self.asm.rep_movsb();
-                                self.asm.load(RAX, RBP, slot);
-                            }
+                        if self.f.ret.is_agg() && self.f.ret_buf.is_some() {
+                            let (slot, bytes) = self.f.ret_buf.unwrap();
+                            let src = self.gp_src(*v, SGP2);
+                            self.asm.mov_rr(RSI, src);
+                            self.asm.load(RDI, RBP, slot);
+                            self.asm.mov_imm64(RCX, bytes as i64);
+                            self.asm.rep_movsb();
+                            self.asm.load(RAX, RBP, slot);
                         } else if self.f.ret.is_float() {
                             let x = self.xmm_src(*v, SX1);
                             if x != XMM0 {

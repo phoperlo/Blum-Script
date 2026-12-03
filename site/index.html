@@ -177,7 +177,7 @@
 <body>
 <header>
   <div class="logo">Blum<span>Script</span></div>
-  <div class="badge">компилируемый · Rust · x86-64 · PE</div>
+  <div class="badge">v1.1.0 · self-hosted · x86-64 · PE / ELF / COFF</div>
   <div style="margin-left:auto"><a href="#playground" class="badge" style="text-decoration:none">Песочница →</a></div>
 </header>
 
@@ -195,6 +195,7 @@
   <a href="#structs">Структуры</a>
   <a href="#pointers">Указатели и память</a>
   <a href="#modules">Импорты и asm</a>
+  <a href="#selfhost">Self-Hosting</a>
   <h3>Практика</h3>
   <a href="#playground">Песочница</a>
   <a href="#reference">Шпаргалка</a>
@@ -203,42 +204,45 @@
 <main>
 
 <section id="intro">
-  <h1>BlumScript</h1>
+  <h1>BlumScript <span class="tag">v1.1.0 · self-hosted</span></h1>
   <p class="lead">Универсальный компилируемый язык: английские ключевые слова для низкого порога входа и полный доступ к памяти для системного программирования.</p>
-  <p>BlumScript компилируется напрямую в машинный код x86-64 и PE32+ <code>.exe</code>: без C, без ассемблера, без LLVM и без внешнего линковщика. Никакой виртуальной машины — только нативные инструкции. Один и тот же язык подходит и для прикладного кода, и для низкоуровневых задач.</p>
+  <p>BlumScript компилируется через собственное трёхадресное IR в машинный код x86-64 и форматы <code>PE32+</code> (<code>.exe</code>/<code>.dll</code>), <code>COFF</code> (<code>.obj</code> с CodeView) и <code>ELF64</code> (<code>.elf</code>/<code>.so</code>/<code>.o</code> с DWARF v4) — без C, без внешнего ассемблера, без LLVM и без внешнего линковщика. Компилятор полностью переписан на самом BlumScript (<code>selfhost/main.blm</code>) и проходит побайтовый 3-ступенчатый bootstrap (<code>stage2 == stage3</code>).</p>
   <div class="grid2">
     <div>
       <h3>Высокоуровневый стиль</h3>
       <ul>
         <li><code>let</code>, <code>var</code>, вывод типов</li>
-        <li><code>func</code>, <code>if</code>, <code>while</code>, <code>for</code></li>
-        <li>структуры и строки</li>
+        <li><code>func</code>, <code>if</code>, <code>while</code>, <code>do/while</code>, <code>for</code>, <code>switch</code></li>
+        <li>структуры, <code>enum</code>, литералы массивов и строки</li>
+        <li>IR-интерпретатор (<code>blumsc run</code>) и файловый I/O</li>
       </ul>
     </div>
     <div>
       <h3>Низкоуровневый стиль</h3>
       <ul>
-        <li>указатели <code>*T</code>, <code>&amp;</code>, <code>*</code></li>
-        <li><code>malloc</code>/<code>free</code>, <code>sizeof</code></li>
-        <li><code>cast&lt;T&gt;</code>, <code>asm { ... }</code></li>
-        <li>вариативные функции <code>func f(a: int, ...)</code></li>
+        <li>указатели <code>*T</code>, <code>&amp;</code>, <code>*</code>, агрегаты по значению</li>
+        <li><code>malloc</code>/<code>free</code>, <code>memcpy</code>/<code>memset</code>, <code>sizeof</code></li>
+        <li><code>cast&lt;T&gt;</code>, текстовый и hex <code>asm { ... }</code></li>
+        <li>вариативные функции <code>...</code> и библиотеки <code>.dll</code>/<code>.so</code></li>
       </ul>
     </div>
   </div>
-  <div class="note">Все примеры на сайте можно запускать прямо в разделе <a href="#playground">Песочница</a> (поддерживается подмножество: переменные, выражения, условия, циклы, функции, печать).</div>
+  <div class="note">Все базовые примеры на сайте можно запускать прямо в разделе <a href="#playground">Песочница</a> (поддерживается подмножество: переменные, выражения, условия, циклы, функции, печать).</div>
 </section>
 
 <section id="install">
   <h2>Установка</h2>
-  <p>Компилятор написан на Rust и генерирует машинный код сам. Нужно:</p>
+  <p>Компилятор самодостаточен (<code>selfhost/main.blm</code>), а начальная затравка (<code>stage0</code>) собирается на Rust:</p>
   <ul>
-    <li>Rust и <code>cargo</code>;</li>
-    <li>Windows x64 для запуска собранных <code>.exe</code>.</li>
+    <li>Rust и <code>cargo</code> (для первичной сборки <code>stage0</code>);</li>
+    <li>Windows x64 (или Linux x64 / кросс-компиляция под <code>elf</code>/<code>so</code>/<code>elfobj</code>).</li>
   </ul>
-  <h3>Сборка из исходников</h3>
+  <h3>Сборка из исходников и self-hosting</h3>
   <div class="code-wrap"><pre><code>cd blumscript_rust
-cargo build --release</code></pre></div>
-  <p>Бинарник появится в <code>target\release\blumsc.exe</code>.</p>
+cargo build --release
+.\target\release\blumsc.exe build .\selfhost\main.blm -o blumsc_self.exe
+.\blumsc_self.exe build .\selfhost\main.blm -o blumsc_stage2.exe</code></pre></div>
+  <p>Начальный бинарник появится в <code>target\release\blumsc.exe</code>, а <code>blumsc_self.exe</code> компилирует сам себя уже без Rust.</p>
   <h3>Установщик Windows</h3>
   <p>Запустите <code>installer\install.bat</code> (или <code>install.ps1</code>). Скрипт:</p>
   <ul>
@@ -259,11 +263,13 @@ blumsc run hello.blm</code></pre></div>
     print("Hello, BlumScript!");
     return 0;
 }</code></pre></div>
-  <p>Соберите и запустите:</p>
+  <p>Запуск без создания файлов на диске (через IR-интерпретатор):</p>
   <div class="code-wrap"><pre><code>blumsc run hello.blm</code></pre></div>
   <p>Вывод:</p>
-  <div class="code-wrap"><pre><code>built: hello.exe
-Hello, BlumScript!</code></pre></div>
+  <div class="code-wrap"><pre><code>Hello, BlumScript!</code></pre></div>
+  <p>Или сборка нативного <code>.exe</code>:</p>
+  <div class="code-wrap"><pre><code>blumsc build hello.blm -o hello.exe
+.\hello.exe</code></pre></div>
   <div class="note"><code>print</code> печатает аргументы <b>без разделителей</b> и добавляет перевод строки. Чтобы получить пробел, добавьте его в строку: <code>print("x = ", x)</code>.</div>
 </section>
 
@@ -451,6 +457,30 @@ loop_start:
   <p>Аргументы <code>...</code> раскладываются по Windows x64 varargs ABI: позиционные слоты, дублирование float в целочисленные регистры, home space в прологе. Читаются через <code>va_int(i)</code> и <code>va_float(i)</code>.</p>
 </section>
 
+<section id="selfhost">
+  <h2>Self-Hosting <span class="tag">23 модуля</span></h2>
+  <p>Весь компилятор переписан на самом BlumScript в каталоге <code>selfhost/</code>: лексер, парсер, система типов, раскрытие <code>import</code>, IR-конвейер (<code>ir</code>, <code>irgen</code>, <code>opt</code>, <code>regalloc</code>, <code>ircg</code>), IR-интерпретатор (<code>interp</code>), текстовый inline-<code>asm</code>, эмиттер x86-64/SSE2, рантайм и писатели всех бинарных/объектных форматов.</p>
+  <div class="grid2">
+    <div>
+      <h3>Поддерживаемые форматы</h3>
+      <ul>
+        <li>Windows: <code>.exe</code> (PE32+), <code>.dll</code> (<code>.edata</code> + <code>.reloc</code>)</li>
+        <li>Windows Object: <code>.obj</code> (COFF + CodeView <code>.debug$S</code>)</li>
+        <li>Linux: <code>.elf</code> (<code>ET_EXEC</code>), <code>.so</code> (<code>ET_DYN</code>)</li>
+        <li>Linux Object: <code>.o</code> (ELF64 <code>ET_REL</code> + DWARF v4)</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Трёхэтапный bootstrap</h3>
+      <div class="code-wrap"><pre><code>blumsc build selfhost\main.blm -o stage1.exe
+stage1 build selfhost\main.blm -o stage2.exe
+stage2 build selfhost\main.blm -o stage3.exe
+# SHA-256(stage2.exe) == SHA-256(stage3.exe)</code></pre></div>
+    </div>
+  </div>
+  <div class="note">Пакет тестов <code>cargo test --release</code> автоматически проверяет побайтовый fixpoint <code>stage2 == stage3</code>, паритет всех примеров, разделяемых библиотек, объектных файлов, <code>run</code>, <code>hex</code>, <code>--emit-ir</code> и <code>--no-ir</code>.</div>
+</section>
+
 <section id="playground">
   <h2>Песочница <span class="tag">подмножество</span></h2>
   <p>Здесь работает встроенный интерпретатор подмножества BlumScript: переменные, выражения, условия, циклы, функции и печать. Указатели, структуры и <code>malloc</code> выполняются только настоящим компилятором.</p>
@@ -497,10 +527,13 @@ let name = expr;              // вывод типа</code></pre></div>
   <h3>Управление</h3>
   <div class="code-wrap"><pre><code>if (cond) { } else { }
 while (cond) { }
+do { } while (cond);
 for (init; cond; update) { }
+switch (x) { case 1: break; default: break; }
 break; continue; return expr;</code></pre></div>
-  <h3>Структуры и указатели</h3>
+  <h3>Структуры, enum и указатели</h3>
   <div class="code-wrap"><pre><code>struct Name { field: type; }
+enum Color { Red, Green = 5, Blue }
 var p: *Name = cast&lt;*Name&gt;(malloc(sizeof(Name)));
 p-&gt;field = value;
 var q: *int = &amp;some_int;
@@ -511,16 +544,19 @@ free(p);</code></pre></div>
     <tr><th>Функция</th><th>Назначение</th></tr>
     <tr><td><code>print(...)</code></td><td>печать без разделителей + перевод строки</td></tr>
     <tr><td><code>len(s)</code>, <code>strlen(s)</code></td><td>длина строки</td></tr>
-    <tr><td><code>malloc(n)</code></td><td>выделить память</td></tr>
-    <tr><td><code>free(p)</code></td><td>освободить память</td></tr>
+    <tr><td><code>malloc(n)</code>, <code>free(p)</code></td><td>ручное выделение и освобождение памяти</td></tr>
+    <tr><td><code>memcpy</code>, <code>memset</code>, <code>memcmp</code>, <code>strcpy</code>, <code>strcmp</code></td><td>операции с памятью и C-строками</td></tr>
+    <tr><td><code>open</code>, <code>read</code>, <code>write</code>, <code>close</code>, <code>file_size</code></td><td>файловый ввод-вывод</td></tr>
+    <tr><td><code>argc()</code>, <code>argv(i)</code></td><td>аргументы командной строки</td></tr>
     <tr><td><code>to_int(x)</code>, <code>to_float(x)</code></td><td>приведение</td></tr>
-    <tr><td><code>sizeof(T)</code></td><td>размер типа</td></tr>
-    <tr><td><code>cast&lt;T&gt;(x)</code></td><td>приведение типа</td></tr>
+    <tr><td><code>sizeof(T)</code>, <code>cast&lt;T&gt;(x)</code></td><td>размер и приведение типа</td></tr>
   </table>
   <h3>CLI</h3>
-  <div class="code-wrap"><pre><code>blumsc build file.blm [-o out.exe] [--emit-bytes] [--no-ir] [--emit-ir]
-blumsc run   file.blm
-blumsc check file.blm
+  <div class="code-wrap"><pre><code>blumsc run   file.blm [--emit-ir] [-- &lt;args&gt;...]
+blumsc build file.blm [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib] [--emit-bytes] [--no-ir] [--emit-ir]
+blumsc obj   file.blm [-o out.obj] [--format obj|elfobj]
+blumsc hex   file.blm
+blumsc check file.blm [--lib]
 blumsc tokens file.blm
 blumsc ast    file.blm</code></pre></div>
   <p>Тела функций компилируются через трёхадресное IR: оптимизации, затем

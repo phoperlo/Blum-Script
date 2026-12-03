@@ -62,7 +62,9 @@ foreach ($f in @("install.ps1", "install.bat", "uninstall.ps1")) {
 Ok "installer scripts"
 
 if (-not $NoZip) {
-    $zip = Join-Path $project "blumscript-1.0.0-windows.zip"
+    $cargoToml = Get-Content -Raw (Join-Path $project "Cargo.toml")
+    $version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.0.0" }
+    $zip = Join-Path $project "blumscript-$version-windows.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
     Step "compressing $zip"
     Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $zip

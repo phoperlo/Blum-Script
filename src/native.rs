@@ -41,23 +41,17 @@ pub enum AbiSlot {
 
 pub fn abi_assign(tys: &[Type], gpr_start: usize) -> Vec<AbiSlot> {
     let mut out = Vec::with_capacity(tys.len());
-    let mut ik = gpr_start;
-    let mut fk = 0usize;
-    let mut sk = 0usize;
-    for t in tys {
-        if matches!(t, Type::Float) {
-            if fk < 4 {
-                out.push(AbiSlot::Xmm(fk));
-                fk += 1;
-                continue;
+    for (i, t) in tys.iter().enumerate() {
+        let pos = gpr_start + i;
+        if pos < 4 {
+            if matches!(t, Type::Float) {
+                out.push(AbiSlot::Xmm(pos));
+            } else {
+                out.push(AbiSlot::Gpr(pos));
             }
-        } else if ik < 4 {
-            out.push(AbiSlot::Gpr(ik));
-            ik += 1;
-            continue;
+        } else {
+            out.push(AbiSlot::Stack(pos - 4));
         }
-        out.push(AbiSlot::Stack(sk));
-        sk += 1;
     }
     out
 }
@@ -100,6 +94,34 @@ pub struct Native {
     use_ir: bool,
     /// Print the IR of every optimised function to stderr.
     dump_ir: bool,
+    target: Target,
+    cur_line: u32,
+    /// Build a shared library: no `main` is required and the entry stub only
+    /// runs global initialisers (DllMain on Windows, DT_INIT on Linux).
+    library: bool,
+}
+
+/// Object format the native backend emits for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// PE32+ image, Windows x64 calling convention for imported functions.
+    Windows,
+    /// ELF64 image, runtime implemented with raw Linux syscalls.
+    Linux,
+}
+
+impl Target {
+    pub fn native() -> Target {
+        if cfg!(windows) {
+            Target::Windows
+        } else {
+            Target::Linux
+        }
+    }
+
+    pub fn is_linux(self) -> bool {
+        matches!(self, Target::Linux)
+    }
 }
 
 /// Compiler options that do not affect the language surface.
@@ -107,6 +129,9 @@ pub struct Native {
 pub struct Options {
     pub use_ir: bool,
     pub dump_ir: bool,
+    pub target: Target,
+    /// Emit a shared library (DLL / .so) instead of an executable.
+    pub library: bool,
 }
 
 impl Default for Options {
@@ -114,6 +139,8 @@ impl Default for Options {
         Options {
             use_ir: true,
             dump_ir: false,
+            target: Target::native(),
+            library: false,
         }
     }
 }
@@ -148,24 +175,38 @@ pub fn compile_with(program: &[Stmt], opts: Options) -> Result<Output, String> {
         entry: 0,
         use_ir: opts.use_ir,
         dump_ir: opts.dump_ir,
+        target: opts.target,
+        cur_line: 0,
+        library: opts.library,
     };
 
     n.collect_structs(program)?;
     n.collect_fns(program)?;
     n.collect_globals(program)?;
 
-    if !n.fn_labels.contains_key("main") {
+    if !opts.library && !n.fn_labels.contains_key("main") {
         return Err("no `main` function found".into());
     }
 
     let null_off = n.intern("null")?;
-    n.rt = crate::runtime::emit(&mut n.asm, null_off);
+    n.rt = if opts.target.is_linux() {
+        crate::runtime::emit_linux(&mut n.asm, null_off)
+    } else {
+        crate::runtime::emit(&mut n.asm, null_off)
+    };
     n.emit_entry(program)?;
 
     let order = n.fn_order.clone();
     for name in order {
         let f = n.fns.get(&name).unwrap().clone();
-        n.emit_fn(&f)?;
+        n.cur_line = 0;
+        if let Err(e) = n.emit_fn(&f) {
+            return Err(if n.cur_line == 0 {
+                e
+            } else {
+                format!("{}: {}", n.cur_line, e)
+            });
+        }
     }
 
     // symbol tables for the COFF writer: functions by `.text` offset, globals
@@ -194,6 +235,155 @@ pub fn compile_with(program: &[Stmt], opts: Options) -> Result<Output, String> {
         fns: fn_syms,
         globals: global_syms,
         lines: line_marks,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// interpreter lowering: program -> IR, no machine code
+// ---------------------------------------------------------------------------
+
+/// IR for every function of a program plus the initial memory images.  This is
+/// what the interpreter consumes; `build` keeps using the native pipeline.
+pub struct IrModule {
+    pub fns: Vec<crate::ir::Function>,
+    pub data: Vec<u8>,
+    pub rdata: Vec<u8>,
+}
+
+/// Marker error: the program contains `asm { }`, which only the native backend
+/// understands.  `run` falls back to compiling and executing a temporary image.
+pub const INLINE_ASM: &str = "inline assembly requires the native backend";
+
+fn has_inline_asm(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Asm(_) => true,
+        Stmt::Func(f) => has_inline_asm(&f.body),
+        Stmt::If(_, a, b) => has_inline_asm(a) || has_inline_asm(b),
+        Stmt::While(_, b) => has_inline_asm(b),
+        Stmt::DoWhile(b, _) => has_inline_asm(b),
+        Stmt::Switch(_, cases) => cases.iter().any(|c| has_inline_asm(&c.body)),
+        Stmt::For(init, _, update, b) => {
+            has_inline_asm(std::slice::from_ref(&**init))
+                || has_inline_asm(std::slice::from_ref(&**update))
+                || has_inline_asm(b)
+        }
+        Stmt::Block(b) => has_inline_asm(b),
+        _ => false,
+    })
+}
+
+/// Lower a whole program to IR without emitting machine code.
+///
+/// Top-level `let`/`var` declarations are globals: they are laid out by
+/// `collect_globals` and their initialisers become stores to those globals in a
+/// synthetic `__blumsc_entry` function, which then calls `main`.  This mirrors
+/// the native entry stub.
+pub fn lower_module(program: &[Stmt]) -> Result<IrModule, String> {
+    let mut n = Native {
+        asm: Asm::new(),
+        rdata: Vec::new(),
+        strings: HashMap::new(),
+        fconsts: HashMap::new(),
+        data: vec![0u8; DATA_HEAD],
+        globals: HashMap::new(),
+        structs: HashMap::new(),
+        fns: HashMap::new(),
+        fn_labels: HashMap::new(),
+        fn_order: Vec::new(),
+        rt: HashMap::new(),
+        scopes: Vec::new(),
+        frame: 0,
+        max_frame: 0,
+        depth: 0,
+        breaks: Vec::new(),
+        continues: Vec::new(),
+        cur_ret: Type::Void,
+        cur_ret_ptr: None,
+        cur_variadic: false,
+        entry: 0,
+        use_ir: true,
+        dump_ir: false,
+        target: Target::native(),
+        cur_line: 0,
+        library: false,
+    };
+
+    n.collect_structs(program)?;
+    n.collect_fns(program)?;
+    n.collect_globals(program)?;
+
+    if !n.fn_labels.contains_key("main") {
+        return Err("no `main` function found".into());
+    }
+    if has_inline_asm(program) {
+        return Err(INLINE_ASM.into());
+    }
+    if n.fns.contains_key("__blumsc_entry") {
+        return Err("'__blumsc_entry' is reserved for the interpreter".into());
+    }
+
+    let mut body: Vec<Stmt> = Vec::new();
+    for s in program {
+        match s {
+            Stmt::Func(_) | Stmt::Struct(_) | Stmt::Enum(_) => {}
+            Stmt::Let(name, _, init) | Stmt::Var(name, _, init) => {
+                let (t, _) = n
+                    .globals
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("internal: missing global '{}'", name))?;
+                // `.data` is zeroed; `var x: T = 0;` on an aggregate needs no copy
+                if n.is_aggregate(&t) && matches!(init, Expr::Int(0)) {
+                    continue;
+                }
+                body.push(Stmt::Expr(Expr::Assign(name.clone(), Box::new(init.clone()))));
+            }
+            other => body.push(other.clone()),
+        }
+    }
+
+    let main_ret = n.fns["main"].ret.clone();
+    if matches!(main_ret, Type::Int | Type::UInt) {
+        body.push(Stmt::Return(Some(Expr::Call("main".to_string(), Vec::new()))));
+    } else {
+        body.push(Stmt::Expr(Expr::Call("main".to_string(), Vec::new())));
+        body.push(Stmt::Return(Some(Expr::Int(0))));
+    }
+
+    let mut decls = vec![FuncDecl {
+        name: "__blumsc_entry".to_string(),
+        params: Vec::new(),
+        ret: Type::Int,
+        variadic: false,
+        body,
+    }];
+    for name in &n.fn_order {
+        decls.push(n.fns[name].clone());
+    }
+
+    let mut fns = Vec::with_capacity(decls.len());
+    for f in &decls {
+        let mut irf = {
+            let ctx = crate::irgen::Ctx {
+                structs: &n.structs,
+                fns: &n.fns,
+                globals: &n.globals,
+            };
+            let mut it = crate::irgen::Interner {
+                strings: &mut n.strings,
+                fconsts: &mut n.fconsts,
+                rdata: &mut n.rdata,
+            };
+            crate::irgen::lower(f, &ctx, &mut it)?
+        };
+        crate::opt::optimize(&mut irf);
+        fns.push(irf);
+    }
+
+    Ok(IrModule {
+        fns,
+        data: n.data,
+        rdata: n.rdata,
     })
 }
 
@@ -348,11 +538,16 @@ impl Native {
             "len" | "strlen" => Ok(Type::Int),
             "malloc" => Ok(Type::Ptr(Box::new(Type::Void))),
             "free" => Ok(Type::Void),
+            "memcpy" | "memset" => Ok(Type::Ptr(Box::new(Type::Void))),
+            "memcmp" | "strcmp" => Ok(Type::Int),
+            "strcpy" => Ok(Type::String),
             "to_int" => Ok(Type::Int),
             "to_float" => Ok(Type::Float),
             "read_str" => Ok(Type::String),
             "read_int" => Ok(Type::Int),
             "read_char" => Ok(Type::Char),
+            "argc" => Ok(Type::Int),
+            "argv" => Ok(Type::String),
             "va_int" => Ok(Type::Int),
             "va_float" => Ok(Type::Float),
             "open" => Ok(Type::Ptr(Box::new(Type::Void))),
@@ -446,6 +641,99 @@ impl Native {
             4 => self.asm.store32(RBP, d, RAX),
             8 => self.asm.store(RBP, d, RAX),
             n => return Err(format!("cannot store a {}-byte aggregate in a variable", n)),
+        }
+        Ok(())
+    }
+
+    fn load_slot_gpr(&mut self, off: usize, t: &Type, reg: u8) -> Result<(), String> {
+        let d = -(off as i32);
+        match self.size_of(t)? {
+            1 => self.asm.load8zx(reg, RBP, d),
+            2 => self.asm.load16zx(reg, RBP, d),
+            4 => self.asm.load32(reg, RBP, d),
+            _ => self.asm.load(reg, RBP, d),
+        }
+        Ok(())
+    }
+
+    /// `lvalue op= rhs` with the lvalue address evaluated once.  `return_old`
+    /// implements the value of a postfix `++`/`--`.
+    fn compound_assign(
+        &mut self,
+        lv: &Expr,
+        op: BinOp,
+        rhs: &Expr,
+        return_old: bool,
+    ) -> Result<Type, String> {
+        let t = self.addr(lv)?;
+        if self.is_aggregate(&t) {
+            return Err(format!(
+                "compound assignment is not defined for '{}'",
+                t.display()
+            ));
+        }
+        let addr_slot = self.alloc(8);
+        self.store_slot(addr_slot, &Type::Ptr(Box::new(Type::Void)))?;
+
+        self.load_at_rax(&t)?;
+        let old_slot = self.alloc(8);
+        self.store_slot(old_slot, &t)?;
+
+        let rt = self.expr(rhs)?;
+        let rhs_slot = self.alloc(8);
+        self.store_slot(rhs_slot, &rt)?;
+
+        let use_float = matches!(t, Type::Float) || matches!(rt, Type::Float);
+        if use_float {
+            if matches!(t, Type::Float) {
+                self.asm.movsd_xmm_mem(XMM0, RBP, -(old_slot as i32));
+            } else {
+                self.load_slot_gpr(old_slot, &t, RAX)?;
+                self.asm.cvtsi2sd(XMM0, RAX);
+            }
+            if matches!(rt, Type::Float) {
+                self.asm.movsd_xmm_mem(XMM1, RBP, -(rhs_slot as i32));
+            } else {
+                self.load_slot_gpr(rhs_slot, &rt, RDX)?;
+                self.asm.cvtsi2sd(XMM1, RDX);
+            }
+            self.binary_float_regs(op)?;
+            self.asm.load(RCX, RBP, -(addr_slot as i32));
+            if matches!(t, Type::Float) {
+                self.asm.movsd_mem_xmm(RCX, 0, XMM0);
+            } else {
+                self.asm.cvttsd2si(RAX, XMM0);
+                self.store_at_reg(RCX, &t)?;
+            }
+        } else {
+            self.load_slot_gpr(old_slot, &t, RAX)?;
+            self.load_slot_gpr(rhs_slot, &rt, RDX)?;
+            self.binary_int_regs(op, &t, &rt)?;
+            self.asm.load(RCX, RBP, -(addr_slot as i32));
+            self.store_at_reg(RCX, &t)?;
+        }
+
+        if return_old {
+            if matches!(t, Type::Float) {
+                self.asm.movsd_xmm_mem(XMM0, RBP, -(old_slot as i32));
+            } else {
+                self.load_slot_gpr(old_slot, &t, RAX)?;
+            }
+        }
+        Ok(t)
+    }
+
+    fn store_at_reg(&mut self, reg: u8, t: &Type) -> Result<(), String> {
+        if matches!(t, Type::Float) {
+            self.asm.movsd_mem_xmm(reg, 0, XMM0);
+            return Ok(());
+        }
+        match self.size_of(t)? {
+            1 => self.asm.store8(reg, 0, RAX),
+            2 => self.asm.store16(reg, 0, RAX),
+            4 => self.asm.store32(reg, 0, RAX),
+            8 => self.asm.store(reg, 0, RAX),
+            n => return Err(format!("cannot store a {}-byte aggregate", n)),
         }
         Ok(())
     }
@@ -728,15 +1016,23 @@ impl Native {
         self.scopes.clear();
         self.scopes.push(Vec::new());
 
-        // stdout handle
-        self.asm.mov_imm64(RCX, -11); // STD_OUTPUT_HANDLE
-        self.asm.call_iat(I_GETSTDHANDLE);
-        self.asm.store_rip(RAX, Fixup::Data(D_STDOUT));
+        if self.library {
+            self.emit_library_body(program)?;
+        } else {
+            self.emit_exe_body(program)?;
+        }
 
-        // global initialisers and any top-level statements
+        let fsz = ((self.max_frame + 15) / 16 * 16) as u32;
+        self.asm.patch_u32(patch, fsz);
+        Ok(())
+    }
+
+    /// Run global initialisers and top-level statements.  Shared by the
+    /// executable entry stub and the library initialiser.
+    fn emit_globals(&mut self, program: &[Stmt]) -> Result<(), String> {
         for s in program {
             match s {
-                Stmt::Func(_) | Stmt::Struct(_) => {}
+                Stmt::Func(_) | Stmt::Struct(_) | Stmt::Enum(_) => {}
                 Stmt::Let(name, _, init) | Stmt::Var(name, _, init) => {
                     let (t, off) = self
                         .globals
@@ -755,16 +1051,75 @@ impl Native {
                 other => self.stmt(other)?,
             }
         }
+        Ok(())
+    }
+
+    fn emit_exe_body(&mut self, program: &[Stmt]) -> Result<(), String> {
+        // stdout handle (Windows); Linux writes to fd 1 directly.
+        if !self.target.is_linux() {
+            self.asm.mov_imm64(RCX, -11); // STD_OUTPUT_HANDLE
+            self.asm.call_iat(I_GETSTDHANDLE);
+            self.asm.store_rip(RAX, Fixup::Data(D_STDOUT));
+        }
+
+        // Command line.  The Linux kernel enters with `argc` at [rsp] and
+        // `argv` at [rsp+8]; after the prologue those are [rbp+8]/[rbp+16].
+        // Windows enters with no arguments, so the runtime parses
+        // `GetCommandLineA()` once and stores the same two globals.
+        if self.target.is_linux() {
+            self.asm.load(RAX, RBP, 8);
+            self.asm.store_rip(RAX, Fixup::Data(D_ARGC));
+            self.asm.lea(RAX, RBP, 16);
+            self.asm.store_rip(RAX, Fixup::Data(D_ARGV));
+        } else {
+            let ia = self.rt["bs_init_args"];
+            self.asm.call_rel(ia);
+        }
+
+        self.emit_globals(program)?;
 
         let main = *self.fn_labels.get("main").unwrap();
         self.asm.call_rel(main);
         self.asm.mov_rr(RCX, RAX);
-        self.asm.call_iat(I_EXITPROCESS);
+        if self.target.is_linux() {
+            let ex = self.rt["bs_exit"];
+            self.asm.call_rel(ex);
+        } else {
+            self.asm.call_iat(I_EXITPROCESS);
+        }
         self.asm.leave();
         self.asm.ret();
+        Ok(())
+    }
 
-        let fsz = ((self.max_frame + 15) / 16 * 16) as u32;
-        self.asm.patch_u32(patch, fsz);
+    /// Library initialiser.
+    ///
+    /// * Windows: this is `DllMain`.  It only initialises on
+    ///   `DLL_PROCESS_ATTACH` (reason 1) and returns `TRUE`.
+    /// * Linux: this is `DT_INIT`; the dynamic loader calls it once after
+    ///   mapping the object.  `argc`/`argv` arrive in `RDI`/`RSI`.
+    fn emit_library_body(&mut self, program: &[Stmt]) -> Result<(), String> {
+        if self.target.is_linux() {
+            self.asm.store_rip(RDI, Fixup::Data(D_ARGC));
+            self.asm.store_rip(RSI, Fixup::Data(D_ARGV));
+            self.emit_globals(program)?;
+            self.asm.xor_rr(RAX, RAX);
+            self.asm.leave();
+            self.asm.ret();
+        } else {
+            // DllMain(hinst, reason, reserved): reason 1 == PROCESS_ATTACH.
+            let done = self.asm.label();
+            self.asm.cmp_imm32(RDX, 1);
+            self.asm.jcc(CC_NE, done);
+            self.asm.mov_imm64(RCX, -11); // STD_OUTPUT_HANDLE
+            self.asm.call_iat(I_GETSTDHANDLE);
+            self.asm.store_rip(RAX, Fixup::Data(D_STDOUT));
+            self.emit_globals(program)?;
+            self.asm.bind(done);
+            self.asm.mov_imm64(RAX, 1); // TRUE
+            self.asm.leave();
+            self.asm.ret();
+        }
         Ok(())
     }
 
@@ -853,6 +1208,8 @@ impl Native {
                 self.asm.bind(end);
                 Ok(())
             }
+            Stmt::DoWhile(body, cond) => self.do_while(body, cond),
+            Stmt::Switch(subject, cases) => self.switch_stmt(subject, cases),
             Stmt::For(init, cond, update, body) => self.for_loop(init, cond, update, body),
             Stmt::Return(v) => {
                 let rt = self.cur_ret.clone();
@@ -905,11 +1262,69 @@ impl Native {
             Stmt::Block(b) => self.stmts(b),
             Stmt::Asm(raw) => self.emit_raw(raw),
             Stmt::Line(n) => {
+                self.cur_line = *n;
                 self.asm.mark_line(*n);
                 Ok(())
             }
-            Stmt::Func(_) | Stmt::Struct(_) => Ok(()),
+            Stmt::Func(_) | Stmt::Struct(_) | Stmt::Enum(_) => Ok(()),
         }
+    }
+
+    fn do_while(&mut self, body: &[Stmt], cond: &Expr) -> Result<(), String> {
+        let top = self.asm.label();
+        let cont = self.asm.label();
+        let end = self.asm.label();
+        self.asm.bind(top);
+        self.breaks.push(end);
+        self.continues.push(cont);
+        let r = self.stmts(body);
+        self.breaks.pop();
+        self.continues.pop();
+        r?;
+        self.asm.bind(cont);
+        self.jump_if_false(cond, end)?;
+        self.asm.jmp(top);
+        self.asm.bind(end);
+        Ok(())
+    }
+
+    fn switch_stmt(&mut self, subject: &Expr, cases: &[SwitchCase]) -> Result<(), String> {
+        let st = self.type_of(subject)?;
+        if matches!(st, Type::Float) {
+            return Err("switch on a floating-point value is not supported".into());
+        }
+        let subj_slot = self.alloc(8);
+        self.expr(subject)?;
+        self.store_slot(subj_slot, &st)?;
+
+        let end = self.asm.label();
+        let labels: Vec<u32> = cases.iter().map(|_| self.asm.label()).collect();
+        let default = cases
+            .iter()
+            .position(|c| c.value.is_none())
+            .map(|i| labels[i])
+            .unwrap_or(end);
+
+        for (i, c) in cases.iter().enumerate() {
+            let Some(value) = &c.value else { continue };
+            let vt = self.expr(value)?;
+            self.coerce_to(&vt, &st)?;
+            self.asm.mov_rr(RDX, RAX);
+            self.load_slot_gpr(subj_slot, &st, RAX)?;
+            self.asm.cmp_rr(RAX, RDX);
+            self.asm.jcc(CC_E, labels[i]);
+        }
+        self.asm.jmp(default);
+
+        for (i, c) in cases.iter().enumerate() {
+            self.asm.bind(labels[i]);
+            self.breaks.push(end);
+            let r = self.stmts(&c.body);
+            self.breaks.pop();
+            r?;
+        }
+        self.asm.bind(end);
+        Ok(())
     }
 
     fn for_loop(
@@ -1025,6 +1440,14 @@ impl Native {
                 UnOp::AddrOf => Ok(Type::Ptr(Box::new(self.type_of(x)?))),
             },
             Expr::Call(name, args) => self.call_type(name, args),
+            Expr::ArrayLit(elems) => {
+                let elem = match elems.first() {
+                    Some(e) => self.type_of(e)?,
+                    None => Type::Int,
+                };
+                Ok(Type::Array(Box::new(elem), elems.len()))
+            }
+            Expr::StructLit(name, _) => Ok(Type::Named(name.clone())),
             Expr::Index(b, _) => match self.type_of(b)? {
                 Type::Array(e, _) => Ok(*e),
                 Type::Ptr(e) => Ok(*e),
@@ -1044,9 +1467,23 @@ impl Native {
                 Ok(self.field_info(&s, f)?.1)
             }
             Expr::Assign(_, v) | Expr::AssignLValue(_, v) => self.type_of(v),
+            Expr::AssignOp(lv, _, _) => self.type_of(lv),
+            Expr::IncDec(x, _, _) => self.type_of(x),
             Expr::Cast(t, _) => Ok(t.clone()),
-            Expr::Sizeof(_) => Ok(Type::Int),
+            Expr::Sizeof(_) | Expr::SizeofExpr(_) => Ok(Type::Int),
         }
+    }
+
+    fn sizeof_type(&self, e: &Expr) -> Result<Type, String> {
+        if let Expr::Ident(n) = e {
+            if self.find_local(n).is_none()
+                && !self.globals.contains_key(n)
+                && self.structs.contains_key(n)
+            {
+                return Ok(Type::Named(n.clone()));
+            }
+        }
+        self.type_of(e)
     }
 
     fn expr(&mut self, e: &Expr) -> Result<Type, String> {
@@ -1109,6 +1546,101 @@ impl Native {
             Expr::Binary(op, l, r) => self.binary(*op, l, r),
             Expr::Unary(op, x) => self.unary(*op, x),
             Expr::Call(name, args) => self.call(name, args),
+            Expr::ArrayLit(elems) => {
+                let elem = match elems.first() {
+                    Some(e) => self.type_of(e)?,
+                    None => Type::Int,
+                };
+                let esz = self.size_of(&elem)?;
+                let total = esz * elems.len();
+                let off = self.alloc(total.max(1));
+                self.zero_slot(off, total)?;
+                for (i, e) in elems.iter().enumerate() {
+                    let et = self.expr(e)?;
+                    self.coerce_to(&et, &elem)?;
+                    if self.is_aggregate(&elem) {
+                        self.asm.mov_rr(RSI, RAX);
+                        self.asm.lea(RDI, RBP, -(off as i32));
+                        if i != 0 {
+                            self.asm.add_imm32(RDI, (i * esz) as i32);
+                        }
+                        self.asm.mov_imm64(RCX, esz as i64);
+                        self.asm.rep_movsb();
+                    } else {
+                        self.asm.lea(RDI, RBP, -(off as i32));
+                        if matches!(elem, Type::Float) {
+                            self.asm
+                                .movsd_mem_xmm(RDI, (i * esz) as i32, XMM0);
+                        } else {
+                            let d = (i * esz) as i32;
+                            match esz {
+                                1 => self.asm.store8(RDI, d, RAX),
+                                2 => self.asm.store16(RDI, d, RAX),
+                                4 => self.asm.store32(RDI, d, RAX),
+                                8 => self.asm.store(RDI, d, RAX),
+                                n => {
+                                    return Err(format!(
+                                        "cannot initialise a {}-byte array element",
+                                        n
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+                self.asm.lea(RAX, RBP, -(off as i32));
+                Ok(Type::Array(Box::new(elem), elems.len()))
+            }
+            Expr::StructLit(name, init) => {
+                let (size, fields) = {
+                    let si = self
+                        .structs
+                        .get(name)
+                        .ok_or_else(|| format!("unknown struct '{}'", name))?;
+                    (si.size, si.fields.clone())
+                };
+                let off = self.alloc(size.max(1));
+                self.zero_slot(off, size)?;
+                for (fname, e) in init {
+                    let (fo, ft) = fields
+                        .iter()
+                        .find(|(n, _, _)| n == fname)
+                        .map(|(_, t, o)| (*o, t.clone()))
+                        .ok_or_else(|| format!("struct '{}' has no field '{}'", name, fname))?;
+                    let et = self.expr(e)?;
+                    self.coerce_to(&et, &ft)?;
+                    if self.is_aggregate(&ft) {
+                        let fsz = self.size_of(&ft)?;
+                        self.asm.mov_rr(RSI, RAX);
+                        self.asm.lea(RDI, RBP, -(off as i32));
+                        if fo != 0 {
+                            self.asm.add_imm32(RDI, fo as i32);
+                        }
+                        self.asm.mov_imm64(RCX, fsz as i64);
+                        self.asm.rep_movsb();
+                    } else {
+                        self.asm.lea(RDI, RBP, -(off as i32));
+                        if matches!(ft, Type::Float) {
+                            self.asm.movsd_mem_xmm(RDI, fo as i32, XMM0);
+                        } else {
+                            match self.size_of(&ft)? {
+                                1 => self.asm.store8(RDI, fo as i32, RAX),
+                                2 => self.asm.store16(RDI, fo as i32, RAX),
+                                4 => self.asm.store32(RDI, fo as i32, RAX),
+                                8 => self.asm.store(RDI, fo as i32, RAX),
+                                n => {
+                                    return Err(format!(
+                                        "cannot initialise a {}-byte struct field",
+                                        n
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+                self.asm.lea(RAX, RBP, -(off as i32));
+                Ok(Type::Named(name.clone()))
+            }
             Expr::Index(_, _) | Expr::Member(_, _) | Expr::Arrow(_, _) => {
                 let t = self.addr(e)?;
                 self.load_at_rax(&t)?;
@@ -1148,6 +1680,15 @@ impl Native {
                 }
                 Ok(t)
             }
+            Expr::AssignOp(lv, op, rhs) => self.compound_assign(lv, *op, rhs, false),
+            Expr::IncDec(lv, delta, postfix) => {
+                let one = if *delta > 0 {
+                    Expr::Int(1)
+                } else {
+                    Expr::Int(-1)
+                };
+                self.compound_assign(lv, BinOp::Add, &one, *postfix)
+            }
             Expr::Cast(t, x) => {
                 let st = self.expr(x)?;
                 let from_f = matches!(st, Type::Float);
@@ -1161,6 +1702,12 @@ impl Native {
             }
             Expr::Sizeof(t) => {
                 let s = self.size_of(t)?;
+                self.asm.mov_imm64(RAX, s as i64);
+                Ok(Type::Int)
+            }
+            Expr::SizeofExpr(x) => {
+                let t = self.sizeof_type(x)?;
+                let s = self.size_of(&t)?;
                 self.asm.mov_imm64(RAX, s as i64);
                 Ok(Type::Int)
             }
@@ -1232,7 +1779,8 @@ impl Native {
         Ok(())
     }
 
-    fn binary_arith(&mut self, op: BinOp, l: &Expr, r: &Expr) -> Result<Type, String> {        let lt0 = self.type_of(l)?;
+    fn binary_arith(&mut self, op: BinOp, l: &Expr, r: &Expr) -> Result<Type, String> {
+        let lt0 = self.type_of(l)?;
         let rt0 = self.type_of(r)?;
         if matches!(lt0, Type::Float) || matches!(rt0, Type::Float) {
             return self.binary_float(op, l, r, &lt0, &rt0);
@@ -1244,7 +1792,14 @@ impl Native {
         self.asm.mov_rr(RDX, RAX);
         self.asm.pop_r(RAX);
         self.depth -= 8;
+        self.binary_int_regs(op, &lt, &rt)
+    }
 
+    /// Apply an integer/pointer operator with the left value in RAX and the
+    /// right value in RDX.
+    fn binary_int_regs(&mut self, op: BinOp, lt: &Type, rt: &Type) -> Result<Type, String> {
+        let lt = lt.clone();
+        let rt = rt.clone();
         match op {
             BinOp::Add => {
                 if is_ptr(&lt) && !is_ptr(&rt) {
@@ -1415,6 +1970,12 @@ impl Native {
         self.depth -= 8;
 
         let _ = (lt0, rt0);
+        self.binary_float_regs(op)
+    }
+
+    /// Apply a floating-point operator with the left value in XMM0 and the
+    /// right value in XMM1.
+    fn binary_float_regs(&mut self, op: BinOp) -> Result<Type, String> {
         match op {
             BinOp::Add => {
                 self.asm.addsd(XMM0, XMM1);
@@ -1710,6 +2271,30 @@ impl Native {
                 self.call_rt("bs_free")?;
                 Ok(Type::Void)
             }
+            "memcpy" | "memset" => {
+                self.expect_nargs(name, args, 3)?;
+                self.args_to_regs(args, &[RCX, RDX, R8])?;
+                let helper = if name == "memcpy" { "bs_memcpy" } else { "bs_memset" };
+                self.call_rt(helper)?;
+                Ok(Type::Ptr(Box::new(Type::Void)))
+            }
+            "memcmp" | "strcmp" => {
+                self.expect_nargs(name, args, if name == "memcmp" { 3 } else { 2 })?;
+                if name == "memcmp" {
+                    self.args_to_regs(args, &[RCX, RDX, R8])?;
+                    self.call_rt("bs_memcmp")?;
+                } else {
+                    self.args_to_regs(args, &[RCX, RDX])?;
+                    self.call_rt("bs_strcmp")?;
+                }
+                Ok(Type::Int)
+            }
+            "strcpy" => {
+                self.expect_nargs(name, args, 2)?;
+                self.args_to_regs(args, &[RCX, RDX])?;
+                self.call_rt("bs_strcpy")?;
+                Ok(Type::String)
+            }
             "to_int" => {
                 if args.len() != 1 {
                     return Err("to_int() expects 1 argument".into());
@@ -1753,6 +2338,22 @@ impl Native {
                 self.call_rt("bs_read")?;
                 self.asm.load8zx_rip(RAX, Fixup::Data(D_INBUF));
                 Ok(Type::Char)
+            }
+            "argc" => {
+                if !args.is_empty() {
+                    return Err("argc() takes no arguments".into());
+                }
+                self.call_rt("bs_argc")?;
+                Ok(Type::Int)
+            }
+            "argv" => {
+                if args.len() != 1 {
+                    return Err("argv() expects 1 argument".into());
+                }
+                self.expr(&args[0])?;
+                self.asm.mov_rr(RCX, RAX);
+                self.call_rt("bs_argv")?;
+                Ok(Type::String)
             }
             "va_int" | "va_float" => {
                 if !self.cur_variadic {

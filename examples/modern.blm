@@ -1,0 +1,116 @@
+// Modern BlumScript: enums, switch, do/while, compound assignment,
+// ++/--, sizeof(expr), array/struct literals and the memory stdlib.
+
+enum Color { Red, Green = 5, Blue, Mask = 1 << 4 }
+
+struct Point { x: int; y: int; }
+struct Sprite { pos: Point; tint: Color; scale: float; tag: char; }
+
+func sum3(a: int[3]) -> int {
+    return a[0] + a[1] + a[2];
+}
+
+func main() -> int {
+    // --- compound assignment -------------------------------------------
+    var x: int = 1;
+    x += 2;  print("x += 2  -> ", x);
+    x *= 3;  print("x *= 3  -> ", x);
+    x -= 1;  print("x -= 1  -> ", x);
+    x /= 2;  print("x /= 2  -> ", x);
+    x %= 3;  print("x %= 3  -> ", x);
+    x |= 8;  print("x |= 8  -> ", x);
+    x &= 12; print("x &= 12 -> ", x);
+    x ^= 5;  print("x ^= 5  -> ", x);
+    x <<= 2; print("x <<= 2 -> ", x);
+    x >>= 1; print("x >>= 1 -> ", x);
+
+    // --- prefix / postfix ----------------------------------------------
+    var i: int = 5;
+    print("i++ = ", i++, " then i = ", i);
+    print("++i = ", ++i);
+    print("i-- = ", i--, " then i = ", i);
+    print("--i = ", --i);
+
+    // --- array literal + indexing --------------------------------------
+    var a: int[3] = [1, 2, 3];
+    print("array = ", a[0], ",", a[1], ",", a[2], " sum = ", sum3(a));
+
+    // --- struct literals, nesting, copy semantics ----------------------
+    var p: Point = Point { x: 4, y: 5 };
+    print("point = ", p.x, ",", p.y, " sizeof(Point) = ", sizeof(p));
+
+    var s: Sprite = Sprite {
+        pos: Point { x: 7, y: 8 },
+        tint: Blue,
+        scale: 1.5,
+        tag: 'S',
+    };
+    print("sprite = ", s.pos.x, ",", s.pos.y, " tint = ", s.tint,
+          " scale = ", s.scale, " tag = ", s.tag);
+
+    var copy: Point = p;
+    copy.x = 40;
+    print("p.x = ", p.x, " copy.x = ", copy.x);
+
+    var ps: Point[2] = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }];
+    print("points = ", ps[0].x, ",", ps[0].y, ",", ps[1].x, ",", ps[1].y);
+
+    // --- sizeof expression vs type -------------------------------------
+    print("sizeof(x) = ", sizeof(x), " sizeof(int) = ", sizeof(int),
+          " sizeof(a) = ", sizeof(a), " sizeof(a[0]) = ", sizeof(a[0]));
+
+    // --- enums ---------------------------------------------------------
+    print("colors = ", Red, ",", Green, ",", Blue, ",", Mask);
+
+    // --- switch with fallthrough ---------------------------------------
+    var c: Color = Blue;
+    switch (c) {
+        case Red:
+            print("red");
+            break;
+        case Green:
+            print("green");
+            break;
+        case Blue:
+            print("blue");
+            // fallthrough
+        case 6:
+            print(" + six");
+            break;
+        default:
+            print("default");
+    }
+
+    switch (99) {
+        case 1:
+            print("one");
+            break;
+        default:
+            print("default branch");
+    }
+
+    // --- do/while runs at least once -----------------------------------
+    var k: int = 0;
+    do {
+        print("do k = ", k);
+        k++;
+    } while (k < 3);
+
+    // --- memory stdlib -------------------------------------------------
+    var buf: *byte = cast<*byte>(malloc(32));
+    memset(buf, 65, 5);
+    buf[5] = 0;
+    print("memset = ", cast<string>(buf));
+
+    var dst: *byte = cast<*byte>(malloc(32));
+    memcpy(dst, buf, 6);
+    print("memcpy = ", cast<string>(dst),
+          " memcmp = ", memcmp(buf, dst, 6));
+    print("strcmp = ", strcmp(cast<string>(buf), cast<string>(dst)));
+    strcpy(dst, "hello");
+    print("strcpy = ", cast<string>(dst));
+
+    free(buf);
+    free(dst);
+    return 0;
+}

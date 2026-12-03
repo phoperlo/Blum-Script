@@ -15,7 +15,12 @@ pub enum Tok {
     If,
     Else,
     While,
+    Do,
     For,
+    Switch,
+    Case,
+    Default,
+    Enum,
     Return,
     Break,
     Continue,
@@ -45,6 +50,18 @@ pub enum Tok {
     Dot,
     Arrow,
     Assign,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
+    ShlAssign,
+    ShrAssign,
+    PlusPlus,
+    MinusMinus,
     Plus,
     Minus,
     Star,
@@ -279,7 +296,12 @@ pub fn lex_lines(src: &str) -> Result<(Vec<Tok>, Vec<u32>), String> {
                 "if" => Tok::If,
                 "else" => Tok::Else,
                 "while" => Tok::While,
+                "do" => Tok::Do,
                 "for" => Tok::For,
+                "switch" => Tok::Switch,
+                "case" => Tok::Case,
+                "default" => Tok::Default,
+                "enum" => Tok::Enum,
                 "return" => Tok::Return,
                 "break" => Tok::Break,
                 "continue" => Tok::Continue,
@@ -301,7 +323,23 @@ pub fn lex_lines(src: &str) -> Result<(Vec<Tok>, Vec<u32>), String> {
             continue;
         }
 
-        // multi-char operators first
+        // multi-char operators first (three characters before two)
+        let three: Option<Tok> = if i + 2 < n {
+            match (c, chars[i + 1], chars[i + 2]) {
+                ('<', '<', '=') => Some(Tok::ShlAssign),
+                ('>', '>', '=') => Some(Tok::ShrAssign),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(t) = three {
+            out.push(t);
+            lines.push(line_of[tok_start]);
+            i += 3;
+            continue;
+        }
+
         let two: Option<Tok> = if i + 1 < n {
             match (c, chars[i + 1]) {
                 ('=', '=') => Some(Tok::EqEq),
@@ -313,6 +351,16 @@ pub fn lex_lines(src: &str) -> Result<(Vec<Tok>, Vec<u32>), String> {
                 ('<', '<') => Some(Tok::Shl),
                 ('>', '>') => Some(Tok::Shr),
                 ('-', '>') => Some(Tok::Arrow),
+                ('+', '=') => Some(Tok::PlusAssign),
+                ('-', '=') => Some(Tok::MinusAssign),
+                ('*', '=') => Some(Tok::StarAssign),
+                ('/', '=') => Some(Tok::SlashAssign),
+                ('%', '=') => Some(Tok::PercentAssign),
+                ('&', '=') => Some(Tok::AmpAssign),
+                ('|', '=') => Some(Tok::PipeAssign),
+                ('^', '=') => Some(Tok::CaretAssign),
+                ('+', '+') => Some(Tok::PlusPlus),
+                ('-', '-') => Some(Tok::MinusMinus),
                 _ => None,
             }
         } else {

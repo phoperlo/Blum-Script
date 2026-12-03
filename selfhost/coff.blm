@@ -1,0 +1,274 @@
+// Windows COFF relocatable object (.obj, AMD64) writer with CodeView .debug$S.
+// Mirrors `src/coff.rs`.
+
+struct CoffReloc {
+    at: int;
+    sym: int;
+    typ: int;
+}
+
+struct CoffSym {
+    name: string;
+    value: int;
+    section: int;
+    typ: int;
+    class: int;
+    aux: int;
+}
+
+func coff_push_sym(
+    a: *Arena,
+    syms: *PtrVec,
+    index: *StrMap,
+    name: string,
+    value: int,
+    section: int,
+    typ: int,
+    class: int
+) -> int {
+    var existing: int = 0;
+    if (map_get(index, name, &existing)) {
+        return existing;
+    }
+    let idx: int = syms->len;
+    let s: *CoffSym = cast<*CoffSym>(arena_alloc(a, sizeof(CoffSym)));
+    s->name = name;
+    s->value = value;
+    s->section = section;
+    s->typ = typ;
+    s->class = class;
+    s->aux = 0;
+    map_set(index, name, idx);
+    vec_push(syms, cast<int>(s));
+    return idx;
+}
+
+func coff_push_reloc(a: *Arena, list: *PtrVec, at: int, sym: int, typ: int) {
+    let r: *CoffReloc = cast<*CoffReloc>(arena_alloc(a, sizeof(CoffReloc)));
+    r->at = at;
+    r->sym = sym;
+    r->typ = typ;
+    vec_push(list, cast<int>(r));
+}
+
+func coff_emit_shdr(out: *ByteBuf, name: string, size: int, raw_ptr: int, reloc_ptr: int, nreloc: int, chars: int) {
+    let base: int = out->len;
+    buf_push_zeros(out, 40);
+    var n: int = len(name);
+    if (n > 8) { n = 8; }
+    memcpy(out->data + base, cast<*byte>(name), n);
+    pe_put_u32(out->data, base + 16, size);
+    pe_put_u32(out->data, base + 20, raw_ptr);
+    pe_put_u32(out->data, base + 24, reloc_ptr);
+    pe_put_u16(out->data, base + 32, nreloc);
+    pe_put_u32(out->data, base + 36, chars);
+}
+
+func coff_emit_relocs(out: *ByteBuf, list: *PtrVec) {
+    for (var i: int = 0; i < list->len; i++) {
+        let r: *CoffReloc = cast<*CoffReloc>(vec_get(list, i));
+        buf_push_u32(out, r->at);
+        buf_push_u32(out, r->sym);
+        buf_push_u16(out, r->typ);
+    }
+}
+
+func coff_write_obj(
+    path: string,
+    as_: *Asm,
+    rdata_in: *ByteBuf,
+    data_in: *ByteBuf,
+    entry: int,
+    exports: *PtrVec,
+    source: string,
+    err: *string
+) -> bool {
+    let text_len: int = as_->code.len;
+    var text: ByteBuf = buf_new(text_len + 16);
+    buf_push_bytes(&text, as_->code.data, text_len);
+    let text_pad: int = pe_align_up(text_len, 16) - text_len;
+    if (text_pad > 0) { buf_push_zeros(&text, text_pad); }
+
+    var rdata: ByteBuf = buf_new(rdata_in->len + 8);
+    if (rdata_in->len > 0) { buf_push_bytes(&rdata, rdata_in->data, rdata_in->len); }
+    while ((rdata.len % 8) != 0) { buf_push(&rdata, 0); }
+
+    var data: ByteBuf = buf_new(data_in->len + 16);
+    if (data_in->len > 0) { buf_push_bytes(&data, data_in->data, data_in->len); }
+    while ((data.len % 8) != 0) { buf_push(&data, 0); }
+
+    var debug: ByteBuf = cv_build(as_->arena, exports, entry, &as_->lines, source, text_len);
+
+    var syms: PtrVec = vec_new(exports->len + 20);
+    var index: StrMap = map_new((exports->len + 20) * 2);
+    let sec_text: int = coff_push_sym(as_->arena, &syms, &index, ".text", 0, 1, 0, 3);
+    let sec_rdata: int = coff_push_sym(as_->arena, &syms, &index, ".rdata", 0, 2, 0, 3);
+    let sec_data: int = coff_push_sym(as_->arena, &syms, &index, ".data", 0, 3, 0, 3);
+    let _st: int = sec_text;
+
+    for (var i: int = 0; i < exports->len; i++) {
+        let e: *ExportSym = cast<*ExportSym>(vec_get(exports, i));
+        if (!e->is_global) {
+            coff_push_sym(as_->arena, &syms, &index, e->name, e->off, 1, 0x20, 2);
+        }
+    }
+    for (var i: int = 0; i < exports->len; i++) {
+        let e: *ExportSym = cast<*ExportSym>(vec_get(exports, i));
+        if (e->is_global) {
+            coff_push_sym(as_->arena, &syms, &index, e->name, e->off, 3, 0, 2);
+        }
+    }
+    let entry_sym: int = coff_push_sym(as_->arena, &syms, &index, "blumsc_start", entry, 1, 0x20, 2);
+
+    for (var i: int = 0; i < 12; i++) {
+        let sym: string = str_concat(as_->arena, "__imp_", pe_import_name(i));
+        coff_push_sym(as_->arena, &syms, &index, sym, 0, 0, 0, 2);
+    }
+
+    var text_rel: PtrVec = vec_new(as_->fixups.len + 1);
+    var rdata_rel: PtrVec = vec_new(1);
+    var data_rel: PtrVec = vec_new(4);
+
+    let entry_ptr_off: int = data.len;
+    buf_push_u64(&data, 0);
+    coff_push_sym(as_->arena, &syms, &index, "__blumsc_entry_ptr", entry_ptr_off, 3, 0, 2);
+    coff_push_reloc(as_->arena, &data_rel, entry_ptr_off, entry_sym, 0x0001); // ADDR64
+
+    for (var i: int = 0; i < as_->fixups.len; i++) {
+        let f: *FixupRec = cast<*FixupRec>(vec_get(&as_->fixups, i));
+        if (f->at + 4 > text.len) {
+            *err = "internal: fixup outside .text";
+            buf_free(&text); buf_free(&rdata); buf_free(&data); buf_free(&debug);
+            vec_free(&syms); map_free(&index);
+            vec_free(&text_rel); vec_free(&rdata_rel); vec_free(&data_rel);
+            return false;
+        }
+        if (f->kind == FIX_LOCAL) {
+            let target: int = vec_get(&as_->labels, f->val);
+            if (target < 0) {
+                *err = "internal: unbound label";
+                buf_free(&text); buf_free(&rdata); buf_free(&data); buf_free(&debug);
+                vec_free(&syms); map_free(&index);
+                vec_free(&text_rel); vec_free(&rdata_rel); vec_free(&data_rel);
+                return false;
+            }
+            pe_put_u32(text.data, f->at, target - (f->at + 4));
+        } else if (f->kind == FIX_IAT) {
+            if (f->val < 0 || f->val >= 12) {
+                *err = "internal: missing import";
+                buf_free(&text); buf_free(&rdata); buf_free(&data); buf_free(&debug);
+                vec_free(&syms); map_free(&index);
+                vec_free(&text_rel); vec_free(&rdata_rel); vec_free(&data_rel);
+                return false;
+            }
+            let sym_name: string = str_concat(as_->arena, "__imp_", pe_import_name(f->val));
+            var sym_idx: int = 0;
+            map_get(&index, sym_name, &sym_idx);
+            pe_put_u32(text.data, f->at, 0);
+            coff_push_reloc(as_->arena, &text_rel, f->at, sym_idx, 0x0004); // REL32
+        } else if (f->kind == FIX_RDATA) {
+            pe_put_u32(text.data, f->at, f->val);
+            coff_push_reloc(as_->arena, &text_rel, f->at, sec_rdata, 0x0004);
+        } else if (f->kind == FIX_DATA) {
+            pe_put_u32(text.data, f->at, f->val);
+            coff_push_reloc(as_->arena, &text_rel, f->at, sec_data, 0x0004);
+        } else if (f->kind == FIX_DATA_AFTER) {
+            let addend: int = f->val - f->extra;
+            pe_put_u32(text.data, f->at, addend);
+            coff_push_reloc(as_->arena, &text_rel, f->at, sec_data, 0x0004);
+        }
+    }
+
+    let nsec: int = 4;
+    let headers: int = 20 + 40 * nsec;
+    var ptr: int = headers;
+    let off_text: int = ptr; ptr += pe_align_up(text.len, 4);
+    let off_rdata: int = ptr; ptr += pe_align_up(rdata.len, 4);
+    let off_data: int = ptr; ptr += pe_align_up(data.len, 4);
+    let off_debug: int = ptr; ptr += pe_align_up(debug.len, 4);
+
+    let reloc_ptr_text: int = ptr; ptr += 10 * text_rel.len;
+    let reloc_ptr_rdata: int = ptr; ptr += 10 * rdata_rel.len;
+    let reloc_ptr_data: int = ptr; ptr += 10 * data_rel.len;
+
+    var strtab: ByteBuf = buf_new(256);
+    buf_push_u32(&strtab, 0);
+    var str_off: StrMap = map_new(syms.len * 2 + 16);
+    for (var i: int = 0; i < syms.len; i++) {
+        let s: *CoffSym = cast<*CoffSym>(vec_get(&syms, i));
+        let n: int = len(s->name);
+        if (n <= 8 || map_has(&str_off, s->name)) { continue; }
+        let o: int = strtab.len;
+        buf_push_bytes(&strtab, cast<*byte>(s->name), n);
+        buf_push(&strtab, 0);
+        map_set(&str_off, s->name, o);
+    }
+
+    let sym_ptr: int = ptr;
+    ptr += 18 * syms.len + strtab.len;
+
+    var out: ByteBuf = buf_new(ptr + 64);
+    buf_push_u16(&out, 0x8664);
+    buf_push_u16(&out, nsec);
+    buf_push_u32(&out, 0);
+    buf_push_u32(&out, sym_ptr);
+    buf_push_u32(&out, syms.len);
+    buf_push_u16(&out, 0);
+    buf_push_u16(&out, 0);
+
+    coff_emit_shdr(&out, ".text",    text.len,  off_text,  reloc_ptr_text,  text_rel.len,  0x60500020);
+    coff_emit_shdr(&out, ".rdata",   rdata.len, off_rdata, reloc_ptr_rdata, rdata_rel.len, 0x40400040);
+    coff_emit_shdr(&out, ".data",    data.len,  off_data,  reloc_ptr_data,  data_rel.len,  0xC0400040);
+    coff_emit_shdr(&out, ".debug$S", debug.len, off_debug, 0,               0,             0x42100040);
+
+    pe_append_padded_section(&out, text.data,  text.len,  off_rdata);
+    pe_append_padded_section(&out, rdata.data, rdata.len, off_data);
+    pe_append_padded_section(&out, data.data,  data.len,  off_debug);
+    pe_append_padded_section(&out, debug.data, debug.len, reloc_ptr_text);
+
+    coff_emit_relocs(&out, &text_rel);
+    coff_emit_relocs(&out, &rdata_rel);
+    coff_emit_relocs(&out, &data_rel);
+    if (out.len < sym_ptr) { buf_push_zeros(&out, sym_ptr - out.len); }
+
+    for (var i: int = 0; i < syms.len; i++) {
+        let s: *CoffSym = cast<*CoffSym>(vec_get(&syms, i));
+        let base: int = out.len;
+        buf_push_zeros(&out, 18);
+        let n: int = len(s->name);
+        if (n <= 8) {
+            if (n > 0) { memcpy(out.data + base, cast<*byte>(s->name), n); }
+        } else {
+            var o: int = 0;
+            map_get(&str_off, s->name, &o);
+            pe_put_u32(out.data, base + 4, o);
+        }
+        pe_put_u32(out.data, base + 8, s->value);
+        pe_put_u16(out.data, base + 12, s->section);
+        pe_put_u16(out.data, base + 14, s->typ);
+        *(out.data + base + 16) = cast<byte>(s->class);
+        *(out.data + base + 17) = cast<byte>(s->aux);
+    }
+
+    pe_put_u32(strtab.data, 0, strtab.len);
+    buf_push_bytes(&out, strtab.data, strtab.len);
+
+    let ok: bool = write_entire_file(path, out.data, out.len);
+    if (!ok) {
+        *err = str_concat(as_->arena, "cannot write output file: ", path);
+    }
+
+    buf_free(&out);
+    buf_free(&strtab);
+    map_free(&str_off);
+    buf_free(&text);
+    buf_free(&rdata);
+    buf_free(&data);
+    buf_free(&debug);
+    vec_free(&syms);
+    map_free(&index);
+    vec_free(&text_rel);
+    vec_free(&rdata_rel);
+    vec_free(&data_rel);
+    return ok;
+}

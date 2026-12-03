@@ -96,7 +96,7 @@ pub fn allocate(f: &mut Function) -> Result<Alloc, String> {
             if round == 0 {
                 let pos = f.position_of();
                 let (comp, st, en) = loops(f, &pos);
-                let lo_ = liveness(f);
+                let (_, lo_) = liveness(f);
                 for (b, outs) in lo_.iter().enumerate() {
                     eprintln!(
                         "  block {} pos {:?}..{:?} comp {} [{},{}] liveout {:?}",
@@ -121,9 +121,23 @@ pub fn allocate(f: &mut Function) -> Result<Alloc, String> {
         }
 
         if spilled.is_empty() {
-            // home the callee-saved registers that were actually used
+            // home the callee-saved registers that were actually used by vregs
+            // or clobbered implicitly by instructions (e.g. REP MOVSB in MemCopy,
+            // large-aggregate Call staging, or aggregate Term::Ret)
+            let mut clobbered = used_gp;
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    clobbered |= inst.clobbers();
+                }
+                if matches!(b.term, Some(Term::Ret(Some(_))))
+                    && f.ret.is_agg()
+                    && f.ret_buf.is_some()
+                {
+                    clobbered |= gp::SI | gp::DI;
+                }
+            }
             let mut saves = Vec::new();
-            let used_callee = used_gp & gp::CALLEE_SAVED_GP;
+            let used_callee = clobbered & gp::CALLEE_SAVED_GP;
             for r in 0..16u8 {
                 if used_callee & (1 << r) != 0 {
                     frame += 8;
@@ -214,7 +228,34 @@ fn analyse(f: &Function, slots: &BTreeMap<VReg, i32>) -> Vec<Interval> {
     // scan never reuses their register for a value that sits between the loop
     // header and the textual definition.
     let (comp, start_of_comp, end_of_comp) = loops(f, &pos);
-    let live_out = liveness(f);
+    let (live_in, live_out) = liveness(f);
+    let mut extended = vec![false; nv];
+    for bi in 0..f.blocks.len() {
+        if let (Some(&b_start), Some(&b_end)) = (pos[bi].first(), pos[bi].last()) {
+            for &v in &live_in[bi] {
+                let vi = v as usize;
+                if vi >= nv || !touch[vi] {
+                    continue;
+                }
+                if b_start < lo[vi] {
+                    lo[vi] = b_start;
+                    extended[vi] = true;
+                }
+                if b_start > hi[vi] {
+                    hi[vi] = b_start;
+                }
+            }
+            for &v in &live_out[bi] {
+                let vi = v as usize;
+                if vi >= nv || !touch[vi] {
+                    continue;
+                }
+                if b_end > hi[vi] {
+                    hi[vi] = b_end;
+                }
+            }
+        }
+    }
     for (bi, outs) in live_out.iter().enumerate() {
         let mut is_back = false;
         if let Some(t) = &f.blocks[bi].term {
@@ -237,6 +278,7 @@ fn analyse(f: &Function, slots: &BTreeMap<VReg, i32>) -> Vec<Interval> {
             }
             if start < lo[vi] {
                 lo[vi] = start;
+                extended[vi] = true;
             }
             if end > hi[vi] {
                 hi[vi] = end;
@@ -257,7 +299,8 @@ fn analyse(f: &Function, slots: &BTreeMap<VReg, i32>) -> Vec<Interval> {
         let mut forbid_gp = 0u16;
         let mut forbid_xmm = false;
         let mut crosses_call = false;
-        for p in (l + 1)..h {
+        let first_clob = if extended[v as usize] { l } else { l + 1 };
+        for p in first_clob..h {
             let i = p as usize;
             if i >= total {
                 break;
@@ -388,7 +431,7 @@ fn loops(f: &Function, pos: &[Vec<u32>]) -> (Vec<usize>, Vec<u32>, Vec<u32>) {
 /// Backward liveness over the block graph; returns, per block, the values live
 /// on exit.  Sets are tiny (a handful of promoted locals), so plain vectors
 /// and a fixpoint loop are plenty.
-fn liveness(f: &Function) -> Vec<Vec<VReg>> {
+fn liveness(f: &Function) -> (Vec<Vec<VReg>>, Vec<Vec<VReg>>) {
     let n = f.blocks.len();
     let mut uses: Vec<Vec<VReg>> = vec![Vec::new(); n];
     let mut defs: Vec<Vec<VReg>> = vec![Vec::new(); n];
@@ -442,6 +485,8 @@ fn liveness(f: &Function) -> Vec<Vec<VReg>> {
                     inp.push(v);
                 }
             }
+            out.sort_unstable();
+            inp.sort_unstable();
             if out != live_out[i] || inp != live_in[i] {
                 live_out[i] = out;
                 live_in[i] = inp;
@@ -449,7 +494,7 @@ fn liveness(f: &Function) -> Vec<Vec<VReg>> {
             }
         }
     }
-    live_out
+    (live_in, live_out)
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +593,7 @@ fn scan(f: &Function, ivs: &[Interval]) -> (Vec<Loc>, Vec<VReg>, u16) {
                         if let Loc::Gp(r) = loc {
                             used_gp &= !(1 << r);
                         }
+                        locs[v as usize] = Loc::Free;
                         spilled.push(v);
                         if let Some(r) = pick_gp(used_gp, iv.forbid_gp, iv.crosses_call) {
                             used_gp |= 1 << r;
@@ -563,7 +609,17 @@ fn scan(f: &Function, ivs: &[Interval]) -> (Vec<Loc>, Vec<VReg>, u16) {
         }
     }
 
-    (locs, spilled, used_gp)
+    // Track every GP register used anywhere in the function (not just those still
+    // active at the end), so callee-saved registers whose intervals expire
+    // early are still homed in the prologue and restored in the epilogue.
+    let mut ever_used_gp = 0u16;
+    for l in &locs {
+        if let Loc::Gp(r) = l {
+            ever_used_gp |= 1 << r;
+        }
+    }
+
+    (locs, spilled, ever_used_gp)
 }
 
 // ---------------------------------------------------------------------------
@@ -747,5 +803,61 @@ fn rename_term(t: &mut Term, map: &BTreeMap<VReg, VReg>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_callee_saved_reg_that_expires_before_function_end() {
+        let mut b = Builder::new("f", Kind::I64, false);
+        let v_arg = b.vreg(Kind::I64);
+        let v_a = b.vreg(Kind::I64);
+        let v_b = b.vreg(Kind::I64);
+        let v_sum = b.vreg(Kind::I64);
+        let v_late = b.vreg(Kind::I64);
+
+        b.push(Inst::Const(v_arg, 1));
+        b.push(Inst::Call {
+            dst: Some(v_a),
+            name: "g".into(),
+            args: vec![v_arg],
+            kinds: vec![Kind::I64],
+            variadic: false,
+            ret: Kind::I64,
+            ret_slot: None,
+        });
+        b.push(Inst::Call {
+            dst: Some(v_b),
+            name: "g".into(),
+            args: vec![v_arg],
+            kinds: vec![Kind::I64],
+            variadic: false,
+            ret: Kind::I64,
+            ret_slot: None,
+        });
+        b.push(Inst::Bin {
+            dst: v_sum,
+            op: IBin::Add,
+            a: v_a,
+            b: v_b,
+        });
+        b.push(Inst::Const(v_late, 0));
+        b.set_term(Term::Ret(Some(v_sum)));
+
+        let mut f = b.finish();
+        let alloc = allocate(&mut f).expect("alloc should succeed");
+        let r_a = match alloc.loc(v_a) {
+            Loc::Gp(r) => r,
+            other => panic!("expected v_a in GP, got {:?}", other),
+        };
+        assert_ne!((1 << r_a) & gp::CALLEE_SAVED_GP, 0);
+        assert!(
+            alloc.saves.iter().any(|(r, _)| *r == r_a),
+            "callee-saved reg {} must be homed even though v_a expired before v_late",
+            r_a
+        );
     }
 }

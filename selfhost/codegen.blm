@@ -1,0 +1,2285 @@
+// Native x86-64 AST -> machine code generator for the self-hosted compiler.
+// Mirrors `src/native.rs` (Microsoft x64 ABI, aggregates by value, SSE2 floats,
+// varargs, all builtins).
+
+struct LocalVar {
+    name: string;
+    ty: *TypeInfo;
+    off: int;
+}
+
+struct CgScope {
+    vars: PtrVec;
+    prev: *CgScope;
+}
+
+struct Codegen {
+    arena: *Arena;
+    as_: Asm;
+    rdata: ByteBuf;
+    data: ByteBuf;
+    strings: StrMap;
+    fconsts: PtrVec;
+    globals: StrMap;
+    structs: StrMap;
+    fns: StrMap;
+    fn_labels: StrMap;
+    fn_order: PtrVec;
+    global_order: PtrVec;
+    rt: StrMap;
+    scope: *CgScope;
+    frame: int;
+    max_frame: int;
+    depth: int;
+    breaks: PtrVec;
+    continues: PtrVec;
+    cur_ret: *TypeInfo;
+    cur_ret_ptr: int;
+    cur_variadic: bool;
+    library: bool;
+    target_linux: bool;
+    use_ir: bool;
+    dump_ir: bool;
+    entry: int;
+    cur_line: int;
+    has_error: bool;
+    error_msg: string;
+}
+
+func cg_new(a: *Arena) -> Codegen {
+    var data: ByteBuf = buf_new(2048);
+    buf_push_zeros(&data, D_GLOBALS);
+    return Codegen {
+        arena: a,
+        as_: asm_new(a),
+        rdata: buf_new(1024),
+        data: data,
+        strings: map_new(128),
+        fconsts: vec_new(16),
+        globals: map_new(64),
+        structs: map_new(64),
+        fns: map_new(128),
+        fn_labels: map_new(128),
+        fn_order: vec_new(128),
+        global_order: vec_new(64),
+        rt: map_new(32),
+        scope: null,
+        frame: 0,
+        max_frame: 0,
+        depth: 0,
+        breaks: vec_new(16),
+        continues: vec_new(16),
+        cur_ret: ty_prim(a, TY_VOID),
+        cur_ret_ptr: 0,
+        cur_variadic: false,
+        library: false,
+        target_linux: false,
+        use_ir: true,
+        dump_ir: false,
+        entry: 0,
+        cur_line: 0,
+        has_error: false,
+        error_msg: ""
+    };
+}
+
+func cg_fail(cg: *Codegen, msg: string) -> *TypeInfo {
+    if (!cg->has_error) {
+        cg->has_error = true;
+        cg->error_msg = msg;
+    }
+    return ty_prim(cg->arena, TY_VOID);
+}
+
+func cg_push_scope(cg: *Codegen) {
+    let s: *CgScope = cast<*CgScope>(arena_alloc(cg->arena, sizeof(CgScope)));
+    s->vars = vec_new(16);
+    s->prev = cg->scope;
+    cg->scope = s;
+}
+
+func cg_pop_scope(cg: *Codegen) {
+    if (cg->scope != null) {
+        vec_free(&cg->scope->vars);
+        cg->scope = cg->scope->prev;
+    }
+}
+
+func cg_add_local(cg: *Codegen, name: string, ty: *TypeInfo, off: int) {
+    let lv: *LocalVar = cast<*LocalVar>(arena_alloc(cg->arena, sizeof(LocalVar)));
+    lv->name = name;
+    lv->ty = ty;
+    lv->off = off;
+    vec_push(&cg->scope->vars, cast<int>(lv));
+}
+
+func cg_find_local(cg: *Codegen, name: string) -> *LocalVar {
+    var cur: *CgScope = cg->scope;
+    while (cur != null) {
+        var i: int = cur->vars.len - 1;
+        while (i >= 0) {
+            let lv: *LocalVar = cast<*LocalVar>(vec_get(&cur->vars, i));
+            if (str_eq(lv->name, name)) { return lv; }
+            i--;
+        }
+        cur = cur->prev;
+    }
+    return null;
+}
+
+func cg_find_global(cg: *Codegen, name: string) -> *GlobalVar {
+    var ptr: int = 0;
+    if (map_get(&cg->globals, name, &ptr)) {
+        return cast<*GlobalVar>(ptr);
+    }
+    return null;
+}
+
+func cg_alloc(cg: *Codegen, size: int) -> int {
+    var s: int = size;
+    if (s < 1) { s = 1; }
+    s = (s + 7) & (-8);
+    cg->frame += s;
+    if (cg->frame > cg->max_frame) {
+        cg->max_frame = cg->frame;
+    }
+    return cg->frame;
+}
+
+func cg_intern(cg: *Codegen, s: string) -> int {
+    var off: int = 0;
+    if (map_get(&cg->strings, s, &off)) {
+        return off;
+    }
+    off = cg->rdata.len;
+    buf_push_cstr(&cg->rdata, s);
+    map_set(&cg->strings, s, off);
+    return off;
+}
+
+func cg_intern_f64(cg: *Codegen, bits: int) -> int {
+    for (var i: int = 0; i < cg->fconsts.len; i++) {
+        let fc: *FloatConst = cast<*FloatConst>(vec_get(&cg->fconsts, i));
+        if (fc->bits == bits) { return fc->off; }
+    }
+    buf_align(&cg->rdata, 8);
+    let off: int = cg->rdata.len;
+    buf_push_u64(&cg->rdata, bits);
+    let fc: *FloatConst = cast<*FloatConst>(arena_alloc(cg->arena, sizeof(FloatConst)));
+    fc->bits = bits;
+    fc->off = off;
+    vec_push(&cg->fconsts, cast<int>(fc));
+    return off;
+}
+
+// ---------------- types & layout ----------------
+
+func cg_size_of_try(cg: *Codegen, t: *TypeInfo, out_sz: *int) -> bool {
+    if (t == null) { *out_sz = 0; return true; }
+    switch (t->kind) {
+        case TY_VOID:   *out_sz = 0; return true;
+        case TY_BOOL:
+        case TY_CHAR:
+        case TY_BYTE:   *out_sz = 1; return true;
+        case TY_INT:
+        case TY_UINT:
+        case TY_FLOAT:
+        case TY_STRING:
+        case TY_PTR:    *out_sz = 8; return true;
+        case TY_ARRAY: {
+            var esz: int = 0;
+            if (!cg_size_of_try(cg, t->elem, &esz)) { return false; }
+            *out_sz = esz * t->arr_len;
+            return true;
+        }
+        case TY_NAMED: {
+            var ptr: int = 0;
+            if (!map_get(&cg->structs, t->name, &ptr)) { return false; }
+            let si: *StructInfo = cast<*StructInfo>(ptr);
+            *out_sz = si->size;
+            return true;
+        }
+        default:
+            *out_sz = 0;
+            return false;
+    }
+}
+
+func cg_size_of(cg: *Codegen, t: *TypeInfo) -> int {
+    var sz: int = 0;
+    if (!cg_size_of_try(cg, t, &sz)) {
+        cg_fail(cg, str_concat(cg->arena, "unknown type: ", ty_name(t)));
+        return 0;
+    }
+    return sz;
+}
+
+func cg_align_of_try(cg: *Codegen, t: *TypeInfo, out_al: *int) -> bool {
+    if (t == null) { *out_al = 1; return true; }
+    if (t->kind == TY_ARRAY) {
+        return cg_align_of_try(cg, t->elem, out_al);
+    }
+    if (t->kind == TY_NAMED) {
+        var ptr: int = 0;
+        if (!map_get(&cg->structs, t->name, &ptr)) { return false; }
+        let si: *StructInfo = cast<*StructInfo>(ptr);
+        var a: int = 1;
+        for (var i: int = 0; i < si->fields.len; i++) {
+            let f: *StructField = cast<*StructField>(vec_get(&si->fields, i));
+            var fa: int = 1;
+            if (!cg_align_of_try(cg, f->ty, &fa)) { return false; }
+            if (fa > a) { a = fa; }
+        }
+        *out_al = a;
+        return true;
+    }
+    var sz: int = 0;
+    if (!cg_size_of_try(cg, t, &sz)) { return false; }
+    if (sz > 8) { sz = 8; }
+    if (sz < 1) { sz = 1; }
+    *out_al = sz;
+    return true;
+}
+
+func cg_align_of(cg: *Codegen, t: *TypeInfo) -> int {
+    var al: int = 1;
+    if (!cg_align_of_try(cg, t, &al)) {
+        cg_fail(cg, str_concat(cg->arena, "unknown type: ", ty_name(t)));
+        return 1;
+    }
+    return al;
+}
+
+func cg_field_info(cg: *Codegen, sname: string, fname: string) -> *StructField {
+    var ptr: int = 0;
+    if (!map_get(&cg->structs, sname, &ptr)) {
+        cg_fail(cg, str_concat(cg->arena, "unknown struct: ", sname));
+        return null;
+    }
+    let si: *StructInfo = cast<*StructInfo>(ptr);
+    for (var i: int = 0; i < si->fields.len; i++) {
+        let f: *StructField = cast<*StructField>(vec_get(&si->fields, i));
+        if (str_eq(f->name, fname)) { return f; }
+    }
+    cg_fail(cg, str_concat3(cg->arena, sname, " has no field ", fname));
+    return null;
+}
+
+func cg_pointee(cg: *Codegen, t: *TypeInfo) -> *TypeInfo {
+    if (t == null) { return cg_fail(cg, "null pointer type"); }
+    if (t->kind == TY_PTR) { return t->elem; }
+    if (t->kind == TY_STRING) { return ty_prim(cg->arena, TY_CHAR); }
+    return cg_fail(cg, str_concat(cg->arena, "cannot dereference ", ty_name(t)));
+}
+
+// ---------------- pass 1: structs, fns, globals ----------------
+
+func cg_build_struct(cg: *Codegen, sd: *StmtNode) -> bool {
+    var off: int = 0;
+    var fields: PtrVec = vec_new(sd->params.len);
+    for (var i: int = 0; i < sd->params.len; i++) {
+        let fname: string = cast<string>(vec_get(&sd->params, i));
+        let fty: *TypeInfo = cast<*TypeInfo>(vec_get(&sd->param_types, i));
+        var fsz: int = 0;
+        var fal: int = 1;
+        if (!cg_size_of_try(cg, fty, &fsz) || !cg_align_of_try(cg, fty, &fal)) {
+            vec_free(&fields);
+            return false;
+        }
+        if (fal < 1) { fal = 1; }
+        off = ((off + fal - 1) / fal) * fal;
+        let sf: *StructField = cast<*StructField>(arena_alloc(cg->arena, sizeof(StructField)));
+        sf->name = fname;
+        sf->ty = fty;
+        sf->off = off;
+        vec_push(&fields, cast<int>(sf));
+        off += fsz;
+    }
+    var size: int = ((off + 7) / 8) * 8;
+    if (size < 8) { size = 8; }
+    let si: *StructInfo = cast<*StructInfo>(arena_alloc(cg->arena, sizeof(StructInfo)));
+    si->name = sd->name;
+    si->fields = fields;
+    si->size = size;
+    map_set(&cg->structs, sd->name, cast<int>(si));
+    return true;
+}
+
+func cg_collect_structs(cg: *Codegen, prog: *PtrVec) -> bool {
+    var pending: PtrVec = vec_new(32);
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_STRUCT) {
+            vec_push(&pending, cast<int>(s));
+        }
+    }
+    var guard: int = 0;
+    while (pending.len > 0) {
+        guard++;
+        if (guard > 512) {
+            vec_free(&pending);
+            cg_fail(cg, "struct layout dependency cycle");
+            return false;
+        }
+        var still: PtrVec = vec_new(pending.len);
+        var progress: bool = false;
+        for (var i: int = 0; i < pending.len; i++) {
+            let sd: *StmtNode = cast<*StmtNode>(vec_get(&pending, i));
+            if (cg_build_struct(cg, sd)) {
+                progress = true;
+            } else {
+                vec_push(&still, cast<int>(sd));
+            }
+        }
+        vec_free(&pending);
+        pending = still;
+        if (!progress) {
+            vec_free(&pending);
+            cg_fail(cg, "cannot resolve struct layout");
+            return false;
+        }
+    }
+    vec_free(&pending);
+    return true;
+}
+
+func cg_collect_fns(cg: *Codegen, prog: *PtrVec) -> bool {
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_FUNC) {
+            if (map_has(&cg->fn_labels, s->name)) {
+                cg_fail(cg, str_concat(cg->arena, "duplicate function: ", s->name));
+                return false;
+            }
+            let lbl: int = asm_label(&cg->as_);
+            map_set(&cg->fn_labels, s->name, lbl);
+            map_set(&cg->fns, s->name, cast<int>(s));
+            vec_push(&cg->fn_order, cast<int>(s->name));
+        }
+    }
+    return true;
+}
+
+func cg_type_of_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
+    if (str_eq(name, "print") || str_eq(name, "println") || str_eq(name, "free") || str_eq(name, "close")) {
+        return ty_prim(cg->arena, TY_VOID);
+    }
+    if (str_eq(name, "len") || str_eq(name, "strlen") || str_eq(name, "memcmp") ||
+        str_eq(name, "strcmp") || str_eq(name, "to_int") || str_eq(name, "read_int") ||
+        str_eq(name, "argc") || str_eq(name, "read") || str_eq(name, "write") ||
+        str_eq(name, "file_size") || str_eq(name, "va_int")) {
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "to_float") || str_eq(name, "va_float")) {
+        return ty_prim(cg->arena, TY_FLOAT);
+    }
+    if (str_eq(name, "read_char")) {
+        return ty_prim(cg->arena, TY_CHAR);
+    }
+    if (str_eq(name, "strcpy") || str_eq(name, "read_str") || str_eq(name, "argv")) {
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "malloc") || str_eq(name, "memcpy") || str_eq(name, "memset") || str_eq(name, "open")) {
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+    }
+    var ptr: int = 0;
+    if (!map_get(&cg->fns, name, &ptr)) {
+        return cg_fail(cg, str_concat(cg->arena, "undefined function: ", name));
+    }
+    let f: *StmtNode = cast<*StmtNode>(ptr);
+    if (f->variadic) {
+        if (args->len < f->params.len) {
+            return cg_fail(cg, str_concat(cg->arena, "too few arguments to ", name));
+        }
+    } else if (args->len != f->params.len) {
+        return cg_fail(cg, str_concat(cg->arena, "wrong argument count for ", name));
+    }
+    return f->ty;
+}
+
+func cg_type_of(cg: *Codegen, e: *ExprNode) -> *TypeInfo {
+    if (cg->has_error || e == null) { return ty_prim(cg->arena, TY_VOID); }
+    switch (e->kind) {
+        case EX_INT:   return ty_prim(cg->arena, TY_INT);
+        case EX_FLOAT: return ty_prim(cg->arena, TY_FLOAT);
+        case EX_STR:   return ty_prim(cg->arena, TY_STRING);
+        case EX_CHAR:  return ty_prim(cg->arena, TY_CHAR);
+        case EX_BOOL:  return ty_prim(cg->arena, TY_BOOL);
+        case EX_NULL:  return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+        case EX_IDENT: {
+            let lv: *LocalVar = cg_find_local(cg, e->str_val);
+            if (lv != null) { return lv->ty; }
+            let gv: *GlobalVar = cg_find_global(cg, e->str_val);
+            if (gv != null) { return gv->ty; }
+            return cg_fail(cg, str_concat(cg->arena, "undefined variable: ", e->str_val));
+        }
+        case EX_BINARY: {
+            let op: int = e->op;
+            if (op == OP_AND || op == OP_OR || op == OP_LT || op == OP_GT ||
+                op == OP_LE || op == OP_GE || op == OP_EQ || op == OP_NE) {
+                return ty_prim(cg->arena, TY_BOOL);
+            }
+            let lt: *TypeInfo = cg_type_of(cg, e->left);
+            let rt: *TypeInfo = cg_type_of(cg, e->right);
+            if (cg->has_error) { return lt; }
+            if (ty_is_pointer(lt)) { return lt; }
+            if (ty_is_pointer(rt) && op == OP_ADD) { return rt; }
+            if (ty_is_float(lt) || ty_is_float(rt)) { return ty_prim(cg->arena, TY_FLOAT); }
+            return ty_prim(cg->arena, TY_INT);
+        }
+        case EX_UNARY: {
+            switch (e->op) {
+                case UOP_NEG:     return cg_type_of(cg, e->left);
+                case UOP_NOT:     return ty_prim(cg->arena, TY_BOOL);
+                case UOP_BIT_NOT: return ty_prim(cg->arena, TY_INT);
+                case UOP_DEREF:   return cg_pointee(cg, cg_type_of(cg, e->left));
+                case UOP_ADDR_OF: return ty_ptr(cg->arena, cg_type_of(cg, e->left));
+                default:          return ty_prim(cg->arena, TY_INT);
+            }
+        }
+        case EX_CALL: return cg_type_of_call(cg, e->str_val, &e->list);
+        case EX_ARRAY_LIT: {
+            var elem: *TypeInfo = null;
+            if (e->list.len > 0) {
+                elem = cg_type_of(cg, cast<*ExprNode>(vec_get(&e->list, 0)));
+            } else {
+                elem = ty_prim(cg->arena, TY_INT);
+            }
+            return ty_array(cg->arena, elem, e->list.len);
+        }
+        case EX_STRUCT_LIT: return ty_named(cg->arena, e->str_val);
+        case EX_INDEX: {
+            let bt: *TypeInfo = cg_type_of(cg, e->left);
+            if (cg->has_error) { return bt; }
+            if (bt->kind == TY_ARRAY || bt->kind == TY_PTR) { return bt->elem; }
+            if (bt->kind == TY_STRING) { return ty_prim(cg->arena, TY_CHAR); }
+            return cg_fail(cg, "cannot index non-array/pointer type");
+        }
+        case EX_MEMBER:
+        case EX_ARROW: {
+            let ot: *TypeInfo = cg_type_of(cg, e->left);
+            if (cg->has_error) { return ot; }
+            var sname: string = "";
+            if (ot->kind == TY_NAMED) {
+                sname = ot->name;
+            } else if (ot->kind == TY_PTR && ot->elem->kind == TY_NAMED) {
+                sname = ot->elem->name;
+            } else {
+                return cg_fail(cg, "member access on non-struct type");
+            }
+            let f: *StructField = cg_field_info(cg, sname, e->str_val);
+            if (f == null) { return ty_prim(cg->arena, TY_VOID); }
+            return f->ty;
+        }
+        case EX_ASSIGN:
+            return cg_type_of(cg, e->left);
+        case EX_ASSIGN_LVALUE:
+            return cg_type_of(cg, e->right);
+        case EX_ASSIGN_OP:
+        case EX_INC_DEC:
+            return cg_type_of(cg, e->left);
+        case EX_CAST:
+            return e->ty;
+        case EX_SIZEOF:
+        case EX_SIZEOF_EXPR:
+            return ty_prim(cg->arena, TY_INT);
+        default:
+            return ty_prim(cg->arena, TY_INT);
+    }
+}
+
+func cg_collect_globals(cg: *Codegen, prog: *PtrVec) -> bool {
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_LET || s->kind == ST_VAR) {
+            var t: *TypeInfo = s->ty;
+            if (t == null) {
+                t = cg_type_of(cg, s->expr);
+                if (cg->has_error) { return false; }
+            }
+            var sz: int = cg_size_of(cg, t);
+            var al: int = cg_align_of(cg, t);
+            if (cg->has_error) { return false; }
+            if (sz < 1) { sz = 1; }
+            if (al < 1) { al = 1; }
+            let off: int = ((cg->data.len + al - 1) / al) * al;
+            var alloc_sz: int = sz;
+            if (alloc_sz < 8) { alloc_sz = 8; }
+            if (off + alloc_sz > cg->data.len) {
+                buf_push_zeros(&cg->data, off + alloc_sz - cg->data.len);
+            }
+            let gv: *GlobalVar = cast<*GlobalVar>(arena_alloc(cg->arena, sizeof(GlobalVar)));
+            gv->name = s->name;
+            gv->ty = t;
+            gv->off = off;
+            if (!map_has(&cg->globals, s->name)) {
+                vec_push(&cg->global_order, cast<int>(s->name));
+            }
+            map_set(&cg->globals, s->name, cast<int>(gv));
+        }
+    }
+    return true;
+}
+
+// ---------------- frame / slot helpers ----------------
+
+func cg_coerce_to(cg: *Codegen, from: *TypeInfo, to: *TypeInfo) {
+    let ff: bool = ty_is_float(from);
+    let tf: bool = ty_is_float(to);
+    if (tf && !ff) {
+        asm_cvtsi2sd(&cg->as_, XMM0, RAX);
+    } else if (ff && !tf) {
+        asm_cvttsd2si(&cg->as_, RAX, XMM0);
+    }
+}
+
+func cg_store_reg_slot(cg: *Codegen, disp: int, sz: int, reg: int) {
+    switch (sz) {
+        case 1: asm_store8(&cg->as_, RBP, disp, reg); break;
+        case 2: asm_store16(&cg->as_, RBP, disp, reg); break;
+        case 4: asm_store32(&cg->as_, RBP, disp, reg); break;
+        case 8: asm_store(&cg->as_, RBP, disp, reg); break;
+        default: cg_fail(cg, "cannot store aggregate in register slot"); break;
+    }
+}
+
+func cg_copy_to_slot(cg: *Codegen, off: int, sz: int) {
+    asm_lea(&cg->as_, RDI, RBP, -off);
+    asm_mov_imm64(&cg->as_, RCX, sz);
+    asm_rep_movsb(&cg->as_);
+}
+
+func cg_store_slot(cg: *Codegen, off: int, t: *TypeInfo) {
+    let d: int = -off;
+    if (ty_is_float(t)) {
+        asm_movsd_mem_xmm(&cg->as_, RBP, d, XMM0);
+        return;
+    }
+    let sz: int = cg_size_of(cg, t);
+    if (cg->has_error) { return; }
+    if (ty_is_aggregate(t) && sz > 8) {
+        asm_mov_rr(&cg->as_, RSI, RAX);
+        cg_copy_to_slot(cg, off, sz);
+        return;
+    }
+    cg_store_reg_slot(cg, d, sz, RAX);
+}
+
+func cg_load_slot_gpr(cg: *Codegen, off: int, t: *TypeInfo, reg: int) {
+    let d: int = -off;
+    let sz: int = cg_size_of(cg, t);
+    switch (sz) {
+        case 1: asm_load8zx(&cg->as_, reg, RBP, d); break;
+        case 2: asm_load16zx(&cg->as_, reg, RBP, d); break;
+        case 4: asm_load32(&cg->as_, reg, RBP, d); break;
+        default: asm_load(&cg->as_, reg, RBP, d); break;
+    }
+}
+
+func cg_store_at_reg(cg: *Codegen, reg: int, t: *TypeInfo) {
+    if (ty_is_float(t)) {
+        asm_movsd_mem_xmm(&cg->as_, reg, 0, XMM0);
+        return;
+    }
+    let sz: int = cg_size_of(cg, t);
+    if (ty_is_aggregate(t) && sz > 8) {
+        asm_mov_rr(&cg->as_, RSI, RAX);
+        asm_mov_rr(&cg->as_, RDI, reg);
+        asm_mov_imm64(&cg->as_, RCX, sz);
+        asm_rep_movsb(&cg->as_);
+        return;
+    }
+    switch (sz) {
+        case 1: asm_store8(&cg->as_, reg, 0, RAX); break;
+        case 2: asm_store16(&cg->as_, reg, 0, RAX); break;
+        case 4: asm_store32(&cg->as_, reg, 0, RAX); break;
+        case 8: asm_store(&cg->as_, reg, 0, RAX); break;
+        default: cg_fail(cg, "cannot store aggregate by scalar store"); break;
+    }
+}
+
+func cg_load_at_rax(cg: *Codegen, t: *TypeInfo) {
+    if (ty_is_float(t)) {
+        asm_movsd_xmm_mem(&cg->as_, XMM0, RAX, 0);
+        return;
+    }
+    let sz: int = cg_size_of(cg, t);
+    switch (sz) {
+        case 1: asm_load8zx(&cg->as_, RAX, RAX, 0); break;
+        case 2: asm_load16zx(&cg->as_, RAX, RAX, 0); break;
+        case 4: asm_load32(&cg->as_, RAX, RAX, 0); break;
+        case 8: asm_load(&cg->as_, RAX, RAX, 0); break;
+        default: break;
+    }
+}
+
+func cg_store_global(cg: *Codegen, off: int, t: *TypeInfo) {
+    if (ty_is_float(t)) {
+        asm_movsd_mem_xmm_rip(&cg->as_, FIX_DATA, off, XMM0);
+        return;
+    }
+    let sz: int = cg_size_of(cg, t);
+    if (ty_is_aggregate(t) && sz > 8) {
+        asm_mov_rr(&cg->as_, RSI, RAX);
+        asm_lea_rip(&cg->as_, RDI, FIX_DATA, off);
+        asm_mov_imm64(&cg->as_, RCX, sz);
+        asm_rep_movsb(&cg->as_);
+        return;
+    }
+    switch (sz) {
+        case 1: asm_store_rip8(&cg->as_, RAX, FIX_DATA, off); break;
+        case 2:
+            asm_push_r(&cg->as_, RAX);
+            asm_lea_rip(&cg->as_, RDI, FIX_DATA, off);
+            asm_pop_r(&cg->as_, RAX);
+            asm_store16(&cg->as_, RDI, 0, RAX);
+            break;
+        case 4:
+            asm_push_r(&cg->as_, RAX);
+            asm_lea_rip(&cg->as_, RDI, FIX_DATA, off);
+            asm_pop_r(&cg->as_, RAX);
+            asm_store32(&cg->as_, RDI, 0, RAX);
+            break;
+        case 8: asm_store_rip(&cg->as_, RAX, FIX_DATA, off); break;
+        default: cg_fail(cg, "cannot store aggregate in global"); break;
+    }
+}
+
+func cg_zero_slot(cg: *Codegen, off: int, size: int) {
+    let words: int = (size + 7) / 8;
+    if (words == 0) { return; }
+    asm_lea(&cg->as_, RAX, RBP, -off);
+    asm_xor_rr(&cg->as_, RDX, RDX);
+    asm_mov_imm64(&cg->as_, RCX, words);
+    let top: int = asm_label(&cg->as_);
+    asm_bind(&cg->as_, top);
+    asm_store(&cg->as_, RAX, 0, RDX);
+    asm_add_imm32(&cg->as_, RAX, 8);
+    asm_dec_r(&cg->as_, RCX);
+    asm_jcc(&cg->as_, CC_NE, top);
+}
+
+// ---------------- runtime calls & printing ----------------
+
+func cg_call_rt(cg: *Codegen, name: string) {
+    var pad: int = 0;
+    if (((cg->depth / 8) % 2) == 1) { pad = 8; }
+    if (pad != 0) {
+        asm_sub_rsp(&cg->as_, 8);
+        cg->depth += 8;
+    }
+    var lbl: int = 0;
+    if (!map_get(&cg->rt, name, &lbl)) {
+        cg_fail(cg, str_concat(cg->arena, "missing runtime helper: ", name));
+        return;
+    }
+    asm_call_rel(&cg->as_, lbl);
+    if (pad != 0) {
+        asm_add_rsp(&cg->as_, 8);
+        cg->depth -= 8;
+    }
+}
+
+func cg_print_newline(cg: *Codegen) {
+    let o: int = cg_intern(cg, "\n");
+    asm_lea_rip(&cg->as_, RCX, FIX_RDATA, o);
+    asm_mov_imm64(&cg->as_, RDX, 1);
+    cg_call_rt(cg, "bs_write");
+}
+
+func cg_print_value(cg: *Codegen, t: *TypeInfo) {
+    switch (t->kind) {
+        case TY_STRING:
+            asm_mov_rr(&cg->as_, RCX, RAX);
+            cg_call_rt(cg, "bs_print_str");
+            break;
+        case TY_INT:
+            asm_mov_rr(&cg->as_, RCX, RAX);
+            cg_call_rt(cg, "bs_print_int");
+            break;
+        case TY_UINT:
+        case TY_BYTE:
+            asm_mov_rr(&cg->as_, RCX, RAX);
+            cg_call_rt(cg, "bs_print_uint");
+            break;
+        case TY_CHAR:
+            asm_store_rip8(&cg->as_, RAX, FIX_DATA, D_CHARBUF);
+            asm_lea_rip(&cg->as_, RCX, FIX_DATA, D_CHARBUF);
+            asm_mov_imm64(&cg->as_, RDX, 1);
+            cg_call_rt(cg, "bs_write");
+            break;
+        case TY_BOOL: {
+            let is_true: int = asm_label(&cg->as_);
+            let go: int = asm_label(&cg->as_);
+            asm_test_rr(&cg->as_, RAX, RAX);
+            asm_jcc(&cg->as_, CC_NE, is_true);
+            let f: int = cg_intern(cg, "false");
+            asm_lea_rip(&cg->as_, RCX, FIX_RDATA, f);
+            asm_jmp(&cg->as_, go);
+            asm_bind(&cg->as_, is_true);
+            let tr: int = cg_intern(cg, "true");
+            asm_lea_rip(&cg->as_, RCX, FIX_RDATA, tr);
+            asm_bind(&cg->as_, go);
+            cg_call_rt(cg, "bs_print_str");
+            break;
+        }
+        case TY_FLOAT:
+            cg_call_rt(cg, "bs_print_float");
+            break;
+        case TY_VOID:
+            cg_fail(cg, "cannot print a void expression");
+            break;
+        default:
+            asm_mov_rr(&cg->as_, RCX, RAX);
+            cg_call_rt(cg, "bs_print_hex");
+            break;
+    }
+}
+
+// ---------------- expressions ----------------
+
+func cg_to_xmm0(cg: *Codegen, e: *ExprNode) -> *TypeInfo {
+    let t: *TypeInfo = cg_expr(cg, e);
+    if (!ty_is_float(t)) {
+        asm_cvtsi2sd(&cg->as_, XMM0, RAX);
+    }
+    return t;
+}
+
+func cg_binary_float_regs(cg: *Codegen, op: int) -> *TypeInfo {
+    switch (op) {
+        case OP_ADD: asm_addsd(&cg->as_, XMM0, XMM1); return ty_prim(cg->arena, TY_FLOAT);
+        case OP_SUB: asm_subsd(&cg->as_, XMM0, XMM1); return ty_prim(cg->arena, TY_FLOAT);
+        case OP_MUL: asm_mulsd(&cg->as_, XMM0, XMM1); return ty_prim(cg->arena, TY_FLOAT);
+        case OP_DIV: asm_divsd(&cg->as_, XMM0, XMM1); return ty_prim(cg->arena, TY_FLOAT);
+        case OP_EQ:
+        case OP_NE:
+        case OP_LT:
+        case OP_GT:
+        case OP_LE:
+        case OP_GE: {
+            asm_ucomisd(&cg->as_, XMM0, XMM1);
+            var cc: int = CC_AE;
+            if (op == OP_EQ)      { cc = CC_E; }
+            else if (op == OP_NE) { cc = CC_NE; }
+            else if (op == OP_LT) { cc = CC_B; }
+            else if (op == OP_LE) { cc = CC_BE; }
+            else if (op == OP_GT) { cc = CC_A; }
+            asm_setcc(&cg->as_, cc);
+            asm_movzx_rr8(&cg->as_, RAX, RAX);
+            return ty_prim(cg->arena, TY_BOOL);
+        }
+        default:
+            return cg_fail(cg, "unsupported float operator");
+    }
+}
+
+func cg_scale(cg: *Codegen, reg: int, t: *TypeInfo) {
+    let pt: *TypeInfo = cg_pointee(cg, t);
+    let esz: int = cg_size_of(cg, pt);
+    if (esz > 1) {
+        asm_mov_imm64(&cg->as_, RCX, esz);
+        asm_imul_rr(&cg->as_, reg, RCX);
+    }
+}
+
+func cg_binary_int_regs(cg: *Codegen, op: int, lt: *TypeInfo, rt: *TypeInfo) -> *TypeInfo {
+    switch (op) {
+        case OP_ADD:
+            if (ty_is_pointer(lt) && !ty_is_pointer(rt)) {
+                cg_scale(cg, RDX, lt);
+                asm_add_rr(&cg->as_, RAX, RDX);
+                return lt;
+            } else if (ty_is_pointer(rt) && !ty_is_pointer(lt)) {
+                cg_scale(cg, RAX, rt);
+                asm_add_rr(&cg->as_, RAX, RDX);
+                return rt;
+            }
+            asm_add_rr(&cg->as_, RAX, RDX);
+            return ty_prim(cg->arena, TY_INT);
+        case OP_SUB:
+            if (ty_is_pointer(lt) && !ty_is_pointer(rt)) {
+                cg_scale(cg, RDX, lt);
+            }
+            asm_sub_rr(&cg->as_, RAX, RDX);
+            if (ty_is_pointer(lt)) { return lt; }
+            return ty_prim(cg->arena, TY_INT);
+        case OP_MUL:
+            asm_imul_rr(&cg->as_, RAX, RDX);
+            return ty_prim(cg->arena, TY_INT);
+        case OP_DIV:
+        case OP_MOD: {
+            let uns: bool = lt->kind == TY_UINT || rt->kind == TY_UINT || ty_is_pointer(lt) || ty_is_pointer(rt);
+            asm_mov_rr(&cg->as_, RCX, RDX);
+            if (uns) {
+                asm_xor_rr(&cg->as_, RDX, RDX);
+                asm_div_r(&cg->as_, RCX);
+            } else {
+                asm_cqo(&cg->as_);
+                asm_idiv_r(&cg->as_, RCX);
+            }
+            if (op == OP_MOD) {
+                asm_mov_rr(&cg->as_, RAX, RDX);
+            }
+            return ty_prim(cg->arena, TY_INT);
+        }
+        case OP_BIT_AND: asm_and_rr(&cg->as_, RAX, RDX); return ty_prim(cg->arena, TY_INT);
+        case OP_BIT_OR:  asm_or_rr(&cg->as_, RAX, RDX);  return ty_prim(cg->arena, TY_INT);
+        case OP_BIT_XOR: asm_xor_rr(&cg->as_, RAX, RDX); return ty_prim(cg->arena, TY_INT);
+        case OP_SHL:
+            asm_mov_rr(&cg->as_, RCX, RDX);
+            asm_shl_cl(&cg->as_, RAX);
+            return ty_prim(cg->arena, TY_INT);
+        case OP_SHR:
+            asm_mov_rr(&cg->as_, RCX, RDX);
+            if (lt->kind == TY_UINT) {
+                asm_shr_cl(&cg->as_, RAX);
+            } else {
+                asm_sar_cl(&cg->as_, RAX);
+            }
+            return ty_prim(cg->arena, TY_INT);
+        case OP_LT:
+        case OP_GT:
+        case OP_LE:
+        case OP_GE:
+        case OP_EQ:
+        case OP_NE: {
+            asm_cmp_rr(&cg->as_, RAX, RDX);
+            let uns: bool = lt->kind == TY_UINT || ty_is_pointer(lt);
+            var cc: int = CC_GE;
+            if (op == OP_EQ)      { cc = CC_E; }
+            else if (op == OP_NE) { cc = CC_NE; }
+            else if (op == OP_LT) { if (uns) { cc = CC_B; } else { cc = CC_L; } }
+            else if (op == OP_GT) { if (uns) { cc = CC_A; } else { cc = CC_G; } }
+            else if (op == OP_LE) { if (uns) { cc = CC_BE; } else { cc = CC_LE; } }
+            else                  { if (uns) { cc = CC_AE; } else { cc = CC_GE; } }
+            asm_setcc(&cg->as_, cc);
+            asm_movzx_rr8(&cg->as_, RAX, RAX);
+            return ty_prim(cg->arena, TY_BOOL);
+        }
+        default:
+            return cg_fail(cg, "unsupported binary operator");
+    }
+}
+
+func cg_addr(cg: *Codegen, e: *ExprNode) -> *TypeInfo {
+    if (cg->has_error || e == null) { return ty_prim(cg->arena, TY_VOID); }
+    switch (e->kind) {
+        case EX_IDENT: {
+            let lv: *LocalVar = cg_find_local(cg, e->str_val);
+            if (lv != null) {
+                asm_lea(&cg->as_, RAX, RBP, -lv->off);
+                return lv->ty;
+            }
+            let gv: *GlobalVar = cg_find_global(cg, e->str_val);
+            if (gv != null) {
+                asm_lea_rip(&cg->as_, RAX, FIX_DATA, gv->off);
+                return gv->ty;
+            }
+            return cg_fail(cg, str_concat(cg->arena, "undefined variable: ", e->str_val));
+        }
+        case EX_UNARY:
+            if (e->op == UOP_DEREF) {
+                let p: *TypeInfo = cg_pointee(cg, cg_type_of(cg, e->left));
+                cg_expr(cg, e->left);
+                return p;
+            }
+            return cg_fail(cg, "expression is not assignable");
+        case EX_MEMBER: {
+            let ot: *TypeInfo = cg_type_of(cg, e->left);
+            if (cg->has_error) { return ot; }
+            if (ot->kind == TY_NAMED) {
+                let fi: *StructField = cg_field_info(cg, ot->name, e->str_val);
+                if (fi == null) { return ty_prim(cg->arena, TY_VOID); }
+                cg_addr(cg, e->left);
+                if (fi->off != 0) { asm_add_imm32(&cg->as_, RAX, fi->off); }
+                return fi->ty;
+            } else if (ot->kind == TY_PTR && ot->elem->kind == TY_NAMED) {
+                let fi: *StructField = cg_field_info(cg, ot->elem->name, e->str_val);
+                if (fi == null) { return ty_prim(cg->arena, TY_VOID); }
+                cg_expr(cg, e->left);
+                if (fi->off != 0) { asm_add_imm32(&cg->as_, RAX, fi->off); }
+                return fi->ty;
+            }
+            return cg_fail(cg, "type has no fields");
+        }
+        case EX_ARROW: {
+            let inner: *TypeInfo = cg_pointee(cg, cg_type_of(cg, e->left));
+            if (cg->has_error) { return inner; }
+            if (inner->kind != TY_NAMED) { return cg_fail(cg, "type has no fields"); }
+            let fi: *StructField = cg_field_info(cg, inner->name, e->str_val);
+            if (fi == null) { return ty_prim(cg->arena, TY_VOID); }
+            cg_expr(cg, e->left);
+            if (fi->off != 0) { asm_add_imm32(&cg->as_, RAX, fi->off); }
+            return fi->ty;
+        }
+        case EX_INDEX: {
+            let bt: *TypeInfo = cg_type_of(cg, e->left);
+            if (cg->has_error) { return bt; }
+            var elem: *TypeInfo = null;
+            var is_arr: bool = false;
+            if (bt->kind == TY_ARRAY) {
+                elem = bt->elem;
+                is_arr = true;
+            } else if (bt->kind == TY_PTR) {
+                elem = bt->elem;
+            } else if (bt->kind == TY_STRING) {
+                elem = ty_prim(cg->arena, TY_CHAR);
+            } else {
+                return cg_fail(cg, "cannot index non-array/pointer type");
+            }
+            if (is_arr) {
+                cg_addr(cg, e->left);
+            } else {
+                cg_expr(cg, e->left);
+            }
+            asm_push_r(&cg->as_, RAX);
+            cg->depth += 8;
+            cg_expr(cg, e->right);
+            let esz: int = cg_size_of(cg, elem);
+            if (esz > 1) {
+                asm_mov_imm64(&cg->as_, RCX, esz);
+                asm_imul_rr(&cg->as_, RAX, RCX);
+            }
+            asm_pop_r(&cg->as_, RCX);
+            cg->depth -= 8;
+            asm_add_rr(&cg->as_, RAX, RCX);
+            return elem;
+        }
+        default:
+            return cg_fail(cg, "expression is not assignable");
+    }
+}
+
+func cg_compound_assign(cg: *Codegen, lv: *ExprNode, op: int, rhs: *ExprNode, return_old: bool) -> *TypeInfo {
+    let t: *TypeInfo = cg_addr(cg, lv);
+    if (cg->has_error) { return t; }
+    if (ty_is_aggregate(t)) { return cg_fail(cg, "compound assignment on aggregate"); }
+
+    let addr_slot: int = cg_alloc(cg, 8);
+    cg_store_slot(cg, addr_slot, ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID)));
+
+    cg_load_at_rax(cg, t);
+    let old_slot: int = cg_alloc(cg, 8);
+    cg_store_slot(cg, old_slot, t);
+
+    let rt: *TypeInfo = cg_expr(cg, rhs);
+    let rhs_slot: int = cg_alloc(cg, 8);
+    cg_store_slot(cg, rhs_slot, rt);
+
+    if (ty_is_float(t) || ty_is_float(rt)) {
+        if (ty_is_float(t)) {
+            asm_movsd_xmm_mem(&cg->as_, XMM0, RBP, -old_slot);
+        } else {
+            cg_load_slot_gpr(cg, old_slot, t, RAX);
+            asm_cvtsi2sd(&cg->as_, XMM0, RAX);
+        }
+        if (ty_is_float(rt)) {
+            asm_movsd_xmm_mem(&cg->as_, XMM1, RBP, -rhs_slot);
+        } else {
+            cg_load_slot_gpr(cg, rhs_slot, rt, RDX);
+            asm_cvtsi2sd(&cg->as_, XMM1, RDX);
+        }
+        cg_binary_float_regs(cg, op);
+        asm_load(&cg->as_, RCX, RBP, -addr_slot);
+        if (ty_is_float(t)) {
+            asm_movsd_mem_xmm(&cg->as_, RCX, 0, XMM0);
+        } else {
+            asm_cvttsd2si(&cg->as_, RAX, XMM0);
+            cg_store_at_reg(cg, RCX, t);
+        }
+    } else {
+        cg_load_slot_gpr(cg, old_slot, t, RAX);
+        cg_load_slot_gpr(cg, rhs_slot, rt, RDX);
+        cg_binary_int_regs(cg, op, t, rt);
+        asm_load(&cg->as_, RCX, RBP, -addr_slot);
+        cg_store_at_reg(cg, RCX, t);
+    }
+
+    if (return_old) {
+        if (ty_is_float(t)) {
+            asm_movsd_xmm_mem(&cg->as_, XMM0, RBP, -old_slot);
+        } else {
+            cg_load_slot_gpr(cg, old_slot, t, RAX);
+        }
+    }
+    return t;
+}
+
+func cg_args_to_regs(cg: *Codegen, args: *PtrVec, regs: *int, nregs: int) {
+    var i: int = nregs - 1;
+    while (i >= 0) {
+        cg_expr(cg, cast<*ExprNode>(vec_get(args, i)));
+        asm_push_r(&cg->as_, RAX);
+        cg->depth += 8;
+        i--;
+    }
+    for (var j: int = 0; j < nregs; j++) {
+        asm_pop_r(&cg->as_, *(regs + j));
+        cg->depth -= 8;
+    }
+}
+
+func cg_call_user(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
+    var fptr: int = 0;
+    if (!map_get(&cg->fns, name, &fptr)) {
+        return cg_fail(cg, str_concat(cg->arena, "undefined function: ", name));
+    }
+    let f: *StmtNode = cast<*StmtNode>(fptr);
+    if (f->variadic) {
+        if (args->len < f->params.len) {
+            return cg_fail(cg, str_concat(cg->arena, "too few arguments to ", name));
+        }
+    } else if (args->len != f->params.len) {
+        return cg_fail(cg, str_concat(cg->arena, "wrong argument count for ", name));
+    }
+    var lbl: int = 0;
+    map_get(&cg->fn_labels, name, &lbl);
+
+    let n: int = args->len;
+    var tys: PtrVec = vec_new(n);
+    for (var i: int = 0; i < n; i++) {
+        if (i < f->param_types.len) {
+            vec_push(&tys, vec_get(&f->param_types, i));
+        } else {
+            let at: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, i)));
+            vec_push(&tys, cast<int>(at));
+        }
+    }
+
+    let ret_sz: int = cg_size_of(cg, f->ty);
+    let ref_ret: bool = ty_is_aggregate(f->ty) && ret_sz > 8;
+    var ret_tmp: int = 0;
+    if (ref_ret) { ret_tmp = cg_alloc(cg, ret_sz); }
+    var pos0: int = 0;
+    if (ref_ret) { pos0 = 1; }
+
+    var nstack: int = 0;
+    for (var i: int = 0; i < n; i++) {
+        if (pos0 + i >= 4) { nstack++; }
+    }
+
+    var data_off: PtrVec = vec_new(n);
+    var cursor: int = n * 8;
+    for (var i: int = 0; i < n; i++) {
+        let t: *TypeInfo = cast<*TypeInfo>(vec_get(&tys, i));
+        let sz: int = cg_size_of(cg, t);
+        if (ty_is_aggregate(t) && sz > 8) {
+            vec_push(&data_off, cursor);
+            cursor += ((sz + 7) / 8) * 8;
+        } else {
+            vec_push(&data_off, 0);
+        }
+    }
+    let staging: int = cursor;
+    let outgoing: int = 32 + nstack * 8;
+    let total: int = cg->depth + staging + outgoing;
+    var pad: int = 0;
+    if ((total % 16) != 0) { pad = 16 - (total % 16); }
+
+    if (pad != 0) {
+        asm_sub_rsp(&cg->as_, pad);
+        cg->depth += pad;
+    }
+    asm_sub_rsp(&cg->as_, staging);
+    cg->depth += staging;
+
+    for (var i: int = 0; i < n; i++) {
+        let a: *ExprNode = cast<*ExprNode>(vec_get(args, i));
+        let t: *TypeInfo = cast<*TypeInfo>(vec_get(&tys, i));
+        let at: int = i * 8;
+        if (ty_is_float(t)) {
+            cg_to_xmm0(cg, a);
+            asm_movsd_mem_xmm(&cg->as_, RSP, at, XMM0);
+        } else if (ty_is_aggregate(t) && cg_size_of(cg, t) > 8) {
+            cg_expr(cg, a);
+            let doff: int = vec_get(&data_off, i);
+            asm_mov_rr(&cg->as_, RSI, RAX);
+            asm_lea(&cg->as_, RDI, RSP, doff);
+            asm_mov_imm64(&cg->as_, RCX, cg_size_of(cg, t));
+            asm_rep_movsb(&cg->as_);
+            asm_lea(&cg->as_, RAX, RSP, doff);
+            asm_store(&cg->as_, RSP, at, RAX);
+        } else {
+            let vt: *TypeInfo = cg_expr(cg, a);
+            cg_coerce_to(cg, vt, t);
+            asm_store(&cg->as_, RSP, at, RAX);
+        }
+    }
+
+    asm_sub_rsp(&cg->as_, outgoing);
+    cg->depth += outgoing;
+    let base: int = outgoing;
+    let regs: int[4] = [RCX, RDX, R8, R9];
+    let xmms: int[4] = [XMM0, XMM1, XMM2, XMM3];
+
+    if (f->variadic) {
+        for (var i: int = 0; i < n; i++) {
+            let t: *TypeInfo = cast<*TypeInfo>(vec_get(&tys, i));
+            let pos: int = pos0 + i;
+            let src: int = base + i * 8;
+            if (pos < 4) {
+                asm_load(&cg->as_, regs[pos], RSP, src);
+            } else {
+                asm_load(&cg->as_, RAX, RSP, src);
+                asm_store(&cg->as_, RSP, 32 + (pos - 4) * 8, RAX);
+            }
+            if (ty_is_float(t) && i < 4) {
+                asm_movsd_xmm_mem(&cg->as_, xmms[i], RSP, src);
+            }
+        }
+    } else {
+        for (var i: int = 0; i < n; i++) {
+            let pos: int = pos0 + i;
+            if (pos >= 4) {
+                asm_load(&cg->as_, RAX, RSP, base + i * 8);
+                asm_store(&cg->as_, RSP, 32 + (pos - 4) * 8, RAX);
+            }
+        }
+        for (var i: int = 0; i < n; i++) {
+            let t: *TypeInfo = cast<*TypeInfo>(vec_get(&tys, i));
+            let pos: int = pos0 + i;
+            if (pos < 4) {
+                if (ty_is_float(t)) {
+                    asm_movsd_xmm_mem(&cg->as_, xmms[pos], RSP, base + i * 8);
+                } else {
+                    asm_load(&cg->as_, regs[pos], RSP, base + i * 8);
+                }
+            }
+        }
+    }
+    if (ref_ret) {
+        asm_lea(&cg->as_, RCX, RBP, -ret_tmp);
+    }
+
+    asm_call_rel(&cg->as_, lbl);
+    let cleanup: int = outgoing + staging + pad;
+    asm_add_rsp(&cg->as_, cleanup);
+    cg->depth -= cleanup;
+
+    if (ref_ret) {
+        asm_lea(&cg->as_, RAX, RBP, -ret_tmp);
+    }
+
+    vec_free(&tys);
+    vec_free(&data_off);
+    return f->ty;
+}
+
+func cg_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
+    if (str_eq(name, "print") || str_eq(name, "println")) {
+        for (var i: int = 0; i < args->len; i++) {
+            let t: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, i)));
+            if (cg->has_error) { return t; }
+            cg_print_value(cg, t);
+        }
+        cg_print_newline(cg);
+        return ty_prim(cg->arena, TY_VOID);
+    }
+    if (str_eq(name, "len") || str_eq(name, "strlen")) {
+        if (args->len != 1) { return cg_fail(cg, "len/strlen expects 1 argument"); }
+        cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_strlen");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "malloc")) {
+        if (args->len != 1) { return cg_fail(cg, "malloc expects 1 argument"); }
+        cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_malloc");
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+    }
+    if (str_eq(name, "free")) {
+        if (args->len != 1) { return cg_fail(cg, "free expects 1 argument"); }
+        cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_free");
+        return ty_prim(cg->arena, TY_VOID);
+    }
+    if (str_eq(name, "memcpy") || str_eq(name, "memset")) {
+        if (args->len != 3) { return cg_fail(cg, "memcpy/memset expects 3 arguments"); }
+        let r3: int[3] = [RCX, RDX, R8];
+        cg_args_to_regs(cg, args, &r3[0], 3);
+        if (str_eq(name, "memcpy")) { cg_call_rt(cg, "bs_memcpy"); }
+        else { cg_call_rt(cg, "bs_memset"); }
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+    }
+    if (str_eq(name, "memcmp")) {
+        if (args->len != 3) { return cg_fail(cg, "memcmp expects 3 arguments"); }
+        let r3: int[3] = [RCX, RDX, R8];
+        cg_args_to_regs(cg, args, &r3[0], 3);
+        cg_call_rt(cg, "bs_memcmp");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "strcmp")) {
+        if (args->len != 2) { return cg_fail(cg, "strcmp expects 2 arguments"); }
+        let r2: int[2] = [RCX, RDX];
+        cg_args_to_regs(cg, args, &r2[0], 2);
+        cg_call_rt(cg, "bs_strcmp");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "strcpy")) {
+        if (args->len != 2) { return cg_fail(cg, "strcpy expects 2 arguments"); }
+        let r2: int[2] = [RCX, RDX];
+        cg_args_to_regs(cg, args, &r2[0], 2);
+        cg_call_rt(cg, "bs_strcpy");
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "to_int")) {
+        if (args->len != 1) { return cg_fail(cg, "to_int expects 1 argument"); }
+        let t: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (ty_is_float(t)) { asm_cvttsd2si(&cg->as_, RAX, XMM0); }
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "to_float")) {
+        if (args->len != 1) { return cg_fail(cg, "to_float expects 1 argument"); }
+        let t: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (!ty_is_float(t)) { asm_cvtsi2sd(&cg->as_, XMM0, RAX); }
+        return ty_prim(cg->arena, TY_FLOAT);
+    }
+    if (str_eq(name, "read_str")) {
+        if (args->len != 0) { return cg_fail(cg, "read_str takes no arguments"); }
+        cg_call_rt(cg, "bs_read_alloc");
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "read_int")) {
+        if (args->len != 0) { return cg_fail(cg, "read_int takes no arguments"); }
+        cg_call_rt(cg, "bs_read_int");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "read_char")) {
+        if (args->len != 0) { return cg_fail(cg, "read_char takes no arguments"); }
+        asm_lea_rip(&cg->as_, RCX, FIX_DATA, D_INBUF);
+        asm_mov_imm64(&cg->as_, RDX, 2);
+        cg_call_rt(cg, "bs_read");
+        asm_load8zx_rip(&cg->as_, RAX, FIX_DATA, D_INBUF);
+        return ty_prim(cg->arena, TY_CHAR);
+    }
+    if (str_eq(name, "argc")) {
+        if (args->len != 0) { return cg_fail(cg, "argc takes no arguments"); }
+        cg_call_rt(cg, "bs_argc");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "argv")) {
+        if (args->len != 1) { return cg_fail(cg, "argv expects 1 argument"); }
+        cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_argv");
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "va_int") || str_eq(name, "va_float")) {
+        if (!cg->cur_variadic) {
+            return cg_fail(cg, "va_int/va_float is only available inside a variadic function");
+        }
+        if (args->len != 1) { return cg_fail(cg, "va_int/va_float expects 1 argument"); }
+        let t: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        cg_coerce_to(cg, t, ty_prim(cg->arena, TY_INT));
+        asm_shl_imm(&cg->as_, RAX, 3);
+        asm_add_rr(&cg->as_, RAX, RBP);
+        asm_add_imm32(&cg->as_, RAX, 16);
+        if (str_eq(name, "va_int")) {
+            asm_load(&cg->as_, RAX, RAX, 0);
+            return ty_prim(cg->arena, TY_INT);
+        }
+        asm_movsd_xmm_mem(&cg->as_, XMM0, RAX, 0);
+        return ty_prim(cg->arena, TY_FLOAT);
+    }
+    if (str_eq(name, "open")) {
+        if (args->len != 2) { return cg_fail(cg, "open expects 2 arguments"); }
+        let r2: int[2] = [RCX, RDX];
+        cg_args_to_regs(cg, args, &r2[0], 2);
+        cg_call_rt(cg, "bs_open");
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+    }
+    if (str_eq(name, "read")) {
+        if (args->len != 3) { return cg_fail(cg, "read expects 3 arguments"); }
+        let r3: int[3] = [RCX, RDX, R8];
+        cg_args_to_regs(cg, args, &r3[0], 3);
+        cg_call_rt(cg, "bs_file_read");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "write")) {
+        if (args->len != 3) { return cg_fail(cg, "write expects 3 arguments"); }
+        let r3: int[3] = [RCX, RDX, R8];
+        cg_args_to_regs(cg, args, &r3[0], 3);
+        cg_call_rt(cg, "bs_file_write");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "close")) {
+        if (args->len != 1) { return cg_fail(cg, "close expects 1 argument"); }
+        let r1: int[1] = [RCX];
+        cg_args_to_regs(cg, args, &r1[0], 1);
+        cg_call_rt(cg, "bs_close");
+        return ty_prim(cg->arena, TY_VOID);
+    }
+    if (str_eq(name, "file_size")) {
+        if (args->len != 1) { return cg_fail(cg, "file_size expects 1 argument"); }
+        let r1: int[1] = [RCX];
+        cg_args_to_regs(cg, args, &r1[0], 1);
+        cg_call_rt(cg, "bs_file_size");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    return cg_call_user(cg, name, args);
+}
+
+func cg_expr(cg: *Codegen, e: *ExprNode) -> *TypeInfo {
+    if (cg->has_error || e == null) { return ty_prim(cg->arena, TY_VOID); }
+    switch (e->kind) {
+        case EX_INT:
+            asm_mov_imm64(&cg->as_, RAX, e->int_val);
+            return ty_prim(cg->arena, TY_INT);
+        case EX_FLOAT: {
+            let o: int = cg_intern_f64(cg, e->float_bits);
+            asm_movsd_xmm_rip(&cg->as_, XMM0, FIX_RDATA, o);
+            return ty_prim(cg->arena, TY_FLOAT);
+        }
+        case EX_STR: {
+            let o: int = cg_intern(cg, e->str_val);
+            asm_lea_rip(&cg->as_, RAX, FIX_RDATA, o);
+            return ty_prim(cg->arena, TY_STRING);
+        }
+        case EX_CHAR:
+            asm_mov_imm64(&cg->as_, RAX, e->int_val);
+            return ty_prim(cg->arena, TY_CHAR);
+        case EX_BOOL:
+            asm_mov_imm64(&cg->as_, RAX, e->int_val);
+            return ty_prim(cg->arena, TY_BOOL);
+        case EX_NULL:
+            asm_mov_imm64(&cg->as_, RAX, 0);
+            return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+        case EX_IDENT: {
+            let lv: *LocalVar = cg_find_local(cg, e->str_val);
+            if (lv != null) {
+                let d: int = -lv->off;
+                if (ty_is_float(lv->ty)) {
+                    asm_movsd_xmm_mem(&cg->as_, XMM0, RBP, d);
+                } else {
+                    let sz: int = cg_size_of(cg, lv->ty);
+                    if (sz == 1)      { asm_load8zx(&cg->as_, RAX, RBP, d); }
+                    else if (sz == 2) { asm_load16zx(&cg->as_, RAX, RBP, d); }
+                    else if (sz == 4) { asm_load32(&cg->as_, RAX, RBP, d); }
+                    else if (sz > 8)  { asm_lea(&cg->as_, RAX, RBP, d); }
+                    else              { asm_load(&cg->as_, RAX, RBP, d); }
+                }
+                return lv->ty;
+            }
+            let gv: *GlobalVar = cg_find_global(cg, e->str_val);
+            if (gv != null) {
+                if (ty_is_float(gv->ty)) {
+                    asm_movsd_xmm_rip(&cg->as_, XMM0, FIX_DATA, gv->off);
+                } else if (cg_size_of(cg, gv->ty) == 1) {
+                    asm_load8zx_rip(&cg->as_, RAX, FIX_DATA, gv->off);
+                } else if (cg_size_of(cg, gv->ty) > 8) {
+                    asm_lea_rip(&cg->as_, RAX, FIX_DATA, gv->off);
+                } else {
+                    asm_load_rip(&cg->as_, RAX, FIX_DATA, gv->off);
+                }
+                return gv->ty;
+            }
+            return cg_fail(cg, str_concat(cg->arena, "undefined variable: ", e->str_val));
+        }
+        case EX_BINARY: {
+            let op: int = e->op;
+            if (op == OP_AND) {
+                let f: int = asm_label(&cg->as_);
+                let end: int = asm_label(&cg->as_);
+                cg_expr(cg, e->left);
+                asm_test_rr(&cg->as_, RAX, RAX);
+                asm_jcc(&cg->as_, CC_E, f);
+                cg_expr(cg, e->right);
+                asm_test_rr(&cg->as_, RAX, RAX);
+                asm_jcc(&cg->as_, CC_E, f);
+                asm_mov_imm64(&cg->as_, RAX, 1);
+                asm_jmp(&cg->as_, end);
+                asm_bind(&cg->as_, f);
+                asm_mov_imm64(&cg->as_, RAX, 0);
+                asm_bind(&cg->as_, end);
+                return ty_prim(cg->arena, TY_BOOL);
+            }
+            if (op == OP_OR) {
+                let t: int = asm_label(&cg->as_);
+                let end: int = asm_label(&cg->as_);
+                cg_expr(cg, e->left);
+                asm_test_rr(&cg->as_, RAX, RAX);
+                asm_jcc(&cg->as_, CC_NE, t);
+                cg_expr(cg, e->right);
+                asm_test_rr(&cg->as_, RAX, RAX);
+                asm_jcc(&cg->as_, CC_NE, t);
+                asm_mov_imm64(&cg->as_, RAX, 0);
+                asm_jmp(&cg->as_, end);
+                asm_bind(&cg->as_, t);
+                asm_mov_imm64(&cg->as_, RAX, 1);
+                asm_bind(&cg->as_, end);
+                return ty_prim(cg->arena, TY_BOOL);
+            }
+            let lt0: *TypeInfo = cg_type_of(cg, e->left);
+            let rt0: *TypeInfo = cg_type_of(cg, e->right);
+            if (cg->has_error) { return lt0; }
+            if (ty_is_float(lt0) || ty_is_float(rt0)) {
+                cg_to_xmm0(cg, e->left);
+                asm_sub_rsp(&cg->as_, 8);
+                cg->depth += 8;
+                asm_movsd_mem_xmm(&cg->as_, RSP, 0, XMM0);
+                cg_to_xmm0(cg, e->right);
+                asm_movsd_xmm_xmm(&cg->as_, XMM1, XMM0);
+                asm_movsd_xmm_mem(&cg->as_, XMM0, RSP, 0);
+                asm_add_rsp(&cg->as_, 8);
+                cg->depth -= 8;
+                return cg_binary_float_regs(cg, op);
+            }
+            let lt: *TypeInfo = cg_expr(cg, e->left);
+            asm_push_r(&cg->as_, RAX);
+            cg->depth += 8;
+            let rt: *TypeInfo = cg_expr(cg, e->right);
+            asm_mov_rr(&cg->as_, RDX, RAX);
+            asm_pop_r(&cg->as_, RAX);
+            cg->depth -= 8;
+            return cg_binary_int_regs(cg, op, lt, rt);
+        }
+        case EX_UNARY: {
+            switch (e->op) {
+                case UOP_NEG: {
+                    let t: *TypeInfo = cg_expr(cg, e->left);
+                    if (ty_is_float(t)) {
+                        asm_movq_r64_xmm(&cg->as_, RAX, XMM0);
+                        asm_mov_imm64(&cg->as_, RCX, 1 << 63);
+                        asm_xor_rr(&cg->as_, RAX, RCX);
+                        asm_movq_xmm_r64(&cg->as_, XMM0, RAX);
+                    } else {
+                        asm_neg_r(&cg->as_, RAX);
+                    }
+                    return t;
+                }
+                case UOP_NOT: {
+                    let t: *TypeInfo = cg_expr(cg, e->left);
+                    if (ty_is_float(t)) {
+                        asm_xorpd(&cg->as_, XMM1, XMM1);
+                        asm_ucomisd(&cg->as_, XMM0, XMM1);
+                        asm_setcc(&cg->as_, CC_E);
+                        let not_nan: int = asm_label(&cg->as_);
+                        asm_jcc(&cg->as_, CC_NP, not_nan);
+                        asm_mov_imm64(&cg->as_, RAX, 0);
+                        asm_bind(&cg->as_, not_nan);
+                    } else {
+                        asm_test_rr(&cg->as_, RAX, RAX);
+                        asm_setcc(&cg->as_, CC_E);
+                    }
+                    asm_movzx_rr8(&cg->as_, RAX, RAX);
+                    return ty_prim(cg->arena, TY_BOOL);
+                }
+                case UOP_BIT_NOT:
+                    cg_expr(cg, e->left);
+                    asm_not_r(&cg->as_, RAX);
+                    return ty_prim(cg->arena, TY_INT);
+                case UOP_DEREF: {
+                    let p: *TypeInfo = cg_pointee(cg, cg_type_of(cg, e->left));
+                    cg_expr(cg, e->left);
+                    cg_load_at_rax(cg, p);
+                    return p;
+                }
+                case UOP_ADDR_OF: {
+                    let t: *TypeInfo = cg_addr(cg, e->left);
+                    return ty_ptr(cg->arena, t);
+                }
+                default:
+                    return ty_prim(cg->arena, TY_INT);
+            }
+        }
+        case EX_CALL:
+            return cg_call(cg, e->str_val, &e->list);
+        case EX_ARRAY_LIT: {
+            var elem: *TypeInfo = null;
+            if (e->list.len > 0) {
+                elem = cg_type_of(cg, cast<*ExprNode>(vec_get(&e->list, 0)));
+            } else {
+                elem = ty_prim(cg->arena, TY_INT);
+            }
+            let esz: int = cg_size_of(cg, elem);
+            let total: int = esz * e->list.len;
+            var alloc_sz: int = total;
+            if (alloc_sz < 1) { alloc_sz = 1; }
+            let off: int = cg_alloc(cg, alloc_sz);
+            cg_zero_slot(cg, off, total);
+            for (var i: int = 0; i < e->list.len; i++) {
+                let el: *ExprNode = cast<*ExprNode>(vec_get(&e->list, i));
+                let et: *TypeInfo = cg_expr(cg, el);
+                cg_coerce_to(cg, et, elem);
+                if (ty_is_aggregate(elem)) {
+                    asm_mov_rr(&cg->as_, RSI, RAX);
+                    asm_lea(&cg->as_, RDI, RBP, -off);
+                    if (i != 0) { asm_add_imm32(&cg->as_, RDI, i * esz); }
+                    asm_mov_imm64(&cg->as_, RCX, esz);
+                    asm_rep_movsb(&cg->as_);
+                } else {
+                    asm_lea(&cg->as_, RDI, RBP, -off);
+                    let d: int = i * esz;
+                    if (ty_is_float(elem)) {
+                        asm_movsd_mem_xmm(&cg->as_, RDI, d, XMM0);
+                    } else if (esz == 1) {
+                        asm_store8(&cg->as_, RDI, d, RAX);
+                    } else if (esz == 2) {
+                        asm_store16(&cg->as_, RDI, d, RAX);
+                    } else if (esz == 4) {
+                        asm_store32(&cg->as_, RDI, d, RAX);
+                    } else {
+                        asm_store(&cg->as_, RDI, d, RAX);
+                    }
+                }
+            }
+            if (total > 8) {
+                asm_lea(&cg->as_, RAX, RBP, -off);
+            } else {
+                asm_load(&cg->as_, RAX, RBP, -off);
+            }
+            return ty_array(cg->arena, elem, e->list.len);
+        }
+        case EX_STRUCT_LIT: {
+            var ptr: int = 0;
+            if (!map_get(&cg->structs, e->str_val, &ptr)) {
+                return cg_fail(cg, str_concat(cg->arena, "unknown struct: ", e->str_val));
+            }
+            let si: *StructInfo = cast<*StructInfo>(ptr);
+            let off: int = cg_alloc(cg, si->size);
+            cg_zero_slot(cg, off, si->size);
+            for (var i: int = 0; i < e->names.len; i++) {
+                let fname: string = cast<string>(vec_get(&e->names, i));
+                let val_e: *ExprNode = cast<*ExprNode>(vec_get(&e->list, i));
+                let fi: *StructField = cg_field_info(cg, e->str_val, fname);
+                if (fi == null) { return ty_prim(cg->arena, TY_VOID); }
+                let et: *TypeInfo = cg_expr(cg, val_e);
+                cg_coerce_to(cg, et, fi->ty);
+                if (ty_is_aggregate(fi->ty)) {
+                    let fsz: int = cg_size_of(cg, fi->ty);
+                    asm_mov_rr(&cg->as_, RSI, RAX);
+                    asm_lea(&cg->as_, RDI, RBP, -off);
+                    if (fi->off != 0) { asm_add_imm32(&cg->as_, RDI, fi->off); }
+                    asm_mov_imm64(&cg->as_, RCX, fsz);
+                    asm_rep_movsb(&cg->as_);
+                } else {
+                    asm_lea(&cg->as_, RDI, RBP, -off);
+                    if (ty_is_float(fi->ty)) {
+                        asm_movsd_mem_xmm(&cg->as_, RDI, fi->off, XMM0);
+                    } else {
+                        let fsz: int = cg_size_of(cg, fi->ty);
+                        if (fsz == 1)      { asm_store8(&cg->as_, RDI, fi->off, RAX); }
+                        else if (fsz == 2) { asm_store16(&cg->as_, RDI, fi->off, RAX); }
+                        else if (fsz == 4) { asm_store32(&cg->as_, RDI, fi->off, RAX); }
+                        else               { asm_store(&cg->as_, RDI, fi->off, RAX); }
+                    }
+                }
+            }
+            if (si->size > 8) {
+                asm_lea(&cg->as_, RAX, RBP, -off);
+            } else {
+                asm_load(&cg->as_, RAX, RBP, -off);
+            }
+            return ty_named(cg->arena, e->str_val);
+        }
+        case EX_INDEX:
+        case EX_MEMBER:
+        case EX_ARROW: {
+            let t: *TypeInfo = cg_addr(cg, e);
+            if (!cg->has_error) { cg_load_at_rax(cg, t); }
+            return t;
+        }
+        case EX_ASSIGN: {
+            let lv: *LocalVar = cg_find_local(cg, e->str_val);
+            if (lv != null) {
+                let vt: *TypeInfo = cg_expr(cg, e->left);
+                cg_coerce_to(cg, vt, lv->ty);
+                cg_store_slot(cg, lv->off, lv->ty);
+                return lv->ty;
+            }
+            let gv: *GlobalVar = cg_find_global(cg, e->str_val);
+            if (gv != null) {
+                let vt: *TypeInfo = cg_expr(cg, e->left);
+                cg_coerce_to(cg, vt, gv->ty);
+                cg_store_global(cg, gv->off, gv->ty);
+                return gv->ty;
+            }
+            return cg_fail(cg, str_concat(cg->arena, "assignment to undefined variable: ", e->str_val));
+        }
+        case EX_ASSIGN_LVALUE: {
+            let t: *TypeInfo = cg_addr(cg, e->left);
+            if (cg->has_error) { return t; }
+            asm_push_r(&cg->as_, RAX);
+            cg->depth += 8;
+            let vt: *TypeInfo = cg_expr(cg, e->right);
+            asm_pop_r(&cg->as_, RCX);
+            cg->depth -= 8;
+            cg_coerce_to(cg, vt, t);
+            cg_store_at_reg(cg, RCX, t);
+            return t;
+        }
+        case EX_ASSIGN_OP:
+            return cg_compound_assign(cg, e->left, e->op, e->right, false);
+        case EX_INC_DEC: {
+            var one: ExprNode = ExprNode {
+                kind: EX_INT, int_val: 1, float_bits: 0, str_val: "", op: 0,
+                left: null, right: null, ty: null,
+                list: PtrVec { data: null, len: 0, cap: 0 },
+                names: PtrVec { data: null, len: 0, cap: 0 },
+                postfix: false
+            };
+            if (e->int_val < 0) { one.int_val = -1; }
+            return cg_compound_assign(cg, e->left, OP_ADD, &one, e->postfix);
+        }
+        case EX_CAST: {
+            let st: *TypeInfo = cg_expr(cg, e->left);
+            cg_coerce_to(cg, st, e->ty);
+            return e->ty;
+        }
+        case EX_SIZEOF: {
+            let s: int = cg_size_of(cg, e->ty);
+            asm_mov_imm64(&cg->as_, RAX, s);
+            return ty_prim(cg->arena, TY_INT);
+        }
+        case EX_SIZEOF_EXPR: {
+            var ty: *TypeInfo = null;
+            if (e->left->kind == EX_IDENT) {
+                let n: string = e->left->str_val;
+                if (cg_find_local(cg, n) == null && cg_find_global(cg, n) == null && map_has(&cg->structs, n)) {
+                    ty = ty_named(cg->arena, n);
+                }
+            }
+            if (ty == null) { ty = cg_type_of(cg, e->left); }
+            let s: int = cg_size_of(cg, ty);
+            asm_mov_imm64(&cg->as_, RAX, s);
+            return ty_prim(cg->arena, TY_INT);
+        }
+        default:
+            return cg_fail(cg, "unknown expression kind");
+    }
+}
+
+func cg_jump_if_false(cg: *Codegen, cond: *ExprNode, target: int) {
+    let t: *TypeInfo = cg_expr(cg, cond);
+    if (cg->has_error) { return; }
+    if (ty_is_float(t)) {
+        asm_xorpd(&cg->as_, XMM1, XMM1);
+        asm_ucomisd(&cg->as_, XMM0, XMM1);
+        let truthy: int = asm_label(&cg->as_);
+        asm_jcc(&cg->as_, CC_P, truthy);
+        asm_jcc(&cg->as_, CC_E, target);
+        asm_bind(&cg->as_, truthy);
+    } else {
+        asm_test_rr(&cg->as_, RAX, RAX);
+        asm_jcc(&cg->as_, CC_E, target);
+    }
+}
+
+// ---------------- statements & functions ----------------
+
+func cg_stmts(cg: *Codegen, list: *PtrVec) {
+    cg_push_scope(cg);
+    for (var i: int = 0; i < list->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(list, i));
+        cg_stmt(cg, s);
+        if (cg->has_error) { break; }
+    }
+    cg_pop_scope(cg);
+}
+
+func cg_stmt(cg: *Codegen, s: *StmtNode) {
+    if (cg->has_error || s == null) { return; }
+    switch (s->kind) {
+        case ST_LINE:
+            cg->cur_line = s->line;
+            asm_line(&cg->as_, s->line);
+            break;
+        case ST_FUNC:
+        case ST_STRUCT:
+        case ST_ENUM:
+            break;
+        case ST_LET:
+        case ST_VAR: {
+            var t: *TypeInfo = s->ty;
+            if (t == null) {
+                t = cg_type_of(cg, s->expr);
+                if (cg->has_error) { return; }
+            }
+            let sz: int = cg_size_of(cg, t);
+            if (cg->has_error) { return; }
+            let off: int = cg_alloc(cg, sz);
+            if (sz > 8 && s->expr->kind == EX_INT && s->expr->int_val == 0) {
+                cg_zero_slot(cg, off, sz);
+            } else {
+                let vt: *TypeInfo = cg_expr(cg, s->expr);
+                if (cg->has_error) { return; }
+                cg_coerce_to(cg, vt, t);
+                cg_store_slot(cg, off, t);
+            }
+            cg_add_local(cg, s->name, t, off);
+            break;
+        }
+        case ST_ASSIGN: {
+            let lv: *LocalVar = cg_find_local(cg, s->name);
+            if (lv != null) {
+                let vt: *TypeInfo = cg_expr(cg, s->expr);
+                if (cg->has_error) { return; }
+                cg_coerce_to(cg, vt, lv->ty);
+                cg_store_slot(cg, lv->off, lv->ty);
+                return;
+            }
+            let gv: *GlobalVar = cg_find_global(cg, s->name);
+            if (gv != null) {
+                let vt: *TypeInfo = cg_expr(cg, s->expr);
+                if (cg->has_error) { return; }
+                cg_coerce_to(cg, vt, gv->ty);
+                cg_store_global(cg, gv->off, gv->ty);
+                return;
+            }
+            cg_fail(cg, str_concat(cg->arena, "assignment to undefined variable: ", s->name));
+            break;
+        }
+        case ST_IF: {
+            let lelse: int = asm_label(&cg->as_);
+            let lend: int = asm_label(&cg->as_);
+            cg_jump_if_false(cg, s->expr, lelse);
+            cg_stmts(cg, &s->body);
+            asm_jmp(&cg->as_, lend);
+            asm_bind(&cg->as_, lelse);
+            cg_stmts(cg, &s->else_body);
+            asm_bind(&cg->as_, lend);
+            break;
+        }
+        case ST_WHILE: {
+            let top: int = asm_label(&cg->as_);
+            let end: int = asm_label(&cg->as_);
+            asm_bind(&cg->as_, top);
+            cg_jump_if_false(cg, s->expr, end);
+            vec_push(&cg->breaks, end);
+            vec_push(&cg->continues, top);
+            cg_stmts(cg, &s->body);
+            vec_pop(&cg->breaks);
+            vec_pop(&cg->continues);
+            asm_jmp(&cg->as_, top);
+            asm_bind(&cg->as_, end);
+            break;
+        }
+        case ST_DO_WHILE: {
+            let top: int = asm_label(&cg->as_);
+            let cont: int = asm_label(&cg->as_);
+            let end: int = asm_label(&cg->as_);
+            asm_bind(&cg->as_, top);
+            vec_push(&cg->breaks, end);
+            vec_push(&cg->continues, cont);
+            cg_stmts(cg, &s->body);
+            vec_pop(&cg->breaks);
+            vec_pop(&cg->continues);
+            asm_bind(&cg->as_, cont);
+            cg_jump_if_false(cg, s->expr, end);
+            asm_jmp(&cg->as_, top);
+            asm_bind(&cg->as_, end);
+            break;
+        }
+        case ST_FOR: {
+            cg_push_scope(cg);
+            cg_stmt(cg, s->init_stmt);
+            if (!cg->has_error) {
+                let top: int = asm_label(&cg->as_);
+                let upd: int = asm_label(&cg->as_);
+                let end: int = asm_label(&cg->as_);
+                asm_bind(&cg->as_, top);
+                cg_jump_if_false(cg, s->expr, end);
+                vec_push(&cg->breaks, end);
+                vec_push(&cg->continues, upd);
+                cg_stmts(cg, &s->body);
+                vec_pop(&cg->breaks);
+                vec_pop(&cg->continues);
+                asm_bind(&cg->as_, upd);
+                cg_stmt(cg, s->update_stmt);
+                asm_jmp(&cg->as_, top);
+                asm_bind(&cg->as_, end);
+            }
+            cg_pop_scope(cg);
+            break;
+        }
+        case ST_SWITCH: {
+            let st: *TypeInfo = cg_type_of(cg, s->expr);
+            if (cg->has_error) { return; }
+            if (ty_is_float(st)) {
+                cg_fail(cg, "switch on float is not supported");
+                return;
+            }
+            let subj_slot: int = cg_alloc(cg, 8);
+            cg_expr(cg, s->expr);
+            cg_store_slot(cg, subj_slot, st);
+
+            let end: int = asm_label(&cg->as_);
+            var labels: PtrVec = vec_new(s->cases.len);
+            var def_lbl: int = end;
+            for (var i: int = 0; i < s->cases.len; i++) {
+                let l: int = asm_label(&cg->as_);
+                vec_push(&labels, l);
+                let sc: *SwitchCaseNode = cast<*SwitchCaseNode>(vec_get(&s->cases, i));
+                if (sc->value == null) { def_lbl = l; }
+            }
+            for (var i: int = 0; i < s->cases.len; i++) {
+                let sc: *SwitchCaseNode = cast<*SwitchCaseNode>(vec_get(&s->cases, i));
+                if (sc->value == null) { continue; }
+                let vt: *TypeInfo = cg_expr(cg, sc->value);
+                cg_coerce_to(cg, vt, st);
+                asm_mov_rr(&cg->as_, RDX, RAX);
+                cg_load_slot_gpr(cg, subj_slot, st, RAX);
+                asm_cmp_rr(&cg->as_, RAX, RDX);
+                asm_jcc(&cg->as_, CC_E, vec_get(&labels, i));
+            }
+            asm_jmp(&cg->as_, def_lbl);
+            for (var i: int = 0; i < s->cases.len; i++) {
+                let sc: *SwitchCaseNode = cast<*SwitchCaseNode>(vec_get(&s->cases, i));
+                asm_bind(&cg->as_, vec_get(&labels, i));
+                vec_push(&cg->breaks, end);
+                cg_stmts(cg, &sc->body);
+                vec_pop(&cg->breaks);
+            }
+            asm_bind(&cg->as_, end);
+            vec_free(&labels);
+            break;
+        }
+        case ST_RETURN: {
+            let rt: *TypeInfo = cg->cur_ret;
+            let rsz: int = cg_size_of(cg, rt);
+            let by_ref: bool = ty_is_aggregate(rt) && rsz > 8;
+            if (s->expr != null) {
+                let vt: *TypeInfo = cg_expr(cg, s->expr);
+                if (cg->has_error) { return; }
+                if (by_ref) {
+                    asm_mov_rr(&cg->as_, RSI, RAX);
+                    asm_load(&cg->as_, RDI, RBP, -cg->cur_ret_ptr);
+                    asm_mov_imm64(&cg->as_, RCX, rsz);
+                    asm_rep_movsb(&cg->as_);
+                    asm_load(&cg->as_, RAX, RBP, -cg->cur_ret_ptr);
+                } else {
+                    cg_coerce_to(cg, vt, rt);
+                }
+            } else {
+                asm_mov_imm64(&cg->as_, RAX, 0);
+            }
+            asm_leave(&cg->as_);
+            asm_ret(&cg->as_);
+            break;
+        }
+        case ST_BREAK:
+            if (cg->breaks.len == 0) { cg_fail(cg, "break outside of a loop"); return; }
+            asm_jmp(&cg->as_, vec_get(&cg->breaks, cg->breaks.len - 1));
+            break;
+        case ST_CONTINUE:
+            if (cg->continues.len == 0) { cg_fail(cg, "continue outside of a loop"); return; }
+            asm_jmp(&cg->as_, vec_get(&cg->continues, cg->continues.len - 1));
+            break;
+        case ST_EXPR:
+            cg_expr(cg, s->expr);
+            break;
+        case ST_BLOCK:
+            cg_stmts(cg, &s->body);
+            break;
+        case ST_ASM:
+            ia_assemble(cg, s->name);
+            break;
+        default:
+            break;
+    }
+}
+
+func cg_emit_globals(cg: *Codegen, prog: *PtrVec) {
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_LET || s->kind == ST_VAR) {
+            let gv: *GlobalVar = cg_find_global(cg, s->name);
+            let sz: int = cg_size_of(cg, gv->ty);
+            if (ty_is_aggregate(gv->ty) && sz > 8 && s->expr->kind == EX_INT && s->expr->int_val == 0) {
+                continue;
+            }
+            cg_expr(cg, s->expr);
+            if (cg->has_error) { return; }
+            cg_store_global(cg, gv->off, gv->ty);
+        } else if (s->kind != ST_FUNC && s->kind != ST_STRUCT && s->kind != ST_ENUM) {
+            cg_stmt(cg, s);
+            if (cg->has_error) { return; }
+        }
+    }
+}
+
+func cg_emit_entry(cg: *Codegen, prog: *PtrVec) {
+    cg->entry = cg->as_.code.len;
+    asm_push_r(&cg->as_, RBP);
+    asm_mov_rr(&cg->as_, RBP, RSP);
+    let patch: int = asm_sub_rsp_placeholder(&cg->as_);
+
+    cg->frame = 0;
+    cg->max_frame = 0;
+    cg->depth = 0;
+    cg_push_scope(cg);
+
+    if (cg->library) {
+        if (cg->target_linux) {
+            asm_store_rip(&cg->as_, RDI, FIX_DATA, D_ARGC);
+            asm_store_rip(&cg->as_, RSI, FIX_DATA, D_ARGV);
+            cg_emit_globals(cg, prog);
+            if (cg->has_error) { cg_pop_scope(cg); return; }
+            asm_xor_rr(&cg->as_, RAX, RAX);
+        } else {
+            let done: int = asm_label(&cg->as_);
+            asm_cmp_imm32(&cg->as_, RDX, 1);
+            asm_jcc(&cg->as_, CC_NE, done);
+            asm_mov_imm64(&cg->as_, RCX, -11);
+            asm_call_iat(&cg->as_, I_GETSTDHANDLE);
+            asm_store_rip(&cg->as_, RAX, FIX_DATA, D_STDOUT);
+            cg_emit_globals(cg, prog);
+            if (cg->has_error) { cg_pop_scope(cg); return; }
+            asm_bind(&cg->as_, done);
+            asm_mov_imm64(&cg->as_, RAX, 1);
+        }
+    } else {
+        if (!cg->target_linux) {
+            asm_mov_imm64(&cg->as_, RCX, -11);
+            asm_call_iat(&cg->as_, I_GETSTDHANDLE);
+            asm_store_rip(&cg->as_, RAX, FIX_DATA, D_STDOUT);
+        }
+
+        if (cg->target_linux) {
+            asm_load(&cg->as_, RAX, RBP, 8);
+            asm_store_rip(&cg->as_, RAX, FIX_DATA, D_ARGC);
+            asm_lea(&cg->as_, RAX, RBP, 16);
+            asm_store_rip(&cg->as_, RAX, FIX_DATA, D_ARGV);
+        } else {
+            var ia: int = 0;
+            map_get(&cg->rt, "bs_init_args", &ia);
+            asm_call_rel(&cg->as_, ia);
+        }
+
+        cg_emit_globals(cg, prog);
+        if (cg->has_error) { cg_pop_scope(cg); return; }
+
+        var main_lbl: int = 0;
+        map_get(&cg->fn_labels, "main", &main_lbl);
+        asm_call_rel(&cg->as_, main_lbl);
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        if (cg->target_linux) {
+            var ex: int = 0;
+            map_get(&cg->rt, "bs_exit", &ex);
+            asm_call_rel(&cg->as_, ex);
+        } else {
+            asm_call_iat(&cg->as_, I_EXITPROCESS);
+        }
+    }
+    asm_leave(&cg->as_);
+    asm_ret(&cg->as_);
+
+    cg_pop_scope(cg);
+    let fsz: int = ((cg->max_frame + 15) / 16) * 16;
+    asm_patch_u32(&cg->as_, patch, fsz);
+}
+
+func cg_ir_ctx(cg: *Codegen) -> IgCtx {
+    return IgCtx {
+        arena: cg->arena,
+        structs: &cg->structs,
+        fns: &cg->fns,
+        globals: &cg->globals,
+        strings: &cg->strings,
+        fconsts: &cg->fconsts,
+        rdata: &cg->rdata
+    };
+}
+
+func cg_emit_fn_ir(cg: *Codegen, f: *StmtNode, lbl: int) -> bool {
+    var ictx: IgCtx = cg_ir_ctx(cg);
+    var eline: int = 0;
+    var eerr: string = "";
+    let irf: *IrFunc = ig_lower_fn(&ictx, f, &eline, &eerr);
+    if (irf == null) {
+        cg->cur_line = eline;
+        cg_fail(cg, eerr);
+        return true;
+    }
+    opt_optimize(irf);
+    if (cg->dump_ir) {
+        var da: Arena = arena_new();
+        print(ir_func_dump(&da, irf));
+        arena_free(&da);
+    }
+    var alloc: RaAlloc = RaAlloc { locs: vec_new(0), frame: 0, rounds: 0 };
+    if (!ra_allocate(irf, &alloc)) {
+        ra_free(&alloc);
+        return false;
+    }
+    var cerr: string = "";
+    let ok: bool = icg_emit_fn(&cg->as_, irf, &alloc, lbl, &cg->fn_labels, &cg->rt, &ictx, &cerr);
+    ra_free(&alloc);
+    if (!ok) {
+        cg_fail(cg, cerr);
+    }
+    return true;
+}
+
+func cg_emit_fn(cg: *Codegen, f: *StmtNode) {
+    var lbl: int = 0;
+    map_get(&cg->fn_labels, f->name, &lbl);
+    if (cg->use_ir && !ig_has_inline_asm_stmts(&f->body)) {
+        if (cg_emit_fn_ir(cg, f, lbl)) {
+            return;
+        }
+    }
+    asm_bind(&cg->as_, lbl);
+    asm_push_r(&cg->as_, RBP);
+    asm_mov_rr(&cg->as_, RBP, RSP);
+    let patch: int = asm_sub_rsp_placeholder(&cg->as_);
+
+    cg->frame = 0;
+    cg->max_frame = 0;
+    cg->depth = 0;
+    cg->cur_ret = f->ty;
+    cg->cur_ret_ptr = 0;
+    cg->cur_variadic = f->variadic;
+    cg->breaks.len = 0;
+    cg->continues.len = 0;
+    cg_push_scope(cg);
+
+    let rsz: int = cg_size_of(cg, f->ty);
+    let ref_ret: bool = ty_is_aggregate(f->ty) && rsz > 8;
+    var gpr_start: int = 0;
+    if (ref_ret) {
+        gpr_start = 1;
+        let off: int = cg_alloc(cg, 8);
+        cg->cur_ret_ptr = off;
+        asm_store(&cg->as_, RBP, -off, RCX);
+    }
+
+    let regs: int[4] = [RCX, RDX, R8, R9];
+    let xmms: int[4] = [XMM0, XMM1, XMM2, XMM3];
+    if (f->variadic) {
+        for (var k: int = 0; k < 4; k++) {
+            asm_store(&cg->as_, RBP, 16 + k * 8, regs[k]);
+        }
+        for (var i: int = 0; i < f->params.len; i++) {
+            let pname: string = cast<string>(vec_get(&f->params, i));
+            let pty: *TypeInfo = cast<*TypeInfo>(vec_get(&f->param_types, i));
+            let sz: int = cg_size_of(cg, pty);
+            let agg: bool = ty_is_aggregate(pty);
+            let off: int = cg_alloc(cg, sz);
+            let d: int = -off;
+            let src: int = 16 + (gpr_start + i) * 8;
+            let by_ref: bool = agg && sz > 8;
+            if (ty_is_float(pty)) {
+                asm_movsd_xmm_mem(&cg->as_, XMM0, RBP, src);
+                asm_movsd_mem_xmm(&cg->as_, RBP, d, XMM0);
+            } else if (by_ref) {
+                asm_load(&cg->as_, RSI, RBP, src);
+                cg_copy_to_slot(cg, off, sz);
+            } else {
+                asm_load(&cg->as_, RAX, RBP, src);
+                cg_store_reg_slot(cg, d, sz, RAX);
+            }
+            cg_add_local(cg, pname, pty, off);
+        }
+    } else {
+        for (var i: int = 0; i < f->params.len; i++) {
+            let pname: string = cast<string>(vec_get(&f->params, i));
+            let pty: *TypeInfo = cast<*TypeInfo>(vec_get(&f->param_types, i));
+            let sz: int = cg_size_of(cg, pty);
+            let agg: bool = ty_is_aggregate(pty);
+            let off: int = cg_alloc(cg, sz);
+            let d: int = -off;
+            let pos: int = gpr_start + i;
+            let by_ref: bool = agg && sz > 8;
+            if (pos < 4) {
+                if (ty_is_float(pty)) {
+                    asm_movsd_mem_xmm(&cg->as_, RBP, d, xmms[pos]);
+                } else if (by_ref) {
+                    asm_mov_rr(&cg->as_, RSI, regs[pos]);
+                    cg_copy_to_slot(cg, off, sz);
+                } else {
+                    cg_store_reg_slot(cg, d, sz, regs[pos]);
+                }
+            } else {
+                let src: int = 48 + 8 * (pos - 4);
+                if (ty_is_float(pty)) {
+                    asm_movsd_xmm_mem(&cg->as_, XMM0, RBP, src);
+                    asm_movsd_mem_xmm(&cg->as_, RBP, d, XMM0);
+                } else if (by_ref) {
+                    asm_load(&cg->as_, RSI, RBP, src);
+                    cg_copy_to_slot(cg, off, sz);
+                } else {
+                    asm_load(&cg->as_, RAX, RBP, src);
+                    cg_store_reg_slot(cg, d, sz, RAX);
+                }
+            }
+            cg_add_local(cg, pname, pty, off);
+        }
+    }
+
+    cg_stmts(cg, &f->body);
+    asm_leave(&cg->as_);
+    asm_ret(&cg->as_);
+    cg_pop_scope(cg);
+
+    let fsz: int = ((cg->max_frame + 15) / 16) * 16;
+    asm_patch_u32(&cg->as_, patch, fsz);
+}
+
+func cg_compile(cg: *Codegen, prog: *PtrVec) -> bool {
+    if (!cg_collect_structs(cg, prog)) { return false; }
+    if (!cg_collect_fns(cg, prog)) { return false; }
+    if (!cg_collect_globals(cg, prog)) { return false; }
+
+    if (!cg->library && !map_has(&cg->fn_labels, "main")) {
+        cg_fail(cg, "no `main` function found");
+        return false;
+    }
+
+    let null_off: int = cg_intern(cg, "null");
+    if (cg->target_linux) {
+        rt_emit_linux(&cg->as_, &cg->rt, null_off);
+    } else {
+        rt_emit_win(&cg->as_, &cg->rt, null_off);
+    }
+    cg_emit_entry(cg, prog);
+    if (cg->has_error) { return false; }
+
+    for (var i: int = 0; i < cg->fn_order.len; i++) {
+        let fname: string = cast<string>(vec_get(&cg->fn_order, i));
+        var ptr: int = 0;
+        map_get(&cg->fns, fname, &ptr);
+        let f: *StmtNode = cast<*StmtNode>(ptr);
+        cg->cur_line = 0;
+        cg_emit_fn(cg, f);
+        if (cg->has_error) { return false; }
+    }
+    return true;
+}
+
+func cg_collect_exports(cg: *Codegen, out: *PtrVec, include_all_fns: bool) {
+    for (var i: int = 0; i < cg->fn_order.len; i++) {
+        let fname: string = cast<string>(vec_get(&cg->fn_order, i));
+        if (!include_all_fns && (str_eq(fname, "main") || str_starts_with(fname, "__"))) {
+            continue;
+        }
+        var lbl: int = 0;
+        map_get(&cg->fn_labels, fname, &lbl);
+        let off: int = vec_get(&cg->as_.labels, lbl);
+        let sym: *ExportSym = cast<*ExportSym>(arena_alloc(cg->arena, sizeof(ExportSym)));
+        sym->name = fname;
+        sym->is_global = false;
+        sym->off = off;
+        vec_push(out, cast<int>(sym));
+    }
+    for (var i: int = 0; i < cg->global_order.len; i++) {
+        let gname: string = cast<string>(vec_get(&cg->global_order, i));
+        let gv: *GlobalVar = cg_find_global(cg, gname);
+        if (gv != null) {
+            let sym: *ExportSym = cast<*ExportSym>(arena_alloc(cg->arena, sizeof(ExportSym)));
+            sym->name = gname;
+            sym->is_global = true;
+            sym->off = gv->off;
+            vec_push(out, cast<int>(sym));
+        }
+    }
+}
+
+func cg_lower_module(cg: *Codegen, prog: *PtrVec, out_mod: *IrModule) -> bool {
+    let a: *Arena = cg->arena;
+    if (!cg_collect_structs(cg, prog)) { return false; }
+    if (!cg_collect_fns(cg, prog)) { return false; }
+    if (!cg_collect_globals(cg, prog)) { return false; }
+
+    var main_ptr: int = 0;
+    if (!map_get(&cg->fns, "main", &main_ptr)) {
+        cg_fail(cg, "no `main` function found");
+        return false;
+    }
+    if (ig_has_inline_asm_stmts(prog)) {
+        cg_fail(cg, "inline assembly requires the native backend");
+        return false;
+    }
+    if (map_has(&cg->fns, "__blumsc_entry")) {
+        cg_fail(cg, "`__blumsc_entry` is reserved");
+        return false;
+    }
+
+    var ictx: IgCtx = cg_ir_ctx(cg);
+    ig_intern_str(&ictx, "null");
+
+    let entry_fn: *StmtNode = mk_stmt(a, ST_FUNC);
+    entry_fn->name = "__blumsc_entry";
+    entry_fn->ty = ty_prim(a, TY_INT);
+    entry_fn->params = vec_new(0);
+    entry_fn->param_types = vec_new(0);
+    entry_fn->variadic = false;
+    entry_fn->body = vec_new(16);
+
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_LET || s->kind == ST_VAR) {
+            let gv: *GlobalVar = cg_find_global(cg, s->name);
+            let sz: int = cg_size_of(cg, gv->ty);
+            if (cg->has_error) { return false; }
+            if (ty_is_aggregate(gv->ty) && sz > 8 && s->expr->kind == EX_INT && s->expr->int_val == 0) {
+                continue;
+            }
+            let asn: *StmtNode = mk_stmt(a, ST_ASSIGN);
+            asn->name = s->name;
+            asn->expr = s->expr;
+            vec_push(&entry_fn->body, cast<int>(asn));
+        } else if (s->kind != ST_FUNC && s->kind != ST_STRUCT && s->kind != ST_ENUM) {
+            vec_push(&entry_fn->body, cast<int>(s));
+        }
+    }
+
+    let main_fn: *StmtNode = cast<*StmtNode>(main_ptr);
+    let call_main: *ExprNode = mk_expr(a, EX_CALL);
+    call_main->str_val = "main";
+    call_main->list = vec_new(0);
+    if (main_fn->ty->kind == TY_INT || main_fn->ty->kind == TY_UINT) {
+        let ret_s: *StmtNode = mk_stmt(a, ST_RETURN);
+        ret_s->expr = call_main;
+        vec_push(&entry_fn->body, cast<int>(ret_s));
+    } else {
+        let ex_s: *StmtNode = mk_stmt(a, ST_EXPR);
+        ex_s->expr = call_main;
+        vec_push(&entry_fn->body, cast<int>(ex_s));
+        let z: *ExprNode = mk_expr(a, EX_INT);
+        z->int_val = 0;
+        let ret_s: *StmtNode = mk_stmt(a, ST_RETURN);
+        ret_s->expr = z;
+        vec_push(&entry_fn->body, cast<int>(ret_s));
+    }
+
+    var ir_fns: PtrVec = vec_new(cg->fn_order.len + 1);
+    var eline: int = 0;
+    var eerr: string = "";
+    let ir_entry: *IrFunc = ig_lower_fn(&ictx, entry_fn, &eline, &eerr);
+    if (ir_entry == null) {
+        vec_free(&ir_fns);
+        cg->cur_line = eline;
+        cg_fail(cg, eerr);
+        return false;
+    }
+    opt_optimize(ir_entry);
+    vec_push(&ir_fns, cast<int>(ir_entry));
+
+    for (var i: int = 0; i < cg->fn_order.len; i++) {
+        let fname: string = cast<string>(vec_get(&cg->fn_order, i));
+        var ptr: int = 0;
+        map_get(&cg->fns, fname, &ptr);
+        let f: *StmtNode = cast<*StmtNode>(ptr);
+        eline = 0;
+        eerr = "";
+        let irf: *IrFunc = ig_lower_fn(&ictx, f, &eline, &eerr);
+        if (irf == null) {
+            vec_free(&ir_fns);
+            cg->cur_line = eline;
+            cg_fail(cg, eerr);
+            return false;
+        }
+        opt_optimize(irf);
+        vec_push(&ir_fns, cast<int>(irf));
+    }
+
+    out_mod->fns = ir_fns;
+    out_mod->data = cg->data;
+    out_mod->rdata = cg->rdata;
+    return true;
+}

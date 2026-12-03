@@ -1,8 +1,16 @@
 //! BlumScript runtime, written directly in machine code.
 //!
 //! These routines are emitted by the compiler itself; there is no C file, no
-//! libc and no external runtime object.  All output goes through
-//! `WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), ...)`.
+//! libc and no external runtime object.
+//!
+//! Two targets share all of the formatting code and differ only in the I/O
+//! primitives:
+//!
+//! * [`emit`] — Windows: `kernel32.dll` (`WriteFile`, `ReadFile`, `CreateFileA`,
+//!   `HeapAlloc`, `ExitProcess`), arguments in the Microsoft x64 convention.
+//! * [`emit_linux`] — Linux: raw `syscall` (`write`, `read`, `openat`, `close`,
+//!   `lseek`, `mmap`, `exit_group`), same register convention because user code
+//!   is generated once for both targets.
 
 use crate::abi::*;
 use crate::x64::*;
@@ -10,33 +18,13 @@ use std::collections::HashMap;
 
 pub type Labels = HashMap<String, u32>;
 
-/// Emit every runtime helper and return their labels.
-///
-/// `null_off` is the `.rdata` offset of the literal "null".
-pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
-    let mut l = Labels::new();
-    // forward declaration: bs_read_alloc uses bs_malloc, defined later
-    let ma = asm.label();
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
 
-    // ---------------- bs_write(rcx = ptr, rdx = len) ----------------
-    let w = asm.label();
-    l.insert("bs_write".into(), w);
-    asm.bind(w);
-    asm.push_r(RBP);
-    asm.mov_rr(RBP, RSP);
-    asm.sub_rsp(48);
-    asm.mov_rr(R9, RSP); // &written
-    asm.mov_rr(R8, RDX); // nBytes
-    asm.mov_rr(RDX, RCX); // lpBuffer
-    asm.load_rip(RCX, Fixup::Data(D_STDOUT)); // hFile
-    asm.store_imm32(RSP, 32, 0); // lpOverlapped = NULL
-    asm.call_iat(I_WRITEFILE);
-    asm.leave();
-    asm.ret();
-
-    // ---------------- bs_strlen(rcx = ptr) -> rax ----------------
+/// `bs_strlen(rcx = ptr) -> rax`
+fn strlen(asm: &mut Asm) -> u32 {
     let sl = asm.label();
-    l.insert("bs_strlen".into(), sl);
     asm.bind(sl);
     asm.mov_rr(RDX, RCX);
     let loop_l = asm.label();
@@ -50,10 +38,236 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.mov_rr(RAX, RDX);
     asm.sub_rr(RAX, RCX);
     asm.ret();
+    sl
+}
 
-    // ---------------- bs_print_int(rcx) ----------------
+/// `bs_argc() -> rax` — number of command-line arguments, including the
+/// program name.
+fn argc(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    asm.bind(f);
+    asm.load_rip(RAX, Fixup::Data(D_ARGC));
+    asm.ret();
+    f
+}
+
+/// `bs_argv(rcx = index) -> rax` — `argv[index]`, or `null` when the index is
+/// outside `0..argc`.
+fn argv(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    let null = asm.label();
+    asm.bind(f);
+    asm.test_rr(RCX, RCX);
+    asm.jcc(CC_S, null);
+    asm.load_rip(RAX, Fixup::Data(D_ARGC));
+    asm.cmp_rr(RCX, RAX);
+    asm.jcc(CC_GE, null);
+    asm.load_rip(R10, Fixup::Data(D_ARGV));
+    asm.mov_rr(RAX, RCX);
+    asm.shl_imm(RAX, 3);
+    asm.add_rr(RAX, R10);
+    asm.load(RAX, RAX, 0);
+    asm.ret();
+    asm.bind(null);
+    asm.xor_rr(RAX, RAX);
+    asm.ret();
+    f
+}
+
+/// Windows entry helper: split `GetCommandLineA()` into `argc`/`argv`.
+///
+/// The parser follows the usual Windows rules for spaces and double quotes;
+/// backslash escaping is intentionally simple (a backslash is copied as-is),
+/// which is enough for file paths.  Arguments are copied into one heap block
+/// and the pointer array into another, so they stay valid for the whole run.
+fn init_args_win(asm: &mut Asm, ma: u32) -> u32 {
+    let f = asm.label();
+    let scan = asm.label();
+    let scan_done = asm.label();
+    let skip = asm.label();
+    let space = asm.label();
+    let start = asm.label();
+    let chars = asm.label();
+    let quote = asm.label();
+    let not_quote = asm.label();
+    let copy = asm.label();
+    let arg_done = asm.label();
+    let done = asm.label();
+    let conv = asm.label();
+    let conv_done = asm.label();
+
+    asm.bind(f);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.push_r(RBX);
+    asm.push_r(R12);
+    asm.push_r(R13);
+    asm.push_r(R14);
+    asm.push_r(R15);
+    asm.sub_rsp(72); // shadow space + 4 stack arguments + alignment
+
+    // UTF-16 command line, so paths outside the ANSI code page survive.
+    asm.call_iat(I_GETCOMMANDLINEW);
+    asm.mov_rr(R14, RAX);
+
+    // Length in UTF-16 code units.
+    asm.mov_rr(R15, R14);
+    asm.xor_rr(R13, R13);
+    asm.bind(scan);
+    asm.load16zx(RAX, R15, 0);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, scan_done);
+    asm.add_imm32(R15, 2);
+    asm.inc_r(R13);
+    asm.jmp(scan);
+    asm.bind(scan_done);
+
+    // Wide copy buffer: (len + 1) * 2 bytes.
+    asm.mov_rr(RCX, R13);
+    asm.add_imm32(RCX, 1);
+    asm.shl_imm(RCX, 1);
+    asm.call_rel(ma);
+    asm.mov_rr(RDI, RAX);
+
+    // Argument pointer array: (len / 2 + 2) * 8 bytes.
+    asm.mov_rr(RCX, R13);
+    asm.shr_imm(RCX, 1);
+    asm.add_imm32(RCX, 2);
+    asm.shl_imm(RCX, 3);
+    asm.call_rel(ma);
+    asm.mov_rr(RBX, RAX);
+
+    asm.mov_rr(RSI, R14);
+    asm.xor_rr(R12, R12); // argc
+    asm.mov_imm64(R14, 1); // quote toggle
+
+    asm.bind(skip);
+    asm.load16zx(RAX, RSI, 0);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, done);
+    asm.cmp_imm8(RAX, b' ');
+    asm.jcc(CC_E, space);
+    asm.cmp_imm8(RAX, 9);
+    asm.jcc(CC_E, space);
+    asm.jmp(start);
+
+    asm.bind(space);
+    asm.add_imm32(RSI, 2);
+    asm.jmp(skip);
+
+    asm.bind(start);
+    asm.mov_rr(RDX, R12);
+    asm.shl_imm(RDX, 3);
+    asm.add_rr(RDX, RBX);
+    asm.store(RDX, 0, RDI); // argv[argc] = dst
+    asm.inc_r(R12);
+    asm.xor_rr(R13, R13); // not inside quotes
+
+    asm.bind(chars);
+    asm.load16zx(RAX, RSI, 0);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, done);
+    asm.cmp_imm8(RAX, b'"');
+    asm.jcc(CC_E, quote);
+    asm.jmp(not_quote);
+
+    asm.bind(quote);
+    asm.xor_rr(R13, R14); // toggle inside/outside quotes
+    asm.add_imm32(RSI, 2);
+    asm.jmp(chars);
+
+    asm.bind(not_quote);
+    asm.test_rr(R13, R13);
+    asm.jcc(CC_NE, copy);
+    asm.cmp_imm8(RAX, b' ');
+    asm.jcc(CC_E, arg_done);
+    asm.cmp_imm8(RAX, 9);
+    asm.jcc(CC_E, arg_done);
+
+    asm.bind(copy);
+    asm.store16(RDI, 0, RAX);
+    asm.add_imm32(RDI, 2);
+    asm.add_imm32(RSI, 2);
+    asm.jmp(chars);
+
+    asm.bind(arg_done);
+    asm.xor_rr(RAX, RAX);
+    asm.store16(RDI, 0, RAX);
+    asm.add_imm32(RDI, 2);
+    asm.jmp(skip);
+
+    asm.bind(done);
+    // Terminate the last argument and the pointer array.
+    asm.xor_rr(RAX, RAX);
+    asm.store16(RDI, 0, RAX);
+    asm.mov_rr(RDX, R12);
+    asm.shl_imm(RDX, 3);
+    asm.add_rr(RDX, RBX);
+    asm.store(RDX, 0, RAX);
+
+    // Convert every UTF-16 argument to UTF-8.  `WideCharToMultiByte` takes
+    // eight arguments: four in registers and four on the stack.
+    asm.xor_rr(R13, R13);
+    asm.bind(conv);
+    asm.cmp_rr(R13, R12);
+    asm.jcc(CC_GE, conv_done);
+    asm.mov_rr(RAX, R13);
+    asm.shl_imm(RAX, 3);
+    asm.add_rr(RAX, RBX);
+    asm.load(R15, RAX, 0); // wide string
+
+    asm.mov_imm64(RCX, 65001); // CP_UTF8
+    asm.xor_rr(RDX, RDX); // dwFlags
+    asm.mov_rr(R8, R15);
+    asm.mov_imm64(R9, -1); // -1 = NUL-terminated
+    asm.xor_rr(RAX, RAX);
+    asm.store(RSP, 32, RAX); // lpMultiByteStr = NULL (measure)
+    asm.store_imm32(RSP, 40, 0); // cbMultiByte
+    asm.store(RSP, 48, RAX); // lpDefaultChar
+    asm.store(RSP, 56, RAX); // lpUsedDefaultChar
+    asm.call_iat(I_WIDECHARTOMULTIBYTE);
+    asm.mov_rr(R14, RAX); // required byte count
+
+    asm.mov_rr(RCX, R14);
+    asm.call_rel(ma);
+    asm.mov_rr(RDI, RAX);
+
+    asm.mov_imm64(RCX, 65001);
+    asm.xor_rr(RDX, RDX);
+    asm.mov_rr(R8, R15);
+    asm.mov_imm64(R9, -1);
+    asm.store(RSP, 32, RDI);
+    asm.store(RSP, 40, R14);
+    asm.xor_rr(RAX, RAX);
+    asm.store(RSP, 48, RAX);
+    asm.store(RSP, 56, RAX);
+    asm.call_iat(I_WIDECHARTOMULTIBYTE);
+
+    asm.mov_rr(RAX, R13);
+    asm.shl_imm(RAX, 3);
+    asm.add_rr(RAX, RBX);
+    asm.store(RAX, 0, RDI); // argv[i] = UTF-8 copy
+    asm.inc_r(R13);
+    asm.jmp(conv);
+
+    asm.bind(conv_done);
+    asm.store_rip(R12, Fixup::Data(D_ARGC));
+    asm.store_rip(RBX, Fixup::Data(D_ARGV));
+
+    asm.add_rsp(72);
+    asm.pop_r(R15);
+    asm.pop_r(R14);
+    asm.pop_r(R13);
+    asm.pop_r(R12);
+    asm.pop_r(RBX);
+    asm.leave();
+    asm.ret();
+    f
+}
+
+/// `bs_print_int(rcx)` — signed decimal.
+fn print_int(asm: &mut Asm, w: u32) -> u32 {
     let pi = asm.label();
-    l.insert("bs_print_int".into(), pi);
     asm.bind(pi);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -90,10 +304,12 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.call_rel(w);
     asm.leave();
     asm.ret();
+    pi
+}
 
-    // ---------------- bs_print_uint(rcx) ----------------
+/// `bs_print_uint(rcx)` — unsigned decimal.
+fn print_uint(asm: &mut Asm, w: u32) -> u32 {
     let pu = asm.label();
-    l.insert("bs_print_uint".into(), pu);
     asm.bind(pu);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -117,10 +333,12 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.call_rel(w);
     asm.leave();
     asm.ret();
+    pu
+}
 
-    // ---------------- bs_print_hex(rcx) ----------------
+/// `bs_print_hex(rcx)` — `0x...` lowercase.
+fn print_hex(asm: &mut Asm, w: u32) -> u32 {
     let ph = asm.label();
-    l.insert("bs_print_hex".into(), ph);
     asm.bind(ph);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -156,10 +374,12 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.call_rel(w);
     asm.leave();
     asm.ret();
+    ph
+}
 
-    // ---------------- bs_print_str(rcx = ptr) ----------------
+/// `bs_print_str(rcx = ptr)` — `null` for a null pointer.
+fn print_str(asm: &mut Asm, w: u32, sl: u32, null_off: u32) -> u32 {
     let ps = asm.label();
-    l.insert("bs_print_str".into(), ps);
     asm.bind(ps);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -176,73 +396,139 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.call_rel(w);
     asm.leave();
     asm.ret();
+    ps
+}
 
-    // ---------------- bs_read(rcx = buf, rdx = maxlen) -> rax ----------------
-    // Reads one line from stdin byte-by-byte, stops at LF/EOF, drops CR,
-    // NUL-terminates the buffer and returns the length.
-    let rd = asm.label();
-    l.insert("bs_read".into(), rd);
-    asm.bind(rd);
+/// `bs_print_float(xmm0 = double)` — sign, integer part, `.`, six digits.
+fn print_float(asm: &mut Asm, w: u32, pi: u32) -> u32 {
+    let pf = asm.label();
+    asm.bind(pf);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
     asm.sub_rsp(96);
-    asm.store(RBP, -8, RCX); // buf
-    asm.store(RBP, -16, RDX); // maxlen
-    asm.mov_imm64(RAX, 0);
-    asm.store(RBP, -24, RAX); // len = 0
-    asm.mov_imm64(RCX, -10); // STD_INPUT_HANDLE
-    asm.call_iat(I_GETSTDHANDLE);
-    asm.store(RBP, -32, RAX); // h
+    asm.movsd_mem_xmm(RBP, -8, XMM0);
 
-    let rloop = asm.label();
-    let rdrop = asm.label();
-    let rdone = asm.label();
-    asm.bind(rloop);
-    asm.load(R10, RBP, -24); // len
-    asm.load(R11, RBP, -16); // maxlen
-    asm.dec_r(R11);
-    asm.cmp_rr(R10, R11);
-    asm.jcc(CC_BE, rdrop); // len <= maxlen-1 -> continue reading
-    asm.jmp(rdone);
+    let f_nan = asm.label();
+    let f_inf = asm.label();
+    asm.movq_r64_xmm(RAX, XMM0);
+    asm.mov_imm64(RCX, 0x7FFF_FFFF_FFFF_FFFFu64 as i64);
+    asm.and_rr(RAX, RCX);
+    asm.mov_imm64(RDX, 0x7FF0_0000_0000_0000u64 as i64);
+    asm.cmp_rr(RAX, RDX);
+    asm.jcc(CC_A, f_nan);
+    asm.jcc(CC_E, f_inf);
 
-    asm.bind(rdrop);
-    // ReadFile(h, &byte, 1, &nread, NULL)
-    asm.load(RCX, RBP, -32);
-    asm.lea(RDX, RBP, -48);
-    asm.mov_imm64(R8, 1);
-    asm.lea(R9, RBP, -56);
-    asm.store_imm32(RSP, 32, 0);
-    asm.store_imm32(RBP, -56, 0);
-    asm.call_iat(I_READFILE);
-    asm.load(R10, RBP, -56);
-    asm.test_rr(R10, R10);
-    asm.jcc(CC_E, rdone); // EOF
+    let f_pos = asm.label();
+    asm.movq_r64_xmm(RAX, XMM0);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NS, f_pos);
+    asm.mov_imm64(RCX, b'-' as i64);
+    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
+    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
+    asm.mov_imm64(RDX, 1);
+    asm.call_rel(w);
+    asm.movsd_xmm_mem(XMM0, RBP, -8);
+    asm.movq_r64_xmm(RAX, XMM0);
+    asm.shl_imm(RAX, 1);
+    asm.shr_imm(RAX, 1);
+    asm.movq_xmm_r64(XMM0, RAX);
+    asm.movsd_mem_xmm(RBP, -8, XMM0);
 
-    asm.load8zx(RCX, RBP, -48);
-    asm.cmp_imm8(RCX, b'\r');
-    asm.jcc(CC_E, rloop); // ignore CR
-    asm.cmp_imm8(RCX, b'\n');
-    asm.jcc(CC_E, rdone); // LF ends the line
-
-    asm.load(R10, RBP, -8); // buf
-    asm.load(RAX, RBP, -24); // len
-    asm.add_rr(R10, RAX);
-    asm.store8(R10, 0, RCX);
-    asm.inc_r(RAX);
+    asm.bind(f_pos);
+    asm.cvttsd2si(RAX, XMM0);
+    asm.store(RBP, -16, RAX);
+    asm.cvtsi2sd(XMM1, RAX);
+    asm.subsd(XMM0, XMM1);
+    asm.mov_imm64(RAX, 1_000_000);
+    asm.cvtsi2sd(XMM2, RAX);
+    asm.mulsd(XMM0, XMM2);
+    asm.cvttsd2si(RAX, XMM0);
     asm.store(RBP, -24, RAX);
-    asm.jmp(rloop);
 
-    asm.bind(rdone);
-    asm.load(R10, RBP, -8);
-    asm.load(RAX, RBP, -24);
-    asm.add_rr(R10, RAX);
-    asm.xor_rr(RCX, RCX);
-    asm.store8(R10, 0, RCX);
+    asm.load(RCX, RBP, -16);
+    asm.call_rel(pi);
+
+    asm.mov_imm64(RCX, b'.' as i64);
+    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
+    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
+    asm.mov_imm64(RDX, 1);
+    asm.call_rel(w);
+
+    asm.mov_imm64(RAX, 100_000);
+    asm.store(RBP, -32, RAX);
+    asm.mov_imm64(RAX, 6);
+    asm.store(RBP, -40, RAX);
+
+    let d_loop = asm.label();
+    asm.bind(d_loop);
+    asm.load(R8, RBP, -24);
+    asm.load(R9, RBP, -32);
+    asm.mov_rr(RAX, R8);
+    asm.mov_imm64(RDX, 0);
+    asm.div_r(R9);
+    asm.store(RBP, -24, RDX);
+    asm.add_imm32(RAX, b'0' as i32);
+    asm.store_rip8(RAX, Fixup::Data(D_CHARBUF));
+    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
+    asm.mov_imm64(RDX, 1);
+    asm.call_rel(w);
+    asm.load(RAX, RBP, -32);
+    asm.mov_imm64(RCX, 10);
+    asm.mov_imm64(RDX, 0);
+    asm.div_r(RCX);
+    asm.store(RBP, -32, RAX);
+    asm.load(RAX, RBP, -40);
+    asm.dec_r(RAX);
+    asm.store(RBP, -40, RAX);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NE, d_loop);
     asm.leave();
     asm.ret();
-    // ---------------- bs_read_alloc() -> rax (heap string) ----------------
+
+    let nan_pos = asm.label();
+    asm.bind(f_nan);
+    asm.movq_r64_xmm(RAX, XMM0);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NS, nan_pos);
+    asm.mov_imm64(RCX, b'-' as i64);
+    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
+    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
+    asm.mov_imm64(RDX, 1);
+    asm.call_rel(w);
+    asm.movsd_xmm_mem(XMM0, RBP, -8);
+    asm.bind(nan_pos);
+    asm.mov_imm64(RAX, (b'n' as i64) | ((b'a' as i64) << 8) | ((b'n' as i64) << 16));
+    asm.store(RBP, -48, RAX);
+    asm.lea(RCX, RBP, -48);
+    asm.mov_imm64(RDX, 3);
+    asm.call_rel(w);
+    asm.leave();
+    asm.ret();
+
+    let inf_pos = asm.label();
+    asm.bind(f_inf);
+    asm.movq_r64_xmm(RAX, XMM0);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NS, inf_pos);
+    asm.mov_imm64(RCX, b'-' as i64);
+    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
+    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
+    asm.mov_imm64(RDX, 1);
+    asm.call_rel(w);
+    asm.bind(inf_pos);
+    asm.mov_imm64(RAX, (b'i' as i64) | ((b'n' as i64) << 8) | ((b'f' as i64) << 16));
+    asm.store(RBP, -48, RAX);
+    asm.lea(RCX, RBP, -48);
+    asm.mov_imm64(RDX, 3);
+    asm.call_rel(w);
+    asm.leave();
+    asm.ret();
+    pf
+}
+
+/// `bs_read_alloc() -> rax` — heap string.
+fn read_alloc(asm: &mut Asm, rd: u32, ma: u32) -> u32 {
     let rda = asm.label();
-    l.insert("bs_read_alloc".into(), rda);
     asm.bind(rda);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -250,14 +536,14 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.lea_rip(RCX, Fixup::Data(D_INBUF));
     asm.mov_imm64(RDX, (INBUF_LEN - 1) as i64);
     asm.call_rel(rd);
-    asm.store(RBP, -8, RAX); // len
+    asm.store(RBP, -8, RAX);
     asm.mov_rr(RCX, RAX);
     asm.inc_r(RCX);
-    asm.call_rel(ma); // -> rax = buffer
+    asm.call_rel(ma);
     asm.store(RBP, -16, RAX);
-    asm.lea_rip(R8, Fixup::Data(D_INBUF)); // src
-    asm.mov_rr(R9, RAX); // dst
-    asm.load(RCX, RBP, -8); // count
+    asm.lea_rip(R8, Fixup::Data(D_INBUF));
+    asm.mov_rr(R9, RAX);
+    asm.load(RCX, RBP, -8);
     let cpy = asm.label();
     let cpy_done = asm.label();
     asm.bind(cpy);
@@ -275,10 +561,12 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.load(RAX, RBP, -16);
     asm.leave();
     asm.ret();
+    rda
+}
 
-    // ---------------- bs_read_int() -> rax ----------------
+/// `bs_read_int() -> rax`
+fn read_int(asm: &mut Asm, rd: u32) -> u32 {
     let ri = asm.label();
-    l.insert("bs_read_int".into(), ri);
     asm.bind(ri);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -286,9 +574,9 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.lea(RCX, RBP, -48);
     asm.mov_imm64(RDX, 31);
     asm.call_rel(rd);
-    asm.lea(R8, RBP, -48); // cursor
-    asm.xor_rr(RAX, RAX); // accumulator
-    asm.xor_rr(R9, R9); // sign flag
+    asm.lea(R8, RBP, -48);
+    asm.xor_rr(RAX, RAX);
+    asm.xor_rr(R9, R9);
 
     let skip = asm.label();
     let skip_adv = asm.label();
@@ -340,11 +628,96 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.bind(i_done);
     asm.leave();
     asm.ret();
+    ri
+}
 
-    // ---------------- bs_open(rcx = path, rdx = mode) -> rax ----------------
-    // mode: 0 = read, 1 = write (truncate/create), 2 = read+write (open/create)
+// ---------------------------------------------------------------------------
+// Windows backend
+// ---------------------------------------------------------------------------
+
+/// `bs_write(rcx = ptr, rdx = len)` — stdout via `WriteFile`.
+fn write_win(asm: &mut Asm) -> u32 {
+    let w = asm.label();
+    asm.bind(w);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(48);
+    asm.mov_rr(R9, RSP);
+    asm.mov_rr(R8, RDX);
+    asm.mov_rr(RDX, RCX);
+    asm.load_rip(RCX, Fixup::Data(D_STDOUT));
+    asm.store_imm32(RSP, 32, 0);
+    asm.call_iat(I_WRITEFILE);
+    asm.leave();
+    asm.ret();
+    w
+}
+
+/// `bs_read(rcx = buf, rdx = maxlen) -> rax` — one line from stdin.
+fn read_win(asm: &mut Asm) -> u32 {
+    let rd = asm.label();
+    asm.bind(rd);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(96);
+    asm.store(RBP, -8, RCX);
+    asm.store(RBP, -16, RDX);
+    asm.mov_imm64(RAX, 0);
+    asm.store(RBP, -24, RAX);
+    asm.mov_imm64(RCX, -10);
+    asm.call_iat(I_GETSTDHANDLE);
+    asm.store(RBP, -32, RAX);
+
+    let rloop = asm.label();
+    let rdrop = asm.label();
+    let rdone = asm.label();
+    asm.bind(rloop);
+    asm.load(R10, RBP, -24);
+    asm.load(R11, RBP, -16);
+    asm.dec_r(R11);
+    asm.cmp_rr(R10, R11);
+    asm.jcc(CC_BE, rdrop);
+    asm.jmp(rdone);
+
+    asm.bind(rdrop);
+    asm.load(RCX, RBP, -32);
+    asm.lea(RDX, RBP, -48);
+    asm.mov_imm64(R8, 1);
+    asm.lea(R9, RBP, -56);
+    asm.store_imm32(RSP, 32, 0);
+    asm.store_imm32(RBP, -56, 0);
+    asm.call_iat(I_READFILE);
+    asm.load(R10, RBP, -56);
+    asm.test_rr(R10, R10);
+    asm.jcc(CC_E, rdone);
+
+    asm.load8zx(RCX, RBP, -48);
+    asm.cmp_imm8(RCX, b'\r');
+    asm.jcc(CC_E, rloop);
+    asm.cmp_imm8(RCX, b'\n');
+    asm.jcc(CC_E, rdone);
+
+    asm.load(R10, RBP, -8);
+    asm.load(RAX, RBP, -24);
+    asm.add_rr(R10, RAX);
+    asm.store8(R10, 0, RCX);
+    asm.inc_r(RAX);
+    asm.store(RBP, -24, RAX);
+    asm.jmp(rloop);
+
+    asm.bind(rdone);
+    asm.load(R10, RBP, -8);
+    asm.load(RAX, RBP, -24);
+    asm.add_rr(R10, RAX);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(R10, 0, RCX);
+    asm.leave();
+    asm.ret();
+    rd
+}
+
+fn open_win(asm: &mut Asm) -> u32 {
     let op = asm.label();
-    l.insert("bs_open".into(), op);
     asm.bind(op);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -354,32 +727,32 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     let op_go = asm.label();
     asm.cmp_imm32(RDX, 0);
     asm.jcc(CC_NE, m_write);
-    // mode 0 (read): fallthrough
-    asm.mov_imm64(RDX, 0x8000_0000i64); // GENERIC_READ
-    asm.mov_imm64(R10, 3); // OPEN_EXISTING
+    asm.mov_imm64(RDX, 0x8000_0000i64);
+    asm.mov_imm64(R10, 3);
     asm.jmp(op_go);
     asm.bind(m_write);
     asm.cmp_imm32(RDX, 1);
     asm.jcc(CC_NE, m_rw);
-    asm.mov_imm64(RDX, 0x4000_0000i64); // GENERIC_WRITE
-    asm.mov_imm64(R10, 2); // CREATE_ALWAYS
+    asm.mov_imm64(RDX, 0x4000_0000i64);
+    asm.mov_imm64(R10, 2);
     asm.jmp(op_go);
     asm.bind(m_rw);
-    asm.mov_imm64(RDX, 0xC000_0000i64); // GENERIC_READ|GENERIC_WRITE
-    asm.mov_imm64(R10, 4); // OPEN_ALWAYS
+    asm.mov_imm64(RDX, 0xC000_0000i64);
+    asm.mov_imm64(R10, 4);
     asm.bind(op_go);
-    asm.xor_rr(R8, R8); // dwShareMode = 0
-    asm.xor_rr(R9, R9); // lpSecurityAttributes = NULL
-    asm.store(RSP, 32, R10); // dwCreationDisposition
-    asm.store_imm32(RSP, 40, 0x80); // FILE_ATTRIBUTE_NORMAL
-    asm.store_imm32(RSP, 48, 0); // hTemplateFile = NULL
+    asm.xor_rr(R8, R8);
+    asm.xor_rr(R9, R9);
+    asm.store(RSP, 32, R10);
+    asm.store_imm32(RSP, 40, 0x80);
+    asm.store_imm32(RSP, 48, 0);
     asm.call_iat(I_CREATEFILEA);
     asm.leave();
     asm.ret();
+    op
+}
 
-    // ---------------- bs_file_read(rcx = h, rdx = buf, r8 = len) -> rax ----
+fn file_read_win(asm: &mut Asm) -> u32 {
     let frd = asm.label();
-    l.insert("bs_file_read".into(), frd);
     asm.bind(frd);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -390,10 +763,11 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.load(RAX, RBP, -32);
     asm.leave();
     asm.ret();
+    frd
+}
 
-    // ---------------- bs_file_write(rcx = h, rdx = buf, r8 = len) -> rax ---
+fn file_write_win(asm: &mut Asm) -> u32 {
     let fwr = asm.label();
-    l.insert("bs_file_write".into(), fwr);
     asm.bind(fwr);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -404,19 +778,21 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.load(RAX, RBP, -32);
     asm.leave();
     asm.ret();
+    fwr
+}
 
-    // ---------------- bs_close(rcx = h) ----------------
+fn close_win(asm: &mut Asm) -> u32 {
     let cl = asm.label();
-    l.insert("bs_close".into(), cl);
     asm.bind(cl);
     asm.sub_rsp(40);
     asm.call_iat(I_CLOSEHANDLE);
     asm.add_rsp(40);
     asm.ret();
+    cl
+}
 
-    // ---------------- bs_file_size(rcx = h) -> rax ----------------
+fn file_size_win(asm: &mut Asm) -> u32 {
     let fsz = asm.label();
-    l.insert("bs_file_size".into(), fsz);
     asm.bind(fsz);
     asm.push_r(RBP);
     asm.mov_rr(RBP, RSP);
@@ -426,145 +802,10 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.load(RAX, RBP, -16);
     asm.leave();
     asm.ret();
+    fsz
+}
 
-    // ---------------- bs_print_float(xmm0 = double) ----------------
-    // Prints sign, integer part, '.' and six fractional digits.
-    let pf = asm.label();
-    l.insert("bs_print_float".into(), pf);
-    asm.bind(pf);
-    asm.push_r(RBP);
-    asm.mov_rr(RBP, RSP);
-    asm.sub_rsp(96);
-    asm.movsd_mem_xmm(RBP, -8, XMM0);
-
-    // NaN / +-Inf are handled by dedicated blocks appended at the end.
-    let f_nan = asm.label();
-    let f_inf = asm.label();
-    asm.movq_r64_xmm(RAX, XMM0);
-    asm.mov_imm64(RCX, 0x7FFF_FFFF_FFFF_FFFFu64 as i64);
-    asm.and_rr(RAX, RCX);
-    asm.mov_imm64(RDX, 0x7FF0_0000_0000_0000u64 as i64);
-    asm.cmp_rr(RAX, RDX);
-    asm.jcc(CC_A, f_nan);
-    asm.jcc(CC_E, f_inf);
-
-    let f_pos = asm.label();
-    asm.movq_r64_xmm(RAX, XMM0);
-    asm.test_rr(RAX, RAX);
-    asm.jcc(CC_NS, f_pos);
-    // '-' to the char buffer
-    asm.mov_imm64(RCX, b'-' as i64);
-    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
-    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
-    asm.mov_imm64(RDX, 1);
-    asm.call_rel(w);
-    // WriteFile may clobber XMM0 (volatile), so reload the value
-    asm.movsd_xmm_mem(XMM0, RBP, -8);
-    // absolute value: clear the sign bit
-    asm.movq_r64_xmm(RAX, XMM0);
-    asm.shl_imm(RAX, 1);
-    asm.shr_imm(RAX, 1);
-    asm.movq_xmm_r64(XMM0, RAX);
-    asm.movsd_mem_xmm(RBP, -8, XMM0);
-
-    asm.bind(f_pos);
-    asm.cvttsd2si(RAX, XMM0);
-    asm.store(RBP, -16, RAX); // integer part
-    asm.cvtsi2sd(XMM1, RAX);
-    asm.subsd(XMM0, XMM1); // fractional part 0..1
-    asm.mov_imm64(RAX, 1_000_000);
-    asm.cvtsi2sd(XMM2, RAX);
-    asm.mulsd(XMM0, XMM2);
-    asm.cvttsd2si(RAX, XMM0);
-    asm.store(RBP, -24, RAX); // fractional digits, 0..999999
-
-    asm.load(RCX, RBP, -16);
-    asm.call_rel(pi);
-
-    // '.' between integer and fractional parts
-    asm.mov_imm64(RCX, b'.' as i64);
-    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
-    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
-    asm.mov_imm64(RDX, 1);
-    asm.call_rel(w);
-
-    // six digits, leading zeros preserved
-    asm.mov_imm64(RAX, 100_000);
-    asm.store(RBP, -32, RAX); // divisor
-    asm.mov_imm64(RAX, 6);
-    asm.store(RBP, -40, RAX); // counter
-
-    let d_loop = asm.label();
-    asm.bind(d_loop);
-    asm.load(R8, RBP, -24); // remaining fraction
-    asm.load(R9, RBP, -32); // divisor
-    asm.mov_rr(RAX, R8);
-    asm.mov_imm64(RDX, 0);
-    asm.div_r(R9);
-    asm.store(RBP, -24, RDX); // remainder
-    asm.add_imm32(RAX, b'0' as i32);
-    asm.store_rip8(RAX, Fixup::Data(D_CHARBUF));
-
-    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
-    asm.mov_imm64(RDX, 1);
-    asm.call_rel(w);
-
-    // divisor /= 10
-    asm.load(RAX, RBP, -32);
-    asm.mov_imm64(RCX, 10);
-    asm.mov_imm64(RDX, 0);
-    asm.div_r(RCX);
-    asm.store(RBP, -32, RAX);
-    asm.load(RAX, RBP, -40);
-    asm.dec_r(RAX);
-    asm.store(RBP, -40, RAX);
-    asm.test_rr(RAX, RAX);
-    asm.jcc(CC_NE, d_loop);
-    asm.leave();
-    asm.ret();
-
-    // ---- NaN and +-Inf blocks ----
-    let nan_pos = asm.label();
-    asm.bind(f_nan);
-    asm.movq_r64_xmm(RAX, XMM0);
-    asm.test_rr(RAX, RAX);
-    asm.jcc(CC_NS, nan_pos);
-    asm.mov_imm64(RCX, b'-' as i64);
-    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
-    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
-    asm.mov_imm64(RDX, 1);
-    asm.call_rel(w);
-    asm.movsd_xmm_mem(XMM0, RBP, -8);
-    asm.bind(nan_pos);
-    asm.mov_imm64(RAX, (b'n' as i64) | ((b'a' as i64) << 8) | ((b'n' as i64) << 16));
-    asm.store(RBP, -48, RAX);
-    asm.lea(RCX, RBP, -48);
-    asm.mov_imm64(RDX, 3);
-    asm.call_rel(w);
-    asm.leave();
-    asm.ret();
-
-    let inf_pos = asm.label();
-    asm.bind(f_inf);
-    asm.movq_r64_xmm(RAX, XMM0);
-    asm.test_rr(RAX, RAX);
-    asm.jcc(CC_NS, inf_pos);
-    asm.mov_imm64(RCX, b'-' as i64);
-    asm.store_rip8(RCX, Fixup::Data(D_CHARBUF));
-    asm.lea_rip(RCX, Fixup::Data(D_CHARBUF));
-    asm.mov_imm64(RDX, 1);
-    asm.call_rel(w);
-    asm.bind(inf_pos);
-    asm.mov_imm64(RAX, (b'i' as i64) | ((b'n' as i64) << 8) | ((b'f' as i64) << 16));
-    asm.store(RBP, -48, RAX);
-    asm.lea(RCX, RBP, -48);
-    asm.mov_imm64(RDX, 3);
-    asm.call_rel(w);
-    asm.leave();
-    asm.ret();
-
-    // ---------------- bs_malloc(rcx = size) -> rax ----------------
-    l.insert("bs_malloc".into(), ma);
+fn malloc_win(asm: &mut Asm, ma: u32) -> u32 {
     asm.bind(ma);
     asm.sub_rsp(40);
     asm.store(RSP, 32, RCX);
@@ -575,10 +816,11 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.call_iat(I_HEAPALLOC);
     asm.add_rsp(40);
     asm.ret();
+    ma
+}
 
-    // ---------------- bs_free(rcx = ptr) ----------------
+fn free_win(asm: &mut Asm) -> u32 {
     let fr = asm.label();
-    l.insert("bs_free".into(), fr);
     asm.bind(fr);
     asm.sub_rsp(40);
     asm.store(RSP, 32, RCX);
@@ -589,6 +831,487 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     asm.call_iat(I_HEAPFREE);
     asm.add_rsp(40);
     asm.ret();
+    fr
+}
+
+/// `bs_memcpy(rcx = dst, rdx = src, r8 = n) -> rax = dst`
+fn memcpy(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    asm.bind(f);
+    asm.mov_rr(RAX, RCX);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.mov_rr(RDI, RCX);
+    asm.mov_rr(RSI, RDX);
+    asm.mov_rr(RCX, R8);
+    asm.rep_movsb();
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    f
+}
+
+/// `bs_memset(rcx = dst, rdx = byte, r8 = n) -> rax = dst`
+fn memset(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    asm.bind(f);
+    asm.mov_rr(R9, RCX);
+    asm.push_r(RDI);
+    asm.mov_rr(RDI, RCX);
+    asm.mov_rr(RCX, R8);
+    asm.mov_rr(RAX, RDX);
+    asm.rep_stosb();
+    asm.pop_r(RDI);
+    asm.mov_rr(RAX, R9);
+    asm.ret();
+    f
+}
+
+/// `bs_memcmp(rcx = a, rdx = b, r8 = n) -> rax`
+fn memcmp(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    let lp = asm.label();
+    let diff = asm.label();
+    let eq = asm.label();
+    asm.bind(f);
+    asm.test_rr(R8, R8);
+    asm.jcc(CC_E, eq);
+    asm.bind(lp);
+    asm.load8zx(RAX, RCX, 0);
+    asm.load8zx(R10, RDX, 0);
+    asm.cmp_rr(RAX, R10);
+    asm.jcc(CC_NE, diff);
+    asm.inc_r(RCX);
+    asm.inc_r(RDX);
+    asm.dec_r(R8);
+    asm.jcc(CC_NE, lp);
+    asm.bind(eq);
+    asm.xor_rr(RAX, RAX);
+    asm.ret();
+    asm.bind(diff);
+    asm.sub_rr(RAX, R10);
+    asm.ret();
+    f
+}
+
+/// `bs_strcmp(rcx = a, rdx = b) -> rax`
+fn strcmp(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    let lp = asm.label();
+    let diff = asm.label();
+    let eq = asm.label();
+    asm.bind(f);
+    asm.bind(lp);
+    asm.load8zx(RAX, RCX, 0);
+    asm.load8zx(R10, RDX, 0);
+    asm.cmp_rr(RAX, R10);
+    asm.jcc(CC_NE, diff);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, eq);
+    asm.inc_r(RCX);
+    asm.inc_r(RDX);
+    asm.jmp(lp);
+    asm.bind(eq);
+    asm.xor_rr(RAX, RAX);
+    asm.ret();
+    asm.bind(diff);
+    asm.sub_rr(RAX, R10);
+    asm.ret();
+    f
+}
+
+/// `bs_strcpy(rcx = dst, rdx = src) -> rax = dst`
+fn strcpy(asm: &mut Asm) -> u32 {
+    let f = asm.label();
+    let lp = asm.label();
+    asm.bind(f);
+    asm.mov_rr(RAX, RCX);
+    asm.bind(lp);
+    asm.load8zx(R10, RDX, 0);
+    asm.store8(RCX, 0, R10);
+    asm.inc_r(RCX);
+    asm.inc_r(RDX);
+    asm.test_rr(R10, R10);
+    asm.jcc(CC_NE, lp);
+    asm.ret();
+    f
+}
+
+/// Emit every Windows runtime helper and return their labels.
+pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
+    let mut l = Labels::new();
+    // forward declaration: bs_read_alloc uses bs_malloc, defined later
+    let ma = asm.label();
+
+    let w = write_win(asm);
+    l.insert("bs_write".into(), w);
+    let sl = strlen(asm);
+    l.insert("bs_strlen".into(), sl);
+    let mc = memcpy(asm);
+    l.insert("bs_memcpy".into(), mc);
+    let ms = memset(asm);
+    l.insert("bs_memset".into(), ms);
+    let mm = memcmp(asm);
+    l.insert("bs_memcmp".into(), mm);
+    let sc = strcmp(asm);
+    l.insert("bs_strcmp".into(), sc);
+    let sy = strcpy(asm);
+    l.insert("bs_strcpy".into(), sy);
+    let ac = argc(asm);
+    l.insert("bs_argc".into(), ac);
+    let av = argv(asm);
+    l.insert("bs_argv".into(), av);
+    let ia = init_args_win(asm, ma);
+    l.insert("bs_init_args".into(), ia);
+    let pi = print_int(asm, w);
+    l.insert("bs_print_int".into(), pi);
+    let pu = print_uint(asm, w);
+    l.insert("bs_print_uint".into(), pu);
+    let ph = print_hex(asm, w);
+    l.insert("bs_print_hex".into(), ph);
+    let ps = print_str(asm, w, sl, null_off);
+    l.insert("bs_print_str".into(), ps);
+    let rd = read_win(asm);
+    l.insert("bs_read".into(), rd);
+    let rda = read_alloc(asm, rd, ma);
+    l.insert("bs_read_alloc".into(), rda);
+    let ri = read_int(asm, rd);
+    l.insert("bs_read_int".into(), ri);
+    let op = open_win(asm);
+    l.insert("bs_open".into(), op);
+    let frd = file_read_win(asm);
+    l.insert("bs_file_read".into(), frd);
+    let fwr = file_write_win(asm);
+    l.insert("bs_file_write".into(), fwr);
+    let cl = close_win(asm);
+    l.insert("bs_close".into(), cl);
+    let fsz = file_size_win(asm);
+    l.insert("bs_file_size".into(), fsz);
+    let pf = print_float(asm, w, pi);
+    l.insert("bs_print_float".into(), pf);
+    malloc_win(asm, ma);
+    l.insert("bs_malloc".into(), ma);
+    let fr = free_win(asm);
+    l.insert("bs_free".into(), fr);
+
+    l
+}
+
+// ---------------------------------------------------------------------------
+// Linux backend (raw syscalls, same register convention)
+// ---------------------------------------------------------------------------
+
+/// `bs_write(rcx = ptr, rdx = len)` — `write(1, ptr, len)`.
+fn write_linux(asm: &mut Asm) -> u32 {
+    let w = asm.label();
+    asm.bind(w);
+    // RDI/RSI are callee-saved in the generated code's convention.
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.mov_rr(RSI, RCX);
+    asm.mov_imm64(RDI, 1);
+    asm.mov_imm64(RAX, 1);
+    asm.syscall();
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    w
+}
+
+/// `bs_read(rcx = buf, rdx = maxlen) -> rax` — one line from stdin.
+fn read_linux(asm: &mut Asm) -> u32 {
+    let rd = asm.label();
+    asm.bind(rd);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(64);
+    asm.store(RBP, -8, RCX);
+    asm.store(RBP, -16, RDX);
+    asm.mov_imm64(RAX, 0);
+    asm.store(RBP, -24, RAX);
+
+    let rloop = asm.label();
+    let rdrop = asm.label();
+    let rdone = asm.label();
+    asm.bind(rloop);
+    asm.load(R10, RBP, -24);
+    asm.load(R11, RBP, -16);
+    asm.dec_r(R11);
+    asm.cmp_rr(R10, R11);
+    asm.jcc(CC_BE, rdrop);
+    asm.jmp(rdone);
+
+    asm.bind(rdrop);
+    asm.mov_imm64(RAX, 0); // read
+    asm.xor_rr(RDI, RDI); // stdin
+    asm.lea(RSI, RBP, -32);
+    asm.mov_imm64(RDX, 1);
+    asm.syscall();
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, rdone);
+
+    asm.load8zx(RCX, RBP, -32);
+    asm.cmp_imm8(RCX, b'\r');
+    asm.jcc(CC_E, rloop);
+    asm.cmp_imm8(RCX, b'\n');
+    asm.jcc(CC_E, rdone);
+
+    asm.load(R10, RBP, -8);
+    asm.load(RAX, RBP, -24);
+    asm.add_rr(R10, RAX);
+    asm.store8(R10, 0, RCX);
+    asm.inc_r(RAX);
+    asm.store(RBP, -24, RAX);
+    asm.jmp(rloop);
+
+    asm.bind(rdone);
+    asm.load(R10, RBP, -8);
+    asm.load(RAX, RBP, -24);
+    asm.add_rr(R10, RAX);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(R10, 0, RCX);
+    asm.leave();
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    rd
+}
+
+/// `bs_open(rcx = path, rdx = mode) -> rax` — `openat(AT_FDCWD, ...)`.
+fn open_linux(asm: &mut Asm) -> u32 {
+    let op = asm.label();
+    asm.bind(op);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(32);
+    asm.store(RBP, -8, RCX);
+
+    let m_write = asm.label();
+    let m_rw = asm.label();
+    let op_go = asm.label();
+    asm.cmp_imm32(RDX, 0);
+    asm.jcc(CC_NE, m_write);
+    asm.mov_imm64(R8, 0); // O_RDONLY
+    asm.jmp(op_go);
+    asm.bind(m_write);
+    asm.cmp_imm32(RDX, 1);
+    asm.jcc(CC_NE, m_rw);
+    asm.mov_imm64(R8, 0o1101); // O_WRONLY | O_CREAT | O_TRUNC
+    asm.jmp(op_go);
+    asm.bind(m_rw);
+    asm.mov_imm64(R8, 0o102); // O_RDWR | O_CREAT
+    asm.bind(op_go);
+    asm.mov_imm64(RAX, 257); // openat
+    asm.mov_imm64(RDI, -100); // AT_FDCWD
+    asm.load(RSI, RBP, -8);
+    asm.mov_rr(RDX, R8);
+    asm.mov_imm64(R10, 0o644);
+    asm.syscall();
+    let ok = asm.label();
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NS, ok);
+    asm.mov_imm64(RAX, -1);
+    asm.bind(ok);
+    asm.leave();
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    op
+}
+
+fn file_read_linux(asm: &mut Asm) -> u32 {
+    let frd = asm.label();
+    asm.bind(frd);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.mov_rr(RDI, RCX);
+    asm.mov_rr(RSI, RDX);
+    asm.mov_rr(RDX, R8);
+    asm.mov_imm64(RAX, 0);
+    asm.syscall();
+    let ok = asm.label();
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NS, ok);
+    asm.xor_rr(RAX, RAX);
+    asm.bind(ok);
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    frd
+}
+
+fn file_write_linux(asm: &mut Asm) -> u32 {
+    let fwr = asm.label();
+    asm.bind(fwr);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.mov_rr(RDI, RCX);
+    asm.mov_rr(RSI, RDX);
+    asm.mov_rr(RDX, R8);
+    asm.mov_imm64(RAX, 1);
+    asm.syscall();
+    let ok = asm.label();
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NS, ok);
+    asm.xor_rr(RAX, RAX);
+    asm.bind(ok);
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    fwr
+}
+
+fn close_linux(asm: &mut Asm) -> u32 {
+    let cl = asm.label();
+    asm.bind(cl);
+    asm.push_r(RDI);
+    asm.mov_rr(RDI, RCX);
+    asm.mov_imm64(RAX, 3); // close
+    asm.syscall();
+    asm.pop_r(RDI);
+    asm.ret();
+    cl
+}
+
+/// `bs_file_size(rcx = fd) -> rax` — `lseek` to the end and back.
+fn file_size_linux(asm: &mut Asm) -> u32 {
+    let fsz = asm.label();
+    asm.bind(fsz);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(32);
+    asm.store(RBP, -8, RCX);
+
+    asm.mov_imm64(RAX, 8); // lseek
+    asm.mov_rr(RDI, RCX);
+    asm.xor_rr(RSI, RSI);
+    asm.mov_imm64(RDX, 1); // SEEK_CUR
+    asm.syscall();
+    asm.store(RBP, -16, RAX);
+
+    asm.mov_imm64(RAX, 8);
+    asm.load(RDI, RBP, -8);
+    asm.xor_rr(RSI, RSI);
+    asm.mov_imm64(RDX, 2); // SEEK_END
+    asm.syscall();
+    asm.store(RBP, -24, RAX);
+
+    asm.mov_imm64(RAX, 8);
+    asm.load(RDI, RBP, -8);
+    asm.load(RSI, RBP, -16);
+    asm.xor_rr(RDX, RDX); // SEEK_SET
+    asm.syscall();
+
+    asm.load(RAX, RBP, -24);
+    asm.leave();
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    fsz
+}
+
+/// `bs_malloc(rcx = size) -> rax` — one anonymous `mmap` per allocation.
+fn malloc_linux(asm: &mut Asm, ma: u32) -> u32 {
+    asm.bind(ma);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.mov_rr(RSI, RCX);
+    asm.mov_imm64(RDX, 15);
+    asm.add_rr(RSI, RDX);
+    asm.mov_imm64(RDX, -16);
+    asm.and_rr(RSI, RDX); // round up to 16
+    asm.xor_rr(RDI, RDI); // addr = NULL
+    asm.mov_imm64(RDX, 3); // PROT_READ | PROT_WRITE
+    asm.mov_imm64(R10, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+    asm.mov_imm64(R8, -1); // fd
+    asm.xor_rr(R9, R9); // offset
+    asm.mov_imm64(RAX, 9); // mmap
+    asm.syscall();
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    ma
+}
+
+fn free_linux(asm: &mut Asm) -> u32 {
+    let fr = asm.label();
+    asm.bind(fr);
+    asm.ret();
+    fr
+}
+
+/// `bs_exit(rcx = code)` — `exit_group`.
+fn exit_linux(asm: &mut Asm) -> u32 {
+    let ex = asm.label();
+    asm.bind(ex);
+    asm.mov_rr(RDI, RCX);
+    asm.mov_imm64(RAX, 231);
+    asm.syscall();
+    asm.ud2();
+    ex
+}
+
+/// Emit every Linux runtime helper and return their labels.
+pub fn emit_linux(asm: &mut Asm, null_off: u32) -> Labels {
+    let mut l = Labels::new();
+    let ma = asm.label();
+
+    let w = write_linux(asm);
+    l.insert("bs_write".into(), w);
+    let sl = strlen(asm);
+    l.insert("bs_strlen".into(), sl);
+    let mc = memcpy(asm);
+    l.insert("bs_memcpy".into(), mc);
+    let ms = memset(asm);
+    l.insert("bs_memset".into(), ms);
+    let mm = memcmp(asm);
+    l.insert("bs_memcmp".into(), mm);
+    let sc = strcmp(asm);
+    l.insert("bs_strcmp".into(), sc);
+    let sy = strcpy(asm);
+    l.insert("bs_strcpy".into(), sy);
+    let ac = argc(asm);
+    l.insert("bs_argc".into(), ac);
+    let av = argv(asm);
+    l.insert("bs_argv".into(), av);
+    let pi = print_int(asm, w);
+    l.insert("bs_print_int".into(), pi);
+    let pu = print_uint(asm, w);
+    l.insert("bs_print_uint".into(), pu);
+    let ph = print_hex(asm, w);
+    l.insert("bs_print_hex".into(), ph);
+    let ps = print_str(asm, w, sl, null_off);
+    l.insert("bs_print_str".into(), ps);
+    let rd = read_linux(asm);
+    l.insert("bs_read".into(), rd);
+    let rda = read_alloc(asm, rd, ma);
+    l.insert("bs_read_alloc".into(), rda);
+    let ri = read_int(asm, rd);
+    l.insert("bs_read_int".into(), ri);
+    let op = open_linux(asm);
+    l.insert("bs_open".into(), op);
+    let frd = file_read_linux(asm);
+    l.insert("bs_file_read".into(), frd);
+    let fwr = file_write_linux(asm);
+    l.insert("bs_file_write".into(), fwr);
+    let cl = close_linux(asm);
+    l.insert("bs_close".into(), cl);
+    let fsz = file_size_linux(asm);
+    l.insert("bs_file_size".into(), fsz);
+    let pf = print_float(asm, w, pi);
+    l.insert("bs_print_float".into(), pf);
+    malloc_linux(asm, ma);
+    l.insert("bs_malloc".into(), ma);
+    let fr = free_linux(asm);
+    l.insert("bs_free".into(), fr);
+    let ex = exit_linux(asm);
+    l.insert("bs_exit".into(), ex);
 
     l
 }

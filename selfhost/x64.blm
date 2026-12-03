@@ -1,0 +1,664 @@
+// x86-64 machine-code encoder for the self-hosted BlumScript compiler.
+// Mirrors `src/x64.rs`.
+
+enum Reg {
+    RAX = 0,
+    RCX = 1,
+    RDX = 2,
+    RBX = 3,
+    RSP = 4,
+    RBP = 5,
+    RSI = 6,
+    RDI = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15
+}
+
+enum XmmReg {
+    XMM0 = 0,
+    XMM1 = 1,
+    XMM2 = 2,
+    XMM3 = 3
+}
+
+enum CondCode {
+    CC_O = 0,
+    CC_NO = 1,
+    CC_B = 2,
+    CC_AE = 3,
+    CC_E = 4,
+    CC_NE = 5,
+    CC_BE = 6,
+    CC_A = 7,
+    CC_S = 8,
+    CC_NS = 9,
+    CC_P = 10,
+    CC_NP = 11,
+    CC_L = 12,
+    CC_GE = 13,
+    CC_LE = 14,
+    CC_G = 15
+}
+
+enum FixKind {
+    FIX_LOCAL = 1,
+    FIX_IAT = 2,
+    FIX_RDATA = 3,
+    FIX_DATA = 4,
+    FIX_DATA_AFTER = 5
+}
+
+struct FixupRec {
+    at: int;
+    kind: int;
+    val: int;
+    extra: int;
+}
+
+struct LineRec {
+    off: int;
+    line: int;
+}
+
+struct Asm {
+    code: ByteBuf;
+    labels: PtrVec;
+    fixups: PtrVec;
+    lines: PtrVec;
+    arena: *Arena;
+}
+
+func asm_new(a: *Arena) -> Asm {
+    return Asm {
+        code: buf_new(4096),
+        labels: vec_new(128),
+        fixups: vec_new(256),
+        lines: vec_new(128),
+        arena: a
+    };
+}
+
+func asm_free(as_: *Asm) {
+    buf_free(&as_->code);
+    vec_free(&as_->labels);
+    vec_free(&as_->fixups);
+    vec_free(&as_->lines);
+}
+
+func asm_line(as_: *Asm, line: int) {
+    if (line <= 0) { return; }
+    if (as_->lines.len > 0) {
+        let prev: *LineRec = cast<*LineRec>(vec_get(&as_->lines, as_->lines.len - 1));
+        if (prev->line == line && prev->off == as_->code.len) { return; }
+    }
+    let r: *LineRec = cast<*LineRec>(arena_alloc(as_->arena, sizeof(LineRec)));
+    r->off = as_->code.len;
+    r->line = line;
+    vec_push(&as_->lines, cast<int>(r));
+}
+
+func asm_label(as_: *Asm) -> int {
+    let l: int = as_->labels.len;
+    vec_push(&as_->labels, -1);
+    return l;
+}
+
+func asm_bind(as_: *Asm, l: int) {
+    vec_set(&as_->labels, l, as_->code.len);
+}
+
+func asm_patch_u32(as_: *Asm, at: int, v: int) {
+    buf_patch_u32(&as_->code, at, v);
+}
+
+func asm_add_fixup(as_: *Asm, at: int, kind: int, val: int, extra: int) {
+    let f: *FixupRec = cast<*FixupRec>(arena_alloc(as_->arena, sizeof(FixupRec)));
+    f->at = at;
+    f->kind = kind;
+    f->val = val;
+    f->extra = extra;
+    vec_push(&as_->fixups, cast<int>(f));
+}
+
+func asm_rex_force(as_: *Asm, w: bool, r: int, b: int, force: bool) {
+    var v: int = 0x40;
+    if (w) { v |= 8; }
+    if (r >= 8) { v |= 4; }
+    if (b >= 8) { v |= 1; }
+    if (v != 0x40 || force) {
+        buf_push(&as_->code, v);
+    }
+}
+
+func asm_rex(as_: *Asm, w: bool, r: int, b: int) {
+    asm_rex_force(as_, w, r, b, false);
+}
+
+func asm_rr1(as_: *Asm, op0: int, w: bool, reg: int, rm: int) {
+    asm_rex(as_, w, reg, rm);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, 0xC0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+func asm_rr2(as_: *Asm, op0: int, op1: int, w: bool, reg: int, rm: int) {
+    asm_rex(as_, w, reg, rm);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    buf_push(&as_->code, 0xC0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+func asm_mem1(as_: *Asm, op0: int, w: bool, reg: int, base: int, disp: int) {
+    asm_rex(as_, w, reg, base);
+    buf_push(&as_->code, op0);
+    let b: int = base & 7;
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | b);
+    if (b == 4) { buf_push(&as_->code, 0x24); }
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_mem2(as_: *Asm, op0: int, op1: int, w: bool, reg: int, base: int, disp: int) {
+    asm_rex(as_, w, reg, base);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    let b: int = base & 7;
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | b);
+    if (b == 4) { buf_push(&as_->code, 0x24); }
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_rip1(as_: *Asm, op0: int, w: bool, reg: int, kind: int, val: int) {
+    asm_rex(as_, w, reg, 0);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, ((reg & 7) << 3) | 0x05);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, kind, val, 0);
+}
+
+func asm_rip2(as_: *Asm, op0: int, op1: int, w: bool, reg: int, kind: int, val: int) {
+    asm_rex(as_, w, reg, 0);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    buf_push(&as_->code, ((reg & 7) << 3) | 0x05);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, kind, val, 0);
+}
+
+// ---- stack ----
+
+func asm_push_r(as_: *Asm, r: int) {
+    if (r >= 8) { buf_push(&as_->code, 0x41); }
+    buf_push(&as_->code, 0x50 + (r & 7));
+}
+
+func asm_pop_r(as_: *Asm, r: int) {
+    if (r >= 8) { buf_push(&as_->code, 0x41); }
+    buf_push(&as_->code, 0x58 + (r & 7));
+}
+
+func asm_sub_rsp(as_: *Asm, v: int) {
+    buf_push(&as_->code, 0x48);
+    buf_push(&as_->code, 0x81);
+    buf_push(&as_->code, 0xEC);
+    buf_push_u32(&as_->code, v);
+}
+
+func asm_add_rsp(as_: *Asm, v: int) {
+    buf_push(&as_->code, 0x48);
+    buf_push(&as_->code, 0x81);
+    buf_push(&as_->code, 0xC4);
+    buf_push_u32(&as_->code, v);
+}
+
+func asm_sub_rsp_placeholder(as_: *Asm) -> int {
+    buf_push(&as_->code, 0x48);
+    buf_push(&as_->code, 0x81);
+    buf_push(&as_->code, 0xEC);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    return at;
+}
+
+func asm_leave(as_: *Asm) { buf_push(&as_->code, 0xC9); }
+func asm_ret(as_: *Asm)   { buf_push(&as_->code, 0xC3); }
+
+// ---- data movement ----
+
+func asm_mov_rr(as_: *Asm, dst: int, src: int) { asm_rr1(as_, 0x89, true, src, dst); }
+func asm_mov_rr8(as_: *Asm, dst: int, src: int) { asm_rr1(as_, 0x88, false, src, dst); }
+func asm_movzx_rr8(as_: *Asm, dst: int, src: int) { asm_rr2(as_, 0x0F, 0xB6, true, dst, src); }
+
+func asm_mov_imm64(as_: *Asm, r: int, v: int) {
+    if (v >= -2147483648 && v <= 2147483647) {
+        asm_rex(as_, true, 0, r);
+        buf_push(&as_->code, 0xC7);
+        buf_push(&as_->code, 0xC0 | (r & 7));
+        buf_push_u32(&as_->code, v);
+    } else {
+        asm_rex(as_, true, 0, r);
+        buf_push(&as_->code, 0xB8 + (r & 7));
+        buf_push_u64(&as_->code, v);
+    }
+}
+
+func asm_mov_imm32_reg(as_: *Asm, r: int, v: int) {
+    asm_rex(as_, false, 0, r);
+    buf_push(&as_->code, 0xB8 + (r & 7));
+    buf_push_u32(&as_->code, v);
+}
+
+func asm_load(as_: *Asm, dst: int, base: int, disp: int) { asm_mem1(as_, 0x8B, true, dst, base, disp); }
+func asm_store(as_: *Asm, base: int, disp: int, src: int) { asm_mem1(as_, 0x89, true, src, base, disp); }
+func asm_store8(as_: *Asm, base: int, disp: int, src: int) {
+    asm_rex_force(as_, false, src, base, src >= 4);
+    buf_push(&as_->code, 0x88);
+    let b: int = base & 7;
+    buf_push(&as_->code, 0x80 | ((src & 7) << 3) | b);
+    if (b == 4) { buf_push(&as_->code, 0x24); }
+    buf_push_u32(&as_->code, disp);
+}
+func asm_load8zx(as_: *Asm, dst: int, base: int, disp: int) { asm_mem2(as_, 0x0F, 0xB6, true, dst, base, disp); }
+func asm_load16zx(as_: *Asm, dst: int, base: int, disp: int) { asm_mem2(as_, 0x0F, 0xB7, true, dst, base, disp); }
+func asm_load32(as_: *Asm, dst: int, base: int, disp: int) { asm_mem1(as_, 0x8B, false, dst, base, disp); }
+func asm_store16(as_: *Asm, base: int, disp: int, src: int) { buf_push(&as_->code, 0x66); asm_mem1(as_, 0x89, false, src, base, disp); }
+func asm_store32(as_: *Asm, base: int, disp: int, src: int) { asm_mem1(as_, 0x89, false, src, base, disp); }
+func asm_lea(as_: *Asm, dst: int, base: int, disp: int) { asm_mem1(as_, 0x8D, true, dst, base, disp); }
+
+func asm_rep_movsb(as_: *Asm) { buf_push(&as_->code, 0xF3); buf_push(&as_->code, 0xA4); }
+func asm_rep_stosb(as_: *Asm) { buf_push(&as_->code, 0xF3); buf_push(&as_->code, 0xAA); }
+
+func asm_store_imm32(as_: *Asm, base: int, disp: int, v: int) {
+    asm_mem1(as_, 0xC7, true, 0, base, disp);
+    buf_push_u32(&as_->code, v);
+}
+
+func asm_store8_imm8(as_: *Asm, base: int, disp: int, v: int) {
+    asm_mem1(as_, 0xC6, false, 0, base, disp);
+    buf_push(&as_->code, v);
+}
+
+func asm_cmp_mem8_imm8(as_: *Asm, base: int, disp: int, v: int) {
+    asm_mem1(as_, 0x80, false, 7, base, disp);
+    buf_push(&as_->code, v);
+}
+
+// ---- rip-relative ----
+
+func asm_lea_rip(as_: *Asm, dst: int, kind: int, val: int) { asm_rip1(as_, 0x8D, true, dst, kind, val); }
+func asm_load_rip(as_: *Asm, dst: int, kind: int, val: int) { asm_rip1(as_, 0x8B, true, dst, kind, val); }
+func asm_load8zx_rip(as_: *Asm, dst: int, kind: int, val: int) { asm_rip2(as_, 0x0F, 0xB6, true, dst, kind, val); }
+func asm_store_rip(as_: *Asm, src: int, kind: int, val: int) { asm_rip1(as_, 0x89, true, src, kind, val); }
+func asm_store_rip8(as_: *Asm, src: int, kind: int, val: int) {
+    asm_rex_force(as_, false, src, 0, src >= 4);
+    buf_push(&as_->code, 0x88);
+    buf_push(&as_->code, ((src & 7) << 3) | 0x05);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, kind, val, 0);
+}
+
+// ---- arithmetic ----
+
+func asm_add_rr(as_: *Asm, dst: int, src: int) { asm_rr1(as_, 0x01, true, src, dst); }
+func asm_sub_rr(as_: *Asm, dst: int, src: int) { asm_rr1(as_, 0x29, true, src, dst); }
+func asm_and_rr(as_: *Asm, dst: int, src: int) { asm_rr1(as_, 0x21, true, src, dst); }
+func asm_or_rr(as_: *Asm, dst: int, src: int)  { asm_rr1(as_, 0x09, true, src, dst); }
+func asm_xor_rr(as_: *Asm, dst: int, src: int) { asm_rr1(as_, 0x31, true, src, dst); }
+func asm_cmp_rr(as_: *Asm, a: int, b: int)     { asm_rr1(as_, 0x39, true, b, a); }
+func asm_test_rr(as_: *Asm, a: int, b: int)    { asm_rr1(as_, 0x85, true, b, a); }
+func asm_imul_rr(as_: *Asm, dst: int, src: int) { asm_rr2(as_, 0x0F, 0xAF, true, dst, src); }
+func asm_neg_r(as_: *Asm, r: int)  { asm_rr1(as_, 0xF7, true, 3, r); }
+func asm_not_r(as_: *Asm, r: int)  { asm_rr1(as_, 0xF7, true, 2, r); }
+func asm_idiv_r(as_: *Asm, r: int) { asm_rr1(as_, 0xF7, true, 7, r); }
+func asm_div_r(as_: *Asm, r: int)  { asm_rr1(as_, 0xF7, true, 6, r); }
+func asm_inc_r(as_: *Asm, r: int)  { asm_rr1(as_, 0xFF, true, 0, r); }
+func asm_dec_r(as_: *Asm, r: int)  { asm_rr1(as_, 0xFF, true, 1, r); }
+func asm_cqo(as_: *Asm)            { buf_push(&as_->code, 0x48); buf_push(&as_->code, 0x99); }
+
+func asm_add_imm32(as_: *Asm, r: int, v: int) {
+    if (v >= -128 && v <= 127) {
+        asm_rex(as_, true, 0, r);
+        buf_push(&as_->code, 0x83);
+        buf_push(&as_->code, 0xC0 | (r & 7));
+        buf_push(&as_->code, v & 0xFF);
+    } else {
+        asm_rex(as_, true, 0, r);
+        buf_push(&as_->code, 0x81);
+        buf_push(&as_->code, 0xC0 | (r & 7));
+        buf_push_u32(&as_->code, v);
+    }
+}
+
+func asm_add_imm8(as_: *Asm, r: int, v: int) {
+    asm_rex_force(as_, false, 0, r, r >= 4);
+    buf_push(&as_->code, 0x80);
+    buf_push(&as_->code, 0xC0 | (r & 7));
+    buf_push(&as_->code, v & 0xFF);
+}
+
+func asm_cmp_imm8(as_: *Asm, r: int, v: int) {
+    asm_rex_force(as_, false, 0, r, r >= 4);
+    buf_push(&as_->code, 0x80);
+    buf_push(&as_->code, 0xF8 | (r & 7));
+    buf_push(&as_->code, v & 0xFF);
+}
+
+func asm_cmp_imm32(as_: *Asm, r: int, v: int) {
+    if (v >= -128 && v <= 127) {
+        asm_rex(as_, true, 0, r);
+        buf_push(&as_->code, 0x83);
+        buf_push(&as_->code, 0xF8 | (r & 7));
+        buf_push(&as_->code, v & 0xFF);
+    } else {
+        asm_rex(as_, true, 0, r);
+        buf_push(&as_->code, 0x81);
+        buf_push(&as_->code, 0xF8 | (r & 7));
+        buf_push_u32(&as_->code, v);
+    }
+}
+
+func asm_shl_cl(as_: *Asm, r: int) { asm_rr1(as_, 0xD3, true, 4, r); }
+func asm_shr_cl(as_: *Asm, r: int) { asm_rr1(as_, 0xD3, true, 5, r); }
+func asm_sar_cl(as_: *Asm, r: int) { asm_rr1(as_, 0xD3, true, 7, r); }
+
+func asm_shl_imm(as_: *Asm, r: int, imm: int) {
+    asm_rex(as_, true, 0, r);
+    buf_push(&as_->code, 0xC1);
+    buf_push(&as_->code, 0xC0 | (4 << 3) | (r & 7));
+    buf_push(&as_->code, imm);
+}
+
+func asm_shr_imm(as_: *Asm, r: int, imm: int) {
+    asm_rex(as_, true, 0, r);
+    buf_push(&as_->code, 0xC1);
+    buf_push(&as_->code, 0xC0 | (5 << 3) | (r & 7));
+    buf_push(&as_->code, imm);
+}
+
+func asm_setcc(as_: *Asm, cc: int) {
+    buf_push(&as_->code, 0x0F);
+    buf_push(&as_->code, 0x90 + cc);
+    buf_push(&as_->code, 0xC0);
+}
+
+func asm_setcc_r(as_: *Asm, cc: int, r: int) {
+    asm_rex_force(as_, false, 0, r, r >= 4);
+    buf_push(&as_->code, 0x0F);
+    buf_push(&as_->code, 0x90 + cc);
+    buf_push(&as_->code, 0xC0 | (r & 7));
+}
+
+// ---- SSE2 ----
+
+func asm_sse_rr(as_: *Asm, prefix: int, w: bool, reg: int, rm: int, op0: int, op1: int) {
+    if (prefix != 0) { buf_push(&as_->code, prefix); }
+    asm_rex(as_, w, reg, rm);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    buf_push(&as_->code, 0xC0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+func asm_sse_m(as_: *Asm, prefix: int, w: bool, reg: int, base: int, disp: int, op0: int, op1: int) {
+    if (prefix != 0) { buf_push(&as_->code, prefix); }
+    asm_rex(as_, w, reg, base);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    let b: int = base & 7;
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | b);
+    if (b == 4) { buf_push(&as_->code, 0x24); }
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_sse_rip(as_: *Asm, prefix: int, w: bool, reg: int, kind: int, val: int, op0: int, op1: int) {
+    if (prefix != 0) { buf_push(&as_->code, prefix); }
+    asm_rex(as_, w, reg, 0);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    buf_push(&as_->code, ((reg & 7) << 3) | 0x05);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, kind, val, 0);
+}
+
+func asm_movsd_xmm_mem(as_: *Asm, dst: int, base: int, disp: int) { asm_sse_m(as_, 0xF2, false, dst, base, disp, 0x0F, 0x10); }
+func asm_movsd_mem_xmm(as_: *Asm, base: int, disp: int, src: int) { asm_sse_m(as_, 0xF2, false, src, base, disp, 0x0F, 0x11); }
+func asm_movsd_xmm_rip(as_: *Asm, dst: int, kind: int, val: int) { asm_sse_rip(as_, 0xF2, false, dst, kind, val, 0x0F, 0x10); }
+func asm_movsd_mem_xmm_rip(as_: *Asm, kind: int, val: int, src: int) { asm_sse_rip(as_, 0xF2, false, src, kind, val, 0x0F, 0x11); }
+func asm_movsd_xmm_xmm(as_: *Asm, dst: int, src: int) { asm_sse_rr(as_, 0xF2, false, dst, src, 0x0F, 0x10); }
+func asm_addsd(as_: *Asm, dst: int, src: int) { asm_sse_rr(as_, 0xF2, false, dst, src, 0x0F, 0x58); }
+func asm_subsd(as_: *Asm, dst: int, src: int) { asm_sse_rr(as_, 0xF2, false, dst, src, 0x0F, 0x5C); }
+func asm_mulsd(as_: *Asm, dst: int, src: int) { asm_sse_rr(as_, 0xF2, false, dst, src, 0x0F, 0x59); }
+func asm_divsd(as_: *Asm, dst: int, src: int) { asm_sse_rr(as_, 0xF2, false, dst, src, 0x0F, 0x5E); }
+func asm_ucomisd(as_: *Asm, a: int, b: int) { asm_sse_rr(as_, 0x66, false, a, b, 0x0F, 0x2E); }
+func asm_cvtsi2sd(as_: *Asm, xmm: int, r: int) { asm_sse_rr(as_, 0xF2, true, xmm, r, 0x0F, 0x2A); }
+func asm_cvttsd2si(as_: *Asm, r: int, xmm: int) { asm_sse_rr(as_, 0xF2, true, r, xmm, 0x0F, 0x2C); }
+func asm_movq_xmm_r64(as_: *Asm, xmm: int, r: int) { asm_sse_rr(as_, 0x66, true, xmm, r, 0x0F, 0x6E); }
+func asm_movq_r64_xmm(as_: *Asm, r: int, xmm: int) { asm_sse_rr(as_, 0x66, true, xmm, r, 0x0F, 0x7E); }
+func asm_xorpd(as_: *Asm, dst: int, src: int) { asm_sse_rr(as_, 0x66, false, dst, src, 0x0F, 0x57); }
+
+// ---- control flow ----
+
+func asm_jmp(as_: *Asm, l: int) {
+    buf_push(&as_->code, 0xE9);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, FIX_LOCAL, l, 0);
+}
+
+func asm_jcc(as_: *Asm, cc: int, l: int) {
+    buf_push(&as_->code, 0x0F);
+    buf_push(&as_->code, 0x80 + cc);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, FIX_LOCAL, l, 0);
+}
+
+func asm_call_rel(as_: *Asm, l: int) {
+    buf_push(&as_->code, 0xE8);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, FIX_LOCAL, l, 0);
+}
+
+func asm_call_iat(as_: *Asm, idx: int) {
+    buf_push(&as_->code, 0xFF);
+    buf_push(&as_->code, 0x15);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, FIX_IAT, idx, 0);
+}
+
+func asm_ud2(as_: *Asm) {
+    buf_push(&as_->code, 0x0F);
+    buf_push(&as_->code, 0x0B);
+}
+
+func asm_syscall(as_: *Asm) { buf_push(&as_->code, 0x0F); buf_push(&as_->code, 0x05); }
+func asm_nop(as_: *Asm)     { buf_push(&as_->code, 0x90); }
+func asm_int3(as_: *Asm)    { buf_push(&as_->code, 0xCC); }
+func asm_cpuid(as_: *Asm)   { buf_push(&as_->code, 0x0F); buf_push(&as_->code, 0xA2); }
+func asm_rdtsc(as_: *Asm)   { buf_push(&as_->code, 0x0F); buf_push(&as_->code, 0x31); }
+
+func asm_push_imm32(as_: *Asm, v: int) {
+    buf_push(&as_->code, 0x68);
+    buf_push_u32(&as_->code, v);
+}
+
+func asm_call_r(as_: *Asm, r: int) {
+    asm_rex(as_, false, 0, r);
+    buf_push(&as_->code, 0xFF);
+    buf_push(&as_->code, 0xD0 | (r & 7));
+}
+
+func asm_mov_imm8_reg(as_: *Asm, r: int, v: int) {
+    var rex: int = 0x40;
+    if (r >= 8) { rex |= 1; }
+    if (rex != 0x40 || r >= 4) { buf_push(&as_->code, rex); }
+    buf_push(&as_->code, 0xB0 + (r & 7));
+    buf_push(&as_->code, v & 0xFF);
+}
+
+func asm_alu_imm(as_: *Asm, w: bool, digit: int, r: int, imm: int) {
+    if (imm >= -128 && imm <= 127) {
+        asm_rex(as_, w, 0, r);
+        buf_push(&as_->code, 0x83);
+        buf_push(&as_->code, 0xC0 | (digit << 3) | (r & 7));
+        buf_push(&as_->code, imm & 0xFF);
+    } else {
+        asm_rex(as_, w, 0, r);
+        buf_push(&as_->code, 0x81);
+        buf_push(&as_->code, 0xC0 | (digit << 3) | (r & 7));
+        buf_push_u32(&as_->code, imm);
+    }
+}
+
+func asm_alu_imm8(as_: *Asm, digit: int, r: int, imm: int) {
+    asm_rex(as_, false, 0, r);
+    buf_push(&as_->code, 0x80);
+    buf_push(&as_->code, 0xC0 | (digit << 3) | (r & 7));
+    buf_push(&as_->code, imm & 0xFF);
+}
+
+func asm_test_imm(as_: *Asm, w: bool, r: int, imm: int) {
+    asm_rex(as_, w, 0, r);
+    buf_push(&as_->code, 0xF7);
+    buf_push(&as_->code, 0xC0 | (r & 7));
+    buf_push_u32(&as_->code, imm);
+}
+
+func asm_imul_imm(as_: *Asm, w: bool, dst: int, imm: int) {
+    if (imm >= -128 && imm <= 127) {
+        asm_rex(as_, w, dst, dst);
+        buf_push(&as_->code, 0x6B);
+        buf_push(&as_->code, 0xC0 | ((dst & 7) << 3) | (dst & 7));
+        buf_push(&as_->code, imm & 0xFF);
+    } else {
+        asm_rex(as_, w, dst, dst);
+        buf_push(&as_->code, 0x69);
+        buf_push(&as_->code, 0xC0 | ((dst & 7) << 3) | (dst & 7));
+        buf_push_u32(&as_->code, imm);
+    }
+}
+
+func asm_shift_imm(as_: *Asm, w: bool, digit: int, r: int, imm: int) {
+    asm_rex(as_, w, 0, r);
+    buf_push(&as_->code, 0xC1);
+    buf_push(&as_->code, 0xC0 | (digit << 3) | (r & 7));
+    buf_push(&as_->code, imm & 0xFF);
+}
+
+func asm_shift_cl(as_: *Asm, w: bool, digit: int, r: int) {
+    asm_rex(as_, w, 0, r);
+    buf_push(&as_->code, 0xD3);
+    buf_push(&as_->code, 0xC0 | (digit << 3) | (r & 7));
+}
+
+func asm_sib_scale(scale: int) -> int {
+    if (scale == 1) { return 0; }
+    if (scale == 2) { return 1; }
+    if (scale == 4) { return 2; }
+    return 3;
+}
+
+func asm_emit_mem_sib1(as_: *Asm, op0: int, w: bool, reg: int, base: int, index: int, scale: int, disp: int) {
+    var v: int = 0x40;
+    if (w) { v |= 8; }
+    if (reg >= 8) { v |= 4; }
+    if (index >= 8) { v |= 2; }
+    if (base >= 8) { v |= 1; }
+    if (v != 0x40) { buf_push(&as_->code, v); }
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | 0x04);
+    buf_push(&as_->code, (asm_sib_scale(scale) << 6) | ((index & 7) << 3) | (base & 7));
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_emit_mem_sib2(as_: *Asm, op0: int, op1: int, w: bool, reg: int, base: int, index: int, scale: int, disp: int) {
+    var v: int = 0x40;
+    if (w) { v |= 8; }
+    if (reg >= 8) { v |= 4; }
+    if (index >= 8) { v |= 2; }
+    if (base >= 8) { v |= 1; }
+    if (v != 0x40) { buf_push(&as_->code, v); }
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | 0x04);
+    buf_push(&as_->code, (asm_sib_scale(scale) << 6) | ((index & 7) << 3) | (base & 7));
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_emit_mem8_1(as_: *Asm, op0: int, reg: int, base: int, disp: int) {
+    if (reg >= 4 && reg < 8 && base < 8) {
+        buf_push(&as_->code, 0x40);
+    } else {
+        asm_rex(as_, false, reg, base);
+    }
+    buf_push(&as_->code, op0);
+    let b: int = base & 7;
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | b);
+    if (b == 4) { buf_push(&as_->code, 0x24); }
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_emit_mem8_2(as_: *Asm, op0: int, op1: int, reg: int, base: int, disp: int) {
+    if (reg >= 4 && reg < 8 && base < 8) {
+        buf_push(&as_->code, 0x40);
+    } else {
+        asm_rex(as_, false, reg, base);
+    }
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    let b: int = base & 7;
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | b);
+    if (b == 4) { buf_push(&as_->code, 0x24); }
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_emit_mem8_sib1(as_: *Asm, op0: int, reg: int, base: int, index: int, scale: int, disp: int) {
+    var v: int = 0x40;
+    if (reg >= 8) { v |= 4; }
+    if (index >= 8) { v |= 2; }
+    if (base >= 8) { v |= 1; }
+    let force: bool = reg >= 4 && reg < 8;
+    if (v != 0x40 || force) { buf_push(&as_->code, v); }
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | 0x04);
+    buf_push(&as_->code, (asm_sib_scale(scale) << 6) | ((index & 7) << 3) | (base & 7));
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_emit_mem8_sib2(as_: *Asm, op0: int, op1: int, reg: int, base: int, index: int, scale: int, disp: int) {
+    var v: int = 0x40;
+    if (reg >= 8) { v |= 4; }
+    if (index >= 8) { v |= 2; }
+    if (base >= 8) { v |= 1; }
+    let force: bool = reg >= 4 && reg < 8;
+    if (v != 0x40 || force) { buf_push(&as_->code, v); }
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, op1);
+    buf_push(&as_->code, 0x80 | ((reg & 7) << 3) | 0x04);
+    buf_push(&as_->code, (asm_sib_scale(scale) << 6) | ((index & 7) << 3) | (base & 7));
+    buf_push_u32(&as_->code, disp);
+}
+
+func asm_emit_rip_after1(as_: *Asm, w: bool, reg: int, off: int, op0: int, trailing: int) {
+    asm_rex(as_, w, reg, 0);
+    buf_push(&as_->code, op0);
+    buf_push(&as_->code, ((reg & 7) << 3) | 0x05);
+    let at: int = as_->code.len;
+    buf_push_u32(&as_->code, 0);
+    asm_add_fixup(as_, at, FIX_DATA_AFTER, off, trailing);
+}
+
+struct ExportSym {
+    name: string;
+    is_global: bool;
+    off: int;
+}

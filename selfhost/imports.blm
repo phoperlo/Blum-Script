@@ -1,0 +1,104 @@
+// Source loading and recursive `import "file.blm";` expansion.
+// Mirrors `src/imports.rs` (depth limit 64, cycle protection).
+
+func file_exists(path: string) -> bool {
+    let h: *void = open(path, 0);
+    if (h == null || cast<int>(h) == -1) {
+        return false;
+    }
+    close(h);
+    return true;
+}
+
+func expand_line_import(a: *Arena, line: *byte, n: int, base_dir: string, out_name: *string) -> bool {
+    var i: int = 0;
+    if (n >= 3 && cast<int>(*(line + 0)) == 0xEF && cast<int>(*(line + 1)) == 0xBB && cast<int>(*(line + 2)) == 0xBF) {
+        i = 3;
+    }
+    while (i < n && is_space(cast<int>(*(line + i)))) { i++; }
+    if (i + 6 > n) { return false; }
+    // check "import"
+    if (*(line + i) != 'i' || *(line + i + 1) != 'm' || *(line + i + 2) != 'p' ||
+        *(line + i + 3) != 'o' || *(line + i + 4) != 'r' || *(line + i + 5) != 't') {
+        return false;
+    }
+    i += 6;
+    if (i >= n || !is_space(cast<int>(*(line + i)))) { return false; }
+    while (i < n && is_space(cast<int>(*(line + i)))) { i++; }
+    if (i >= n || *(line + i) != '"') { return false; }
+    i++;
+    let start: int = i;
+    while (i < n && *(line + i) != '"') { i++; }
+    if (i >= n) { return false; }
+    let raw: string = arena_strndup(a, line + start, i - start);
+    var target: string = path_join(a, base_dir, raw);
+    if (!file_exists(target)) {
+        target = str_concat(a, target, ".blm");
+    }
+    *out_name = target;
+    return true;
+}
+
+func expand_rec(
+    a: *Arena,
+    path: string,
+    seen: *StrMap,
+    depth: int,
+    out: *ByteBuf,
+    err: *string
+) -> bool {
+    if (depth > 64) {
+        *err = "import nesting is too deep";
+        return false;
+    }
+    if (map_has(seen, path)) {
+        return true;
+    }
+    map_set(seen, arena_strdup(a, path), 1);
+
+    var n: int = 0;
+    let src: *byte = read_entire_file(path, &n);
+    if (src == null) {
+        *err = str_concat(a, "cannot read ", path);
+        return false;
+    }
+
+    let dir: string = path_dirname(a, path);
+    var i: int = 0;
+    while (i < n) {
+        let lstart: int = i;
+        while (i < n && *(src + i) != '\n') { i++; }
+        var lend: int = i;
+        if (lend > lstart && *(src + lend - 1) == '\r') {
+            lend--;
+        }
+        var target: string = "";
+        if (expand_line_import(a, src + lstart, lend - lstart, dir, &target)) {
+            if (!expand_rec(a, target, seen, depth + 1, out, err)) {
+                free(src);
+                return false;
+            }
+            buf_push(out, '\n');
+        } else {
+            buf_push_bytes(out, src + lstart, lend - lstart);
+            buf_push(out, '\n');
+        }
+        if (i < n && *(src + i) == '\n') { i++; }
+    }
+    free(src);
+    return true;
+}
+
+func expand_imports(a: *Arena, path: string, err: *string) -> string {
+    var seen: StrMap = map_new(32);
+    var out: ByteBuf = buf_new(4096);
+    if (!expand_rec(a, path, &seen, 0, &out, err)) {
+        buf_free(&out);
+        free(seen.entries);
+        return null;
+    }
+    let res: string = arena_strndup(a, out.data, out.len);
+    buf_free(&out);
+    free(seen.entries);
+    return res;
+}

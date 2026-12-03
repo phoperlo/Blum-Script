@@ -1,0 +1,241 @@
+// ELF64 relocatable object (.o, ET_REL) writer with DWARF v4 debug info.
+// Mirrors `src/elfobj.rs`.
+
+struct ElfRela {
+    offset: int;
+    sym: int;
+    typ: int;
+    addend: int;
+}
+
+func elfobj_push_rela(a: *Arena, list: *PtrVec, offset: int, sym: int, typ: int, addend: int) {
+    let r: *ElfRela = cast<*ElfRela>(arena_alloc(a, sizeof(ElfRela)));
+    r->offset = offset;
+    r->sym = sym;
+    r->typ = typ;
+    r->addend = addend;
+    vec_push(list, cast<int>(r));
+}
+
+func elfobj_write_relas(buf: *byte, base: int, list: *PtrVec) {
+    for (var i: int = 0; i < list->len; i++) {
+        let r: *ElfRela = cast<*ElfRela>(vec_get(list, i));
+        let at: int = base + i * 24;
+        elf_put_u64(buf, at, r->offset);
+        elf_put_u64(buf, at + 8, (r->sym << 32) | (r->typ & 0xFFFFFFFF));
+        elf_put_u64(buf, at + 16, r->addend);
+    }
+}
+
+func elfobj_write_obj(
+    path: string,
+    as_: *Asm,
+    rdata_in: *ByteBuf,
+    data_in: *ByteBuf,
+    entry: int,
+    exports: *PtrVec,
+    source: string,
+    err: *string
+) -> bool {
+    let text_len: int = as_->code.len;
+    var text: ByteBuf = buf_new(text_len + 16);
+    buf_push_bytes(&text, as_->code.data, text_len);
+    let pad: int = elf_align_up(text_len, 16) - text_len;
+    if (pad > 0) { buf_push_zeros(&text, pad); }
+
+    var rdata: ByteBuf = buf_new(rdata_in->len + 8);
+    if (rdata_in->len > 0) { buf_push_bytes(&rdata, rdata_in->data, rdata_in->len); }
+    while ((rdata.len % 8) != 0) { buf_push(&rdata, 0); }
+
+    var data: ByteBuf = buf_new(data_in->len + 16);
+    if (data_in->len > 0) { buf_push_bytes(&data, data_in->data, data_in->len); }
+    while ((data.len % 8) != 0) { buf_push(&data, 0); }
+
+    var dbg: DwDebugInfo = dw_build(as_->arena, &as_->lines, text_len, source, false, 0);
+
+    var syms: PtrVec = vec_new(exports->len + 8);
+    var sym_seen: StrMap = map_new((exports->len + 8) * 2);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 0, 0, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 3, 1, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 3, 2, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 3, 3, 0);
+    let first_global: int = syms.len;
+
+    for (var i: int = 0; i < exports->len; i++) {
+        let e: *ExportSym = cast<*ExportSym>(vec_get(exports, i));
+        if (!e->is_global) {
+            elf_push_sym(as_->arena, &syms, &sym_seen, e->name, 1, 2, 1, e->off);
+        }
+    }
+    for (var i: int = 0; i < exports->len; i++) {
+        let e: *ExportSym = cast<*ExportSym>(vec_get(exports, i));
+        if (e->is_global) {
+            elf_push_sym(as_->arena, &syms, &sym_seen, e->name, 1, 1, 3, e->off);
+        }
+    }
+    elf_push_sym(as_->arena, &syms, &sym_seen, "blumsc_start", 1, 2, 1, entry);
+
+    let entry_ptr_off: int = data.len;
+    buf_push_u64(&data, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "__blumsc_entry_ptr", 1, 1, 3, entry_ptr_off);
+
+    var rela_text: PtrVec = vec_new(as_->fixups.len + 1);
+    var rela_data: PtrVec = vec_new(2);
+    var rela_info: PtrVec = vec_new(4);
+    var rela_line: PtrVec = vec_new(2);
+
+    for (var i: int = 0; i < as_->fixups.len; i++) {
+        let f: *FixupRec = cast<*FixupRec>(vec_get(&as_->fixups, i));
+        if (f->at + 4 > text.len) {
+            *err = "internal: fixup outside .text";
+            buf_free(&text); buf_free(&rdata); buf_free(&data); dw_free(&dbg);
+            vec_free(&syms); map_free(&sym_seen);
+            vec_free(&rela_text); vec_free(&rela_data); vec_free(&rela_info); vec_free(&rela_line);
+            return false;
+        }
+        if (f->kind == FIX_LOCAL) {
+            let target: int = vec_get(&as_->labels, f->val);
+            if (target < 0) {
+                *err = "internal: unbound label";
+                buf_free(&text); buf_free(&rdata); buf_free(&data); dw_free(&dbg);
+                vec_free(&syms); map_free(&sym_seen);
+                vec_free(&rela_text); vec_free(&rela_data); vec_free(&rela_info); vec_free(&rela_line);
+                return false;
+            }
+            elf_put_u32(text.data, f->at, target - (f->at + 4));
+        } else if (f->kind == FIX_RDATA) {
+            elf_put_u32(text.data, f->at, 0);
+            elfobj_push_rela(as_->arena, &rela_text, f->at, 2, 2, f->val - 4);
+        } else if (f->kind == FIX_DATA) {
+            elf_put_u32(text.data, f->at, 0);
+            elfobj_push_rela(as_->arena, &rela_text, f->at, 3, 2, f->val - 4);
+        } else if (f->kind == FIX_DATA_AFTER) {
+            elf_put_u32(text.data, f->at, 0);
+            elfobj_push_rela(as_->arena, &rela_text, f->at, 3, 2, f->val - f->extra - 4);
+        } else if (f->kind == FIX_IAT) {
+            *err = "internal: Windows import in a Linux object";
+            buf_free(&text); buf_free(&rdata); buf_free(&data); dw_free(&dbg);
+            vec_free(&syms); map_free(&sym_seen);
+            vec_free(&rela_text); vec_free(&rela_data); vec_free(&rela_info); vec_free(&rela_line);
+            return false;
+        }
+    }
+
+    var entry_sym: int = 0;
+    map_get(&sym_seen, "blumsc_start", &entry_sym);
+    elfobj_push_rela(as_->arena, &rela_data, entry_ptr_off, entry_sym, 1, 0); // R_X86_64_64
+
+    for (var i: int = 0; i < dbg.info_relocs.len; i++) {
+        let dr: *DwReloc = cast<*DwReloc>(vec_get(&dbg.info_relocs, i));
+        elfobj_push_rela(as_->arena, &rela_info, dr->at, 1, 1, dr->addend);
+    }
+    for (var i: int = 0; i < dbg.line_relocs.len; i++) {
+        let dr: *DwReloc = cast<*DwReloc>(vec_get(&dbg.line_relocs, i));
+        elfobj_push_rela(as_->arena, &rela_line, dr->at, 1, 1, dr->addend);
+    }
+
+    var strtab: ByteBuf = buf_new(256);
+    var str_offs: StrMap = map_new(syms.len * 2 + 16);
+    elf_build_strtab(&syms, &strtab, &str_offs);
+
+    var shstrtab: ByteBuf = buf_new(220);
+    buf_push(&shstrtab, 0);
+    var sh_names: StrMap = map_new(32);
+    let sec_names: string[15] = [
+        ".text", ".rdata", ".data", ".rela.text", ".rela.data",
+        ".symtab", ".strtab", ".shstrtab",
+        ".debug_abbrev", ".debug_info", ".debug_line", ".debug_str",
+        ".rela.debug_info", ".rela.debug_line", ".note.GNU-stack"
+    ];
+    for (var i: int = 0; i < 15; i++) {
+        elf_add_shstr(&shstrtab, &sh_names, sec_names[i]);
+    }
+
+    var off: int = 64;
+    let text_off: int = elf_align_up(off, 16); off = text_off + text.len;
+    let rdata_off: int = elf_align_up(off, 8); off = rdata_off + rdata.len;
+    let data_off: int = elf_align_up(off, 8); off = data_off + data.len;
+    let rela_text_off: int = elf_align_up(off, 8); off = rela_text_off + 24 * rela_text.len;
+    let rela_data_off: int = elf_align_up(off, 8); off = rela_data_off + 24 * rela_data.len;
+    let symtab_off: int = elf_align_up(off, 8); off = symtab_off + 24 * syms.len;
+    let strtab_off: int = off; off += strtab.len;
+    let shstrtab_off: int = off; off += shstrtab.len;
+    let abbrev_off: int = off; off += dbg.abbrev.len;
+    let info_off: int = off; off += dbg.info.len;
+    let line_off: int = off; off += dbg.line.len;
+    let dstr_off: int = off; off += dbg.str_.len;
+    let rela_info_off: int = elf_align_up(off, 8); off = rela_info_off + 24 * rela_info.len;
+    let rela_line_off: int = elf_align_up(off, 8); off = rela_line_off + 24 * rela_line.len;
+    let note_off: int = off;
+    let shoff: int = elf_align_up(off, 8);
+    let total: int = shoff + 64 * 16;
+
+    var out: ByteBuf = buf_new(total + 16);
+    buf_push_zeros(&out, total);
+    elf_write_ehdr(out.data, 1, 0, shoff, 0, 16, 8); // ET_REL, shnum=16, shstrndx=8
+    elf_put_u64(out.data, 32, 0); // e_phoff = 0
+    elf_put_u16(out.data, 54, 0); // e_phentsize = 0
+
+    elf_copy_slice(out.data, text_off,  text.data,  text.len);
+    elf_copy_slice(out.data, rdata_off, rdata.data, rdata.len);
+    elf_copy_slice(out.data, data_off,  data.data,  data.len);
+    elf_copy_slice(out.data, abbrev_off, dbg.abbrev.data, dbg.abbrev.len);
+    elf_copy_slice(out.data, info_off,   dbg.info.data,   dbg.info.len);
+    elf_copy_slice(out.data, line_off,   dbg.line.data,   dbg.line.len);
+    elf_copy_slice(out.data, dstr_off,   dbg.str_.data,   dbg.str_.len);
+    elfobj_write_relas(out.data, rela_text_off, &rela_text);
+    elfobj_write_relas(out.data, rela_data_off, &rela_data);
+    elfobj_write_relas(out.data, rela_info_off, &rela_info);
+    elfobj_write_relas(out.data, rela_line_off, &rela_line);
+    elf_write_symtab_entries(out.data, symtab_off, &syms, &str_offs);
+    elf_copy_slice(out.data, strtab_off,   strtab.data,   strtab.len);
+    elf_copy_slice(out.data, shstrtab_off, shstrtab.data, shstrtab.len);
+
+    elf_set_shdr(out.data, shoff, 1,  elf_sh_name(&sh_names, ".text"),       1, 6, 0, text_off,     text.len);
+    elf_set_shdr_extra(out.data, shoff, 1,  0, 0, 16, 0);
+    elf_set_shdr(out.data, shoff, 2,  elf_sh_name(&sh_names, ".rdata"),      1, 2, 0, rdata_off,    rdata.len);
+    elf_set_shdr_extra(out.data, shoff, 2,  0, 0, 8, 0);
+    elf_set_shdr(out.data, shoff, 3,  elf_sh_name(&sh_names, ".data"),       1, 3, 0, data_off,     data.len);
+    elf_set_shdr_extra(out.data, shoff, 3,  0, 0, 8, 0);
+    elf_set_shdr(out.data, shoff, 4,  elf_sh_name(&sh_names, ".rela.text"),  4, 0, 0, rela_text_off, 24 * rela_text.len);
+    elf_set_shdr_extra(out.data, shoff, 4,  6, 1, 8, 24);
+    elf_set_shdr(out.data, shoff, 5,  elf_sh_name(&sh_names, ".rela.data"),  4, 0, 0, rela_data_off, 24 * rela_data.len);
+    elf_set_shdr_extra(out.data, shoff, 5,  6, 3, 8, 24);
+    elf_set_shdr(out.data, shoff, 6,  elf_sh_name(&sh_names, ".symtab"),     2, 0, 0, symtab_off,   24 * syms.len);
+    elf_set_shdr_extra(out.data, shoff, 6,  7, first_global, 8, 24);
+    elf_set_shdr(out.data, shoff, 7,  elf_sh_name(&sh_names, ".strtab"),     3, 0, 0, strtab_off,   strtab.len);
+    elf_set_shdr_extra(out.data, shoff, 7,  0, 0, 1, 0);
+    elf_set_shdr(out.data, shoff, 8,  elf_sh_name(&sh_names, ".shstrtab"),   3, 0, 0, shstrtab_off, shstrtab.len);
+    elf_set_shdr_extra(out.data, shoff, 8,  0, 0, 1, 0);
+    elf_set_dwarf_sec(out.data, shoff, 9,  &sh_names, ".debug_abbrev", abbrev_off, dbg.abbrev.len);
+    elf_set_dwarf_sec(out.data, shoff, 10, &sh_names, ".debug_info",   info_off,   dbg.info.len);
+    elf_set_dwarf_sec(out.data, shoff, 11, &sh_names, ".debug_line",   line_off,   dbg.line.len);
+    elf_set_dwarf_sec(out.data, shoff, 12, &sh_names, ".debug_str",    dstr_off,   dbg.str_.len);
+    elf_set_shdr(out.data, shoff, 13, elf_sh_name(&sh_names, ".rela.debug_info"), 4, 0, 0, rela_info_off, 24 * rela_info.len);
+    elf_set_shdr_extra(out.data, shoff, 13, 6, 10, 8, 24);
+    elf_set_shdr(out.data, shoff, 14, elf_sh_name(&sh_names, ".rela.debug_line"), 4, 0, 0, rela_line_off, 24 * rela_line.len);
+    elf_set_shdr_extra(out.data, shoff, 14, 6, 11, 8, 24);
+    elf_set_dwarf_sec(out.data, shoff, 15, &sh_names, ".note.GNU-stack", note_off, 0);
+
+    let ok: bool = write_entire_file(path, out.data, out.len);
+    if (!ok) {
+        *err = str_concat(as_->arena, "cannot write output file: ", path);
+    }
+
+    buf_free(&out);
+    buf_free(&text);
+    buf_free(&rdata);
+    buf_free(&data);
+    dw_free(&dbg);
+    vec_free(&syms);
+    map_free(&sym_seen);
+    vec_free(&rela_text);
+    vec_free(&rela_data);
+    vec_free(&rela_info);
+    vec_free(&rela_line);
+    buf_free(&strtab);
+    map_free(&str_offs);
+    buf_free(&shstrtab);
+    map_free(&sh_names);
+    return ok;
+}

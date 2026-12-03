@@ -9,8 +9,12 @@ pub const D_CHARBUF: u32 = 8;
 pub const D_INBUF: u32 = 16;
 /// Length of the input buffer.
 pub const INBUF_LEN: u32 = 1024;
+/// `argc` captured at process start.
+pub const D_ARGC: u32 = D_INBUF + INBUF_LEN;
+/// `char **argv` captured at process start.
+pub const D_ARGV: u32 = D_ARGC + 8;
 /// First offset available for user globals.
-pub const D_GLOBALS: u32 = D_INBUF + INBUF_LEN;
+pub const D_GLOBALS: u32 = D_ARGV + 8;
 
 pub const I_GETSTDHANDLE: u32 = 0;
 pub const I_WRITEFILE: u32 = 1;
@@ -22,6 +26,8 @@ pub const I_READFILE: u32 = 6;
 pub const I_CREATEFILEA: u32 = 7;
 pub const I_CLOSEHANDLE: u32 = 8;
 pub const I_GETFILESIZEEX: u32 = 9;
+pub const I_GETCOMMANDLINEW: u32 = 10;
+pub const I_WIDECHARTOMULTIBYTE: u32 = 11;
 
 pub const IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "GetStdHandle"),
@@ -34,6 +40,8 @@ pub const IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "CreateFileA"),
     ("kernel32.dll", "CloseHandle"),
     ("kernel32.dll", "GetFileSizeEx"),
+    ("kernel32.dll", "GetCommandLineW"),
+    ("kernel32.dll", "WideCharToMultiByte"),
 ];
 
 /// Size of the runtime-managed prefix in `.data`.

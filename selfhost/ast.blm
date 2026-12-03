@@ -1,0 +1,222 @@
+// AST definitions for the self-hosted BlumScript compiler.
+
+enum BinOp {
+    OP_ADD = 1,
+    OP_SUB,
+    OP_MUL,
+    OP_DIV,
+    OP_MOD,
+    OP_LT,
+    OP_GT,
+    OP_LE,
+    OP_GE,
+    OP_EQ,
+    OP_NE,
+    OP_AND,
+    OP_OR,
+    OP_BIT_AND,
+    OP_BIT_OR,
+    OP_BIT_XOR,
+    OP_SHL,
+    OP_SHR
+}
+
+enum UnOp {
+    UOP_NEG = 1,
+    UOP_NOT,
+    UOP_BIT_NOT,
+    UOP_DEREF,
+    UOP_ADDR_OF
+}
+
+enum ExprKind {
+    EX_INT = 1,
+    EX_FLOAT,
+    EX_STR,
+    EX_CHAR,
+    EX_BOOL,
+    EX_NULL,
+    EX_IDENT,
+    EX_BINARY,
+    EX_UNARY,
+    EX_CALL,
+    EX_ARRAY_LIT,
+    EX_STRUCT_LIT,
+    EX_INDEX,
+    EX_MEMBER,
+    EX_ARROW,
+    EX_ASSIGN,
+    EX_ASSIGN_LVALUE,
+    EX_ASSIGN_OP,
+    EX_INC_DEC,
+    EX_CAST,
+    EX_SIZEOF,
+    EX_SIZEOF_EXPR
+}
+
+struct ExprNode {
+    kind: int;
+    int_val: int;
+    float_bits: int;
+    str_val: string;
+    op: int;
+    left: *ExprNode;
+    right: *ExprNode;
+    ty: *TypeInfo;
+    list: PtrVec;
+    names: PtrVec;
+    postfix: bool;
+}
+
+enum StmtKind {
+    ST_LET = 1,
+    ST_VAR,
+    ST_ASSIGN,
+    ST_FUNC,
+    ST_STRUCT,
+    ST_ENUM,
+    ST_IF,
+    ST_WHILE,
+    ST_DO_WHILE,
+    ST_SWITCH,
+    ST_FOR,
+    ST_RETURN,
+    ST_BREAK,
+    ST_CONTINUE,
+    ST_EXPR,
+    ST_BLOCK,
+    ST_ASM,
+    ST_LINE
+}
+
+struct SwitchCaseNode {
+    value: *ExprNode;
+    body: PtrVec;
+}
+
+struct StmtNode {
+    kind: int;
+    name: string;
+    ty: *TypeInfo;
+    expr: *ExprNode;
+    init_stmt: *StmtNode;
+    update_stmt: *StmtNode;
+    body: PtrVec;
+    else_body: PtrVec;
+    params: PtrVec;
+    param_types: PtrVec;
+    variadic: bool;
+    cases: PtrVec;
+    enum_vals: PtrVec;
+    line: int;
+}
+
+func mk_expr(a: *Arena, kind: int) -> *ExprNode {
+    let e: *ExprNode = cast<*ExprNode>(arena_alloc(a, sizeof(ExprNode)));
+    e->kind = kind;
+    return e;
+}
+
+func mk_stmt(a: *Arena, kind: int) -> *StmtNode {
+    let s: *StmtNode = cast<*StmtNode>(arena_alloc(a, sizeof(StmtNode)));
+    s->kind = kind;
+    return s;
+}
+
+func dump_stmts(stmts: *PtrVec, indent: int) {
+    for (var i: int = 0; i < stmts->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(stmts, i));
+        switch (s->kind) {
+            case ST_LINE:
+                break;
+            case ST_FUNC:
+                print("Func ", s->name, " params=", s->params.len, " variadic=", s->variadic, " ret=", ty_name(s->ty));
+                dump_stmts(&s->body, indent + 1);
+                break;
+            case ST_STRUCT:
+                print("Struct ", s->name, " fields=", s->params.len);
+                break;
+            case ST_ENUM:
+                print("Enum ", s->name, " values=", s->params.len);
+                break;
+            case ST_LET:
+                print("  Let ", s->name);
+                break;
+            case ST_VAR:
+                print("  Var ", s->name);
+                break;
+            case ST_IF:
+                print("  If");
+                dump_stmts(&s->body, indent + 1);
+                if (s->else_body.len > 0) {
+                    print("  Else");
+                    dump_stmts(&s->else_body, indent + 1);
+                }
+                break;
+            case ST_WHILE:
+                print("  While");
+                dump_stmts(&s->body, indent + 1);
+                break;
+            case ST_DO_WHILE:
+                print("  DoWhile");
+                dump_stmts(&s->body, indent + 1);
+                break;
+            case ST_FOR:
+                print("  For");
+                dump_stmts(&s->body, indent + 1);
+                break;
+            case ST_SWITCH:
+                print("  Switch cases=", s->cases.len);
+                break;
+            case ST_RETURN:
+                print("  Return");
+                break;
+            case ST_BREAK:
+                print("  Break");
+                break;
+            case ST_CONTINUE:
+                print("  Continue");
+                break;
+            case ST_ASM:
+                print("  Asm(...)");
+                break;
+            case ST_ASSIGN:
+                print("  Assign ", s->name);
+                break;
+            case ST_EXPR:
+                print("  Expr");
+                break;
+            case ST_BLOCK:
+                print("  Block");
+                dump_stmts(&s->body, indent + 1);
+                break;
+            default:
+                print("  Stmt(", s->kind, ")");
+                break;
+        }
+    }
+}
+
+struct StructField {
+    name: string;
+    ty: *TypeInfo;
+    off: int;
+}
+
+struct StructInfo {
+    name: string;
+    fields: PtrVec;
+    size: int;
+}
+
+struct GlobalVar {
+    name: string;
+    ty: *TypeInfo;
+    off: int;
+}
+
+struct FloatConst {
+    bits: int;
+    off: int;
+}
+

@@ -1,0 +1,947 @@
+// Textual + raw-hex inline assembler for `asm { ... }` blocks.
+// Mirrors `src/inline_asm.rs`.
+
+enum AsmSz {
+    SZ_1 = 1,
+    SZ_4 = 4,
+    SZ_8 = 8
+}
+
+enum AsmOpKind {
+    AOP_REG = 1,
+    AOP_XMM = 2,
+    AOP_IMM = 3,
+    AOP_MEM_DATA = 4,
+    AOP_MEM_BASE = 5,
+    AOP_LABEL = 6
+}
+
+struct AsmOp {
+    kind: int;
+    reg: int;
+    sz: int;
+    imm: int;
+    base: int;
+    has_index: bool;
+    index: int;
+    scale: int;
+    disp: int;
+    label: string;
+}
+
+struct AsmCtx {
+    arena: *Arena;
+    locals: StrMap;
+    globals: StrMap;
+    fns: *StrMap;
+    labels: StrMap;
+    has_error: bool;
+    error_msg: string;
+}
+
+func ia_fail(ctx: *AsmCtx, msg: string) {
+    if (!ctx->has_error) {
+        ctx->has_error = true;
+        ctx->error_msg = msg;
+    }
+}
+
+func ia_trim(a: *Arena, s: string) -> string {
+    let p: *byte = cast<*byte>(s);
+    let n: int = len(s);
+    var lo: int = 0;
+    while (lo < n && is_space(cast<int>(*(p + lo)))) { lo++; }
+    var hi: int = n;
+    while (hi > lo && is_space(cast<int>(*(p + hi - 1)))) { hi--; }
+    return arena_strndup(a, p + lo, hi - lo);
+}
+
+func ia_lower(a: *Arena, s: string) -> string {
+    let n: int = len(s);
+    let p: *byte = cast<*byte>(s);
+    let out: *byte = cast<*byte>(arena_alloc(a, n + 1));
+    for (var i: int = 0; i < n; i++) {
+        var c: int = cast<int>(*(p + i));
+        if (c >= 'A' && c <= 'Z') { c += 32; }
+        *(out + i) = cast<byte>(c);
+    }
+    *(out + n) = 0;
+    return cast<string>(out);
+}
+
+func ia_gpr(name: string, out_id: *int, out_sz: *int) -> bool {
+    if (str_eq(name, "rax")) { *out_id = 0; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rcx")) { *out_id = 1; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rdx")) { *out_id = 2; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rbx")) { *out_id = 3; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rsp")) { *out_id = 4; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rbp")) { *out_id = 5; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rsi")) { *out_id = 6; *out_sz = SZ_8; return true; }
+    if (str_eq(name, "rdi")) { *out_id = 7; *out_sz = SZ_8; return true; }
+
+    if (str_eq(name, "eax")) { *out_id = 0; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "ecx")) { *out_id = 1; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "edx")) { *out_id = 2; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "ebx")) { *out_id = 3; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "esp")) { *out_id = 4; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "ebp")) { *out_id = 5; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "esi")) { *out_id = 6; *out_sz = SZ_4; return true; }
+    if (str_eq(name, "edi")) { *out_id = 7; *out_sz = SZ_4; return true; }
+
+    if (str_eq(name, "al"))  { *out_id = 0; *out_sz = SZ_1; return true; }
+    if (str_eq(name, "cl"))  { *out_id = 1; *out_sz = SZ_1; return true; }
+    if (str_eq(name, "dl"))  { *out_id = 2; *out_sz = SZ_1; return true; }
+    if (str_eq(name, "bl"))  { *out_id = 3; *out_sz = SZ_1; return true; }
+    if (str_eq(name, "sil")) { *out_id = 6; *out_sz = SZ_1; return true; }
+    if (str_eq(name, "dil")) { *out_id = 7; *out_sz = SZ_1; return true; }
+
+    let n: int = len(name);
+    let p: *byte = cast<*byte>(name);
+    if (n >= 2 && *(p + 0) == 'r') {
+        var sz: int = SZ_8;
+        var end: int = n;
+        let last: int = cast<int>(*(p + n - 1));
+        if (last == 'd') { sz = SZ_4; end--; }
+        else if (last == 'b') { sz = SZ_1; end--; }
+        else if (last == 'w') { return false; }
+        if (end <= 1) { return false; }
+        for (var i: int = 1; i < end; i++) {
+            if (!is_digit(cast<int>(*(p + i)))) { return false; }
+        }
+        let num: int = parse_dec_i64(p + 1, end - 1);
+        if (num >= 8 && num <= 15) {
+            *out_id = num;
+            *out_sz = sz;
+            return true;
+        }
+    }
+    return false;
+}
+
+func ia_xmm(name: string, out_id: *int) -> bool {
+    let n: int = len(name);
+    let p: *byte = cast<*byte>(name);
+    if (n < 4 || *(p + 0) != 'x' || *(p + 1) != 'm' || *(p + 2) != 'm') { return false; }
+    for (var i: int = 3; i < n; i++) {
+        if (!is_digit(cast<int>(*(p + i)))) { return false; }
+    }
+    let num: int = parse_dec_i64(p + 3, n - 3);
+    if (num >= 0 && num <= 15) {
+        *out_id = num;
+        return true;
+    }
+    return false;
+}
+
+func ia_is_16bit(name: string) -> bool {
+    return str_eq(name, "ax") || str_eq(name, "bx") || str_eq(name, "cx") ||
+           str_eq(name, "dx") || str_eq(name, "si") || str_eq(name, "di") ||
+           str_eq(name, "bp") || str_eq(name, "sp");
+}
+
+func ia_cond(name: string) -> int {
+    if (str_eq(name, "je") || str_eq(name, "jz"))   { return CC_E; }
+    if (str_eq(name, "jne") || str_eq(name, "jnz")) { return CC_NE; }
+    if (str_eq(name, "jg"))                         { return CC_G; }
+    if (str_eq(name, "jge"))                        { return CC_GE; }
+    if (str_eq(name, "jl"))                         { return CC_L; }
+    if (str_eq(name, "jle"))                        { return CC_LE; }
+    if (str_eq(name, "ja"))                         { return CC_A; }
+    if (str_eq(name, "jae") || str_eq(name, "jnb")) { return CC_AE; }
+    if (str_eq(name, "jb"))                         { return CC_B; }
+    if (str_eq(name, "jbe"))                        { return CC_BE; }
+    if (str_eq(name, "js"))                         { return CC_S; }
+    if (str_eq(name, "jns"))                        { return CC_NS; }
+    if (str_eq(name, "jo"))                         { return CC_O; }
+    if (str_eq(name, "jno"))                        { return CC_NO; }
+    if (str_eq(name, "jp"))                         { return CC_P; }
+    if (str_eq(name, "jnp"))                        { return CC_NP; }
+    return -1;
+}
+
+func ia_parse_imm(s: string, out_val: *int) -> bool {
+    let t: string = s;
+    let p: *byte = cast<*byte>(t);
+    let n: int = len(t);
+    if (n == 0) { return false; }
+    var neg: bool = false;
+    var i: int = 0;
+    if (*(p + 0) == '-') { neg = true; i = 1; }
+    else if (*(p + 0) == '+') { i = 1; }
+    if (i >= n) { return false; }
+
+    var v: int = 0;
+    if (i + 2 <= n && *(p + i) == '0' && (*(p + i + 1) == 'x' || *(p + i + 1) == 'X')) {
+        i += 2;
+        if (i >= n) { return false; }
+        for (var j: int = i; j < n; j++) {
+            if (!is_hexdigit(cast<int>(*(p + j)))) { return false; }
+        }
+        v = parse_hex_i64(p + i, n - i);
+    } else if (i + 2 <= n && *(p + i) == '0' && (*(p + i + 1) == 'b' || *(p + i + 1) == 'B')) {
+        i += 2;
+        if (i >= n) { return false; }
+        for (var j: int = i; j < n; j++) {
+            let c: int = cast<int>(*(p + j));
+            if (c != '0' && c != '1') { return false; }
+            v = (v << 1) | (c - '0');
+        }
+    } else {
+        for (var j: int = i; j < n; j++) {
+            if (!is_digit(cast<int>(*(p + j)))) { return false; }
+        }
+        v = parse_dec_i64(p + i, n - i);
+    }
+    if (neg) { v = -v; }
+    *out_val = v;
+    return true;
+}
+
+func ia_strip_comment(a: *Arena, line: string) -> string {
+    let p: *byte = cast<*byte>(line);
+    let n: int = len(line);
+    var cut: int = n;
+    for (var i: int = 0; i < n; i++) {
+        if (*(p + i) == ';') { cut = i; break; }
+        if (*(p + i) == '/' && i + 1 < n && *(p + i + 1) == '/') { cut = i; break; }
+    }
+    return ia_trim(a, arena_strndup(a, p, cut));
+}
+
+func ia_is_hex_bytes(a: *Arena, line: string) -> bool {
+    let p: *byte = cast<*byte>(line);
+    let n: int = len(line);
+    var any: bool = false;
+    var i: int = 0;
+    while (i < n) {
+        while (i < n && (is_space(cast<int>(*(p + i))) || *(p + i) == ',')) { i++; }
+        if (i >= n) { break; }
+        let start: int = i;
+        while (i < n && !is_space(cast<int>(*(p + i))) && *(p + i) != ',') { i++; }
+        var tstart: int = start;
+        var tlen: int = i - start;
+        if (tlen >= 2 && *(p + tstart) == '0' && (*(p + tstart + 1) == 'x' || *(p + tstart + 1) == 'X')) {
+            tstart += 2;
+            tlen -= 2;
+        }
+        if (tlen == 0 || tlen > 2) { return false; }
+        for (var j: int = 0; j < tlen; j++) {
+            if (!is_hexdigit(cast<int>(*(p + tstart + j)))) { return false; }
+        }
+        any = true;
+    }
+    return any;
+}
+
+func ia_split_ops(a: *Arena, s: string) -> PtrVec {
+    var out: PtrVec = vec_new(4);
+    let p: *byte = cast<*byte>(s);
+    let n: int = len(s);
+    var depth: int = 0;
+    var start: int = 0;
+    for (var i: int = 0; i < n; i++) {
+        let c: int = cast<int>(*(p + i));
+        if (c == '[') { depth++; }
+        else if (c == ']') { depth--; }
+        else if (c == ',' && depth == 0) {
+            vec_push(&out, cast<int>(ia_trim(a, arena_strndup(a, p + start, i - start))));
+            start = i + 1;
+        }
+    }
+    let tail: string = ia_trim(a, arena_strndup(a, p + start, n - start));
+    if (len(tail) > 0) {
+        vec_push(&out, cast<int>(tail));
+    }
+    return out;
+}
+
+func ia_starts_kw(s: string, kw: string) -> bool {
+    let ns: int = len(s);
+    let nk: int = len(kw);
+    if (ns < nk) { return false; }
+    let ps: *byte = cast<*byte>(s);
+    let pk: *byte = cast<*byte>(kw);
+    for (var i: int = 0; i < nk; i++) {
+        if (*(ps + i) != *(pk + i)) { return false; }
+    }
+    if (ns == nk) { return true; }
+    return is_space(cast<int>(*(ps + nk)));
+}
+
+func ia_strip_size(ctx: *AsmCtx, s: string, out_sz: *int) -> string {
+    var cur: string = ia_trim(ctx->arena, s);
+    var sz: int = 0;
+    if (ia_starts_kw(cur, "byte")) { sz = SZ_1; cur = ia_trim(ctx->arena, arena_strndup(ctx->arena, cast<*byte>(cur) + 4, len(cur) - 4)); }
+    else if (ia_starts_kw(cur, "dword")) { sz = SZ_4; cur = ia_trim(ctx->arena, arena_strndup(ctx->arena, cast<*byte>(cur) + 5, len(cur) - 5)); }
+    else if (ia_starts_kw(cur, "qword")) { sz = SZ_8; cur = ia_trim(ctx->arena, arena_strndup(ctx->arena, cast<*byte>(cur) + 5, len(cur) - 5)); }
+    else if (ia_starts_kw(cur, "word")) { ia_fail(ctx, "asm: 16-bit (word) operands are not supported"); return ""; }
+
+    if (sz != 0 && ia_starts_kw(cur, "ptr")) {
+        cur = ia_trim(ctx->arena, arena_strndup(ctx->arena, cast<*byte>(cur) + 3, len(cur) - 3));
+    }
+    *out_sz = sz;
+    return cur;
+}
+
+func ia_parse_mem(ctx: *AsmCtx, inner: string, op: *AsmOp) {
+    let s: string = ia_trim(ctx->arena, inner);
+    if (len(s) == 0) { ia_fail(ctx, "asm: empty memory operand"); return; }
+
+    var base: int = -1;
+    var has_index: bool = false;
+    var index: int = 0;
+    var scale: int = 1;
+    var disp: int = 0;
+    var have_reg: bool = false;
+
+    let p: *byte = cast<*byte>(s);
+    let n: int = len(s);
+    var i: int = 0;
+    var neg: bool = false;
+
+    while (i < n) {
+        let start: int = i;
+        while (i < n && *(p + i) != '+' && *(p + i) != '-') { i++; }
+        let term: string = ia_trim(ctx->arena, arena_strndup(ctx->arena, p + start, i - start));
+        if (len(term) > 0) {
+            // check reg*scale
+            var star: int = -1;
+            let tp: *byte = cast<*byte>(term);
+            let tn: int = len(term);
+            for (var j: int = 0; j < tn; j++) {
+                if (*(tp + j) == '*') { star = j; break; }
+            }
+            if (star >= 0) {
+                let rname: string = ia_trim(ctx->arena, arena_strndup(ctx->arena, tp, star));
+                let sc_str: string = ia_trim(ctx->arena, arena_strndup(ctx->arena, tp + star + 1, tn - star - 1));
+                var rid: int = 0;
+                var rsz: int = 0;
+                if (!ia_gpr(rname, &rid, &rsz) || rsz != SZ_8) {
+                    ia_fail(ctx, "asm: bad index register");
+                    return;
+                }
+                var sc: int = 0;
+                if (!ia_parse_imm(sc_str, &sc) || (sc != 1 && sc != 2 && sc != 4 && sc != 8)) {
+                    ia_fail(ctx, "asm: bad scale");
+                    return;
+                }
+                has_index = true;
+                index = rid;
+                scale = sc;
+                have_reg = true;
+            } else {
+                var rid: int = 0;
+                var rsz: int = 0;
+                var iv: int = 0;
+                var off_v: int = 0;
+                if (ia_gpr(term, &rid, &rsz)) {
+                    if (rsz != SZ_8) { ia_fail(ctx, "asm: address register must be 64-bit"); return; }
+                    if (base < 0) { base = rid; }
+                    else if (!has_index) { has_index = true; index = rid; scale = 1; }
+                    else { ia_fail(ctx, "asm: too many registers in memory operand"); return; }
+                    have_reg = true;
+                } else if (ia_parse_imm(term, &iv)) {
+                    if (neg) { disp -= iv; } else { disp += iv; }
+                } else if (map_get(&ctx->locals, term, &off_v)) {
+                    if (base >= 0 && base != RBP) { ia_fail(ctx, "asm: local needs rbp addressing"); return; }
+                    base = RBP;
+                    if (neg) { disp -= off_v; } else { disp += off_v; }
+                    have_reg = true;
+                } else if (map_get(&ctx->globals, term, &off_v)) {
+                    if (have_reg || disp != 0) { ia_fail(ctx, "asm: global cannot combine with other terms"); return; }
+                    op->kind = AOP_MEM_DATA;
+                    op->imm = off_v;
+                    return;
+                } else {
+                    ia_fail(ctx, str_concat(ctx->arena, "asm: unknown symbol ", term));
+                    return;
+                }
+            }
+        }
+        if (i < n) {
+            neg = *(p + i) == '-';
+            i++;
+        }
+    }
+
+    if (base < 0) {
+        ia_fail(ctx, "asm: memory operand needs a base register or global");
+        return;
+    }
+    op->kind = AOP_MEM_BASE;
+    op->base = base;
+    op->has_index = has_index;
+    op->index = index;
+    op->scale = scale;
+    op->disp = disp;
+}
+
+func ia_parse_op(ctx: *AsmCtx, raw: string) -> AsmOp {
+    var op: AsmOp = AsmOp {
+        kind: 0, reg: 0, sz: SZ_8, imm: 0,
+        base: 0, has_index: false, index: 0, scale: 1, disp: 0, label: ""
+    };
+    var hint: int = 0;
+    let s: string = ia_strip_size(ctx, raw, &hint);
+    if (ctx->has_error) { return op; }
+    let n: int = len(s);
+    if (n == 0) { ia_fail(ctx, "asm: empty operand"); return op; }
+
+    let p: *byte = cast<*byte>(s);
+    if (*(p + 0) == '[') {
+        if (*(p + n - 1) != ']') { ia_fail(ctx, "asm: missing ']'"); return op; }
+        let inner: string = arena_strndup(ctx->arena, p + 1, n - 2);
+        if (hint != 0) { op.sz = hint; } else { op.sz = SZ_8; }
+        ia_parse_mem(ctx, inner, &op);
+        return op;
+    }
+
+    let low: string = ia_lower(ctx->arena, s);
+    if (ia_is_16bit(low)) { ia_fail(ctx, "asm: 16-bit registers are not supported"); return op; }
+    var rid: int = 0;
+    var rsz: int = 0;
+    if (ia_gpr(low, &rid, &rsz)) {
+        op.kind = AOP_REG;
+        op.reg = rid;
+        op.sz = rsz;
+        return op;
+    }
+    var xid: int = 0;
+    if (ia_xmm(low, &xid)) {
+        op.kind = AOP_XMM;
+        op.reg = xid;
+        return op;
+    }
+    var iv: int = 0;
+    if (ia_parse_imm(s, &iv)) {
+        op.kind = AOP_IMM;
+        op.imm = iv;
+        return op;
+    }
+    op.kind = AOP_LABEL;
+    op.label = s;
+    return op;
+}
+
+func ia_label_target(ctx: *AsmCtx, name: string) -> int {
+    var l: int = 0;
+    if (map_get(&ctx->labels, name, &l)) { return l; }
+    if (map_get(ctx->fns, name, &l)) { return l; }
+    ia_fail(ctx, str_concat(ctx->arena, "asm: undefined label ", name));
+    return 0;
+}
+
+func ia_emit_load(as_: *Asm, d: int, m: *AsmOp, sz: int) {
+    if (m->kind == AOP_MEM_DATA) {
+        if (sz == SZ_8) { asm_load_rip(as_, d, FIX_DATA, m->imm); }
+        else if (sz == SZ_4) { asm_rip1(as_, 0x8B, false, d, FIX_DATA, m->imm); }
+        else { asm_load8zx_rip(as_, d, FIX_DATA, m->imm); }
+        return;
+    }
+    let w: bool = sz == SZ_8;
+    if (sz == SZ_1) {
+        if (m->has_index) { asm_emit_mem8_sib2(as_, 0x0F, 0xB6, d, m->base, m->index, m->scale, m->disp); }
+        else { asm_emit_mem8_2(as_, 0x0F, 0xB6, d, m->base, m->disp); }
+    } else {
+        if (m->has_index) { asm_emit_mem_sib1(as_, 0x8B, w, d, m->base, m->index, m->scale, m->disp); }
+        else { asm_mem1(as_, 0x8B, w, d, m->base, m->disp); }
+    }
+}
+
+func ia_emit_store(as_: *Asm, m: *AsmOp, s: int, sz: int) {
+    if (m->kind == AOP_MEM_DATA) {
+        if (sz == SZ_8) { asm_store_rip(as_, s, FIX_DATA, m->imm); }
+        else if (sz == SZ_4) { asm_rip1(as_, 0x89, false, s, FIX_DATA, m->imm); }
+        else { asm_store_rip8(as_, s, FIX_DATA, m->imm); }
+        return;
+    }
+    let w: bool = sz == SZ_8;
+    if (sz == SZ_1) {
+        if (m->has_index) { asm_emit_mem8_sib1(as_, 0x88, s, m->base, m->index, m->scale, m->disp); }
+        else { asm_emit_mem8_1(as_, 0x88, s, m->base, m->disp); }
+    } else {
+        if (m->has_index) { asm_emit_mem_sib1(as_, 0x89, w, s, m->base, m->index, m->scale, m->disp); }
+        else { asm_mem1(as_, 0x89, w, s, m->base, m->disp); }
+    }
+}
+
+func ia_emit_imm_to_mem(as_: *Asm, m: *AsmOp, sz: int, v: int) {
+    if (m->kind == AOP_MEM_DATA) {
+        if (sz == SZ_8) {
+            asm_emit_rip_after1(as_, true, 0, m->imm, 0xC7, 4);
+            buf_push_u32(&as_->code, v);
+        } else if (sz == SZ_4) {
+            asm_emit_rip_after1(as_, false, 0, m->imm, 0xC7, 4);
+            buf_push_u32(&as_->code, v);
+        } else {
+            asm_emit_rip_after1(as_, false, 0, m->imm, 0xC6, 1);
+            buf_push(&as_->code, v & 0xFF);
+        }
+        return;
+    }
+    if (sz == SZ_1) {
+        if (m->has_index) { asm_emit_mem8_sib1(as_, 0xC6, 0, m->base, m->index, m->scale, m->disp); }
+        else { asm_emit_mem8_1(as_, 0xC6, 0, m->base, m->disp); }
+        buf_push(&as_->code, v & 0xFF);
+    } else {
+        let w: bool = sz == SZ_8;
+        if (m->has_index) { asm_emit_mem_sib1(as_, 0xC7, w, 0, m->base, m->index, m->scale, m->disp); }
+        else { asm_mem1(as_, 0xC7, w, 0, m->base, m->disp); }
+        buf_push_u32(&as_->code, v);
+    }
+}
+
+func ia_emit_alu_mem_imm(as_: *Asm, m: *AsmOp, sz: int, digit: int, v: int) {
+    if (m->kind == AOP_MEM_DATA) {
+        if (sz == SZ_1) {
+            asm_emit_rip_after1(as_, false, digit, m->imm, 0x80, 1);
+            buf_push(&as_->code, v & 0xFF);
+        } else {
+            asm_emit_rip_after1(as_, sz == SZ_8, digit, m->imm, 0x81, 4);
+            buf_push_u32(&as_->code, v);
+        }
+        return;
+    }
+    if (sz == SZ_1) {
+        if (m->has_index) { asm_emit_mem8_sib1(as_, 0x80, digit, m->base, m->index, m->scale, m->disp); }
+        else { asm_emit_mem8_1(as_, 0x80, digit, m->base, m->disp); }
+        buf_push(&as_->code, v & 0xFF);
+    } else {
+        let w: bool = sz == SZ_8;
+        if (m->has_index) { asm_emit_mem_sib1(as_, 0x81, w, digit, m->base, m->index, m->scale, m->disp); }
+        else { asm_mem1(as_, 0x81, w, digit, m->base, m->disp); }
+        buf_push_u32(&as_->code, v);
+    }
+}
+
+func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
+    if (str_eq(mn, "ret"))     { asm_ret(as_); return; }
+    if (str_eq(mn, "leave"))   { asm_leave(as_); return; }
+    if (str_eq(mn, "syscall")) { asm_syscall(as_); return; }
+    if (str_eq(mn, "nop"))     { asm_nop(as_); return; }
+    if (str_eq(mn, "int3"))    { asm_int3(as_); return; }
+    if (str_eq(mn, "ud2"))     { asm_ud2(as_); return; }
+    if (str_eq(mn, "cpuid"))   { asm_cpuid(as_); return; }
+    if (str_eq(mn, "rdtsc"))   { asm_rdtsc(as_); return; }
+    if (str_eq(mn, "cqo") || str_eq(mn, "cdq")) { asm_cqo(as_); return; }
+
+    var op0: *AsmOp = null;
+    var op1: *AsmOp = null;
+    if (ops->len >= 1) { op0 = cast<*AsmOp>(vec_get(ops, 0)); }
+    if (ops->len >= 2) { op1 = cast<*AsmOp>(vec_get(ops, 1)); }
+
+    if (str_eq(mn, "jmp")) {
+        if (op0 != null && op0->kind == AOP_LABEL) {
+            let t: int = ia_label_target(ctx, op0->label);
+            if (!ctx->has_error) { asm_jmp(as_, t); }
+            return;
+        }
+        if (op0 != null && op0->kind == AOP_REG) {
+            asm_rr1(as_, 0xFF, false, 4, op0->reg);
+            return;
+        }
+        ia_fail(ctx, "asm: jmp needs a label or register");
+        return;
+    }
+
+    let cc: int = ia_cond(mn);
+    if (cc >= 0) {
+        if (op0 != null && op0->kind == AOP_LABEL) {
+            let t: int = ia_label_target(ctx, op0->label);
+            if (!ctx->has_error) { asm_jcc(as_, cc, t); }
+            return;
+        }
+        ia_fail(ctx, "asm: jcc needs a label");
+        return;
+    }
+
+    if (len(mn) >= 4 && *(cast<*byte>(mn)) == 's' && *(cast<*byte>(mn) + 1) == 'e' && *(cast<*byte>(mn) + 2) == 't') {
+        let rest: string = arena_strndup(ctx->arena, cast<*byte>(mn) + 3, len(mn) - 3);
+        let scc: int = ia_cond(str_concat(ctx->arena, "j", rest));
+        if (scc >= 0) {
+            if (op0 != null && op0->kind == AOP_REG && op0->sz == SZ_1) {
+                asm_setcc_r(as_, scc, op0->reg);
+                return;
+            }
+            ia_fail(ctx, "asm: setcc needs an 8-bit register");
+            return;
+        }
+    }
+
+    if (str_eq(mn, "call")) {
+        if (op0 != null && op0->kind == AOP_LABEL) {
+            let t: int = ia_label_target(ctx, op0->label);
+            if (!ctx->has_error) { asm_call_rel(as_, t); }
+            return;
+        }
+        if (op0 != null && op0->kind == AOP_REG) {
+            asm_call_r(as_, op0->reg);
+            return;
+        }
+        ia_fail(ctx, "asm: call needs a label or register");
+        return;
+    }
+
+    if (str_eq(mn, "push")) {
+        if (op0 != null && op0->kind == AOP_REG) { asm_push_r(as_, op0->reg); return; }
+        if (op0 != null && op0->kind == AOP_IMM) { asm_push_imm32(as_, op0->imm); return; }
+        ia_fail(ctx, "asm: push needs reg or imm");
+        return;
+    }
+    if (str_eq(mn, "pop")) {
+        if (op0 != null && op0->kind == AOP_REG) { asm_pop_r(as_, op0->reg); return; }
+        ia_fail(ctx, "asm: pop needs reg");
+        return;
+    }
+
+    // SSE2
+    var sse_pfx: int = 0;
+    var sse_op1: int = 0;
+    if (str_eq(mn, "movsd"))        { sse_pfx = 0xF2; sse_op1 = 0x10; }
+    else if (str_eq(mn, "addsd"))   { sse_pfx = 0xF2; sse_op1 = 0x58; }
+    else if (str_eq(mn, "subsd"))   { sse_pfx = 0xF2; sse_op1 = 0x5C; }
+    else if (str_eq(mn, "mulsd"))   { sse_pfx = 0xF2; sse_op1 = 0x59; }
+    else if (str_eq(mn, "divsd"))   { sse_pfx = 0xF2; sse_op1 = 0x5E; }
+    else if (str_eq(mn, "ucomisd")) { sse_pfx = 0x66; sse_op1 = 0x2E; }
+    if (sse_pfx != 0) {
+        if (op0 == null || op1 == null) { ia_fail(ctx, "asm: sse needs 2 operands"); return; }
+        if (op0->kind == AOP_XMM && op1->kind == AOP_XMM) {
+            if (str_eq(mn, "movsd")) { asm_movsd_xmm_xmm(as_, op0->reg, op1->reg); }
+            else if (str_eq(mn, "addsd")) { asm_addsd(as_, op0->reg, op1->reg); }
+            else if (str_eq(mn, "subsd")) { asm_subsd(as_, op0->reg, op1->reg); }
+            else if (str_eq(mn, "mulsd")) { asm_mulsd(as_, op0->reg, op1->reg); }
+            else if (str_eq(mn, "divsd")) { asm_divsd(as_, op0->reg, op1->reg); }
+            else { asm_ucomisd(as_, op0->reg, op1->reg); }
+            return;
+        }
+        if (op0->kind == AOP_XMM && op1->kind == AOP_MEM_BASE && !op1->has_index) {
+            asm_sse_m(as_, sse_pfx, false, op0->reg, op1->base, op1->disp, 0x0F, sse_op1);
+            return;
+        }
+        if (op0->kind == AOP_XMM && op1->kind == AOP_MEM_DATA) {
+            asm_sse_rip(as_, sse_pfx, false, op0->reg, FIX_DATA, op1->imm, 0x0F, sse_op1);
+            return;
+        }
+        if (op0->kind == AOP_MEM_BASE && !op0->has_index && op1->kind == AOP_XMM && str_eq(mn, "movsd")) {
+            asm_movsd_mem_xmm(as_, op0->base, op0->disp, op1->reg);
+            return;
+        }
+        if (op0->kind == AOP_MEM_DATA && op1->kind == AOP_XMM && str_eq(mn, "movsd")) {
+            asm_movsd_mem_xmm_rip(as_, FIX_DATA, op0->imm, op1->reg);
+            return;
+        }
+        ia_fail(ctx, "asm: bad operands for sse instruction");
+        return;
+    }
+
+    if (str_eq(mn, "cvtsi2sd")) {
+        if (op0 != null && op1 != null && op0->kind == AOP_XMM && op1->kind == AOP_REG) { asm_cvtsi2sd(as_, op0->reg, op1->reg); return; }
+        ia_fail(ctx, "asm: cvtsi2sd needs xmm, reg64"); return;
+    }
+    if (str_eq(mn, "cvttsd2si")) {
+        if (op0 != null && op1 != null && op0->kind == AOP_REG && op1->kind == AOP_XMM) { asm_cvttsd2si(as_, op0->reg, op1->reg); return; }
+        ia_fail(ctx, "asm: cvttsd2si needs reg64, xmm"); return;
+    }
+    if (str_eq(mn, "movq")) {
+        if (op0 != null && op1 != null && op0->kind == AOP_XMM && op1->kind == AOP_REG) { asm_movq_xmm_r64(as_, op0->reg, op1->reg); return; }
+        if (op0 != null && op1 != null && op0->kind == AOP_REG && op1->kind == AOP_XMM) { asm_movq_r64_xmm(as_, op0->reg, op1->reg); return; }
+        ia_fail(ctx, "asm: movq needs xmm, reg64 or reg64, xmm"); return;
+    }
+
+    if (str_eq(mn, "idiv") || str_eq(mn, "div") || str_eq(mn, "neg") || str_eq(mn, "not") || str_eq(mn, "inc") || str_eq(mn, "dec")) {
+        if (op0 == null || op0->kind != AOP_REG) { ia_fail(ctx, "asm: unary needs register"); return; }
+        if (str_eq(mn, "idiv")) { asm_idiv_r(as_, op0->reg); }
+        else if (str_eq(mn, "div")) { asm_div_r(as_, op0->reg); }
+        else if (str_eq(mn, "neg")) { asm_neg_r(as_, op0->reg); }
+        else if (str_eq(mn, "not")) { asm_not_r(as_, op0->reg); }
+        else if (str_eq(mn, "inc")) { asm_inc_r(as_, op0->reg); }
+        else { asm_dec_r(as_, op0->reg); }
+        return;
+    }
+
+    if (op0 == null || op1 == null) {
+        ia_fail(ctx, str_concat(ctx->arena, "asm: unknown or incomplete instruction ", mn));
+        return;
+    }
+
+    if (str_eq(mn, "mov")) {
+        if (op0->kind == AOP_REG && op1->kind == AOP_REG) {
+            if (op0->sz == SZ_8) { asm_mov_rr(as_, op0->reg, op1->reg); }
+            else if (op0->sz == SZ_4) { asm_rr1(as_, 0x89, false, op1->reg, op0->reg); }
+            else { asm_mov_rr8(as_, op0->reg, op1->reg); }
+            return;
+        }
+        if (op0->kind == AOP_REG && op1->kind == AOP_IMM) {
+            if (op0->sz == SZ_8) { asm_mov_imm64(as_, op0->reg, op1->imm); }
+            else if (op0->sz == SZ_4) { asm_mov_imm32_reg(as_, op0->reg, op1->imm); }
+            else { asm_mov_imm8_reg(as_, op0->reg, op1->imm); }
+            return;
+        }
+        if (op0->kind == AOP_REG && (op1->kind == AOP_MEM_BASE || op1->kind == AOP_MEM_DATA)) {
+            ia_emit_load(as_, op0->reg, op1, op0->sz);
+            return;
+        }
+        if ((op0->kind == AOP_MEM_BASE || op0->kind == AOP_MEM_DATA) && op1->kind == AOP_REG) {
+            ia_emit_store(as_, op0, op1->reg, op0->sz);
+            return;
+        }
+        if ((op0->kind == AOP_MEM_BASE || op0->kind == AOP_MEM_DATA) && op1->kind == AOP_IMM) {
+            ia_emit_imm_to_mem(as_, op0, op0->sz, op1->imm);
+            return;
+        }
+        ia_fail(ctx, "asm: unsupported mov operands");
+        return;
+    }
+
+    if (str_eq(mn, "movzx")) {
+        if (op0->kind == AOP_REG && op1->kind == AOP_REG && op1->sz == SZ_1) {
+            asm_movzx_rr8(as_, op0->reg, op1->reg);
+            return;
+        }
+        if (op0->kind == AOP_REG && (op1->kind == AOP_MEM_BASE || op1->kind == AOP_MEM_DATA)) {
+            ia_emit_load(as_, op0->reg, op1, SZ_1);
+            return;
+        }
+        ia_fail(ctx, "asm: movzx needs reg, reg8/mem8");
+        return;
+    }
+
+    if (str_eq(mn, "lea")) {
+        if (op0->kind == AOP_REG && op1->kind == AOP_MEM_BASE) {
+            let w: bool = op0->sz == SZ_8;
+            if (op1->has_index) { asm_emit_mem_sib1(as_, 0x8D, w, op0->reg, op1->base, op1->index, op1->scale, op1->disp); }
+            else { asm_mem1(as_, 0x8D, w, op0->reg, op1->base, op1->disp); }
+            return;
+        }
+        if (op0->kind == AOP_REG && op1->kind == AOP_MEM_DATA) {
+            asm_rip1(as_, 0x8D, op0->sz == SZ_8, op0->reg, FIX_DATA, op1->imm);
+            return;
+        }
+        ia_fail(ctx, "asm: lea needs reg, [mem]");
+        return;
+    }
+
+    var digit: int = -1;
+    var opcode: int = 0;
+    if (str_eq(mn, "add"))      { digit = 0; opcode = 0x01; }
+    else if (str_eq(mn, "sub")) { digit = 5; opcode = 0x29; }
+    else if (str_eq(mn, "and")) { digit = 4; opcode = 0x21; }
+    else if (str_eq(mn, "or"))  { digit = 1; opcode = 0x09; }
+    else if (str_eq(mn, "xor")) { digit = 6; opcode = 0x31; }
+    else if (str_eq(mn, "cmp")) { digit = 7; opcode = 0x39; }
+    if (digit >= 0) {
+        if (op0->kind == AOP_REG && op1->kind == AOP_REG) {
+            var opb: int = opcode;
+            if (op0->sz == SZ_1) { opb--; }
+            asm_rr1(as_, opb, op0->sz == SZ_8, op1->reg, op0->reg);
+            return;
+        }
+        if (op0->kind == AOP_REG && op1->kind == AOP_IMM) {
+            if (op0->sz == SZ_1) { asm_alu_imm8(as_, digit, op0->reg, op1->imm); }
+            else { asm_alu_imm(as_, op0->sz == SZ_8, digit, op0->reg, op1->imm); }
+            return;
+        }
+        if (op0->kind == AOP_REG && (op1->kind == AOP_MEM_BASE || op1->kind == AOP_MEM_DATA)) {
+            var opb: int = opcode;
+            if (op0->sz == SZ_1) { opb--; }
+            let w: bool = op0->sz == SZ_8;
+            if (op1->kind == AOP_MEM_DATA) { asm_rip1(as_, opb, w, op0->reg, FIX_DATA, op1->imm); }
+            else if (op1->has_index) { asm_emit_mem_sib1(as_, opb, w, op0->reg, op1->base, op1->index, op1->scale, op1->disp); }
+            else { asm_mem1(as_, opb, w, op0->reg, op1->base, op1->disp); }
+            return;
+        }
+        if ((op0->kind == AOP_MEM_BASE || op0->kind == AOP_MEM_DATA) && op1->kind == AOP_REG) {
+            var opb: int = opcode;
+            if (op0->sz == SZ_1) { opb--; }
+            let w: bool = op0->sz == SZ_8;
+            if (op0->kind == AOP_MEM_DATA) { asm_rip1(as_, opb, w, op1->reg, FIX_DATA, op0->imm); }
+            else if (op0->has_index) { asm_emit_mem_sib1(as_, opb, w, op1->reg, op0->base, op0->index, op0->scale, op0->disp); }
+            else { asm_mem1(as_, opb, w, op1->reg, op0->base, op0->disp); }
+            return;
+        }
+        if ((op0->kind == AOP_MEM_BASE || op0->kind == AOP_MEM_DATA) && op1->kind == AOP_IMM) {
+            ia_emit_alu_mem_imm(as_, op0, op0->sz, digit, op1->imm);
+            return;
+        }
+        ia_fail(ctx, "asm: unsupported alu operands");
+        return;
+    }
+
+    if (str_eq(mn, "test")) {
+        if (op0->kind == AOP_REG && op1->kind == AOP_REG) {
+            asm_rr1(as_, 0x85, op0->sz == SZ_8, op1->reg, op0->reg);
+            return;
+        }
+        if (op0->kind == AOP_REG && op1->kind == AOP_IMM) {
+            asm_test_imm(as_, op0->sz == SZ_8, op0->reg, op1->imm);
+            return;
+        }
+        if (op0->kind == AOP_MEM_BASE && op1->kind == AOP_IMM) {
+            if (op0->has_index) { asm_emit_mem_sib1(as_, 0xF7, op0->sz == SZ_8, 0, op0->base, op0->index, op0->scale, op0->disp); }
+            else { asm_mem1(as_, 0xF7, op0->sz == SZ_8, 0, op0->base, op0->disp); }
+            buf_push_u32(&as_->code, op1->imm);
+            return;
+        }
+        if (op0->kind == AOP_MEM_DATA && op1->kind == AOP_IMM) {
+            asm_emit_rip_after1(as_, op0->sz == SZ_8, 0, op0->imm, 0xF7, 4);
+            buf_push_u32(&as_->code, op1->imm);
+            return;
+        }
+        ia_fail(ctx, "asm: unsupported test operands");
+        return;
+    }
+
+    if (str_eq(mn, "imul")) {
+        if (op0->kind == AOP_REG && op1->kind == AOP_REG) { asm_imul_rr(as_, op0->reg, op1->reg); return; }
+        if (op0->kind == AOP_REG && op1->kind == AOP_IMM) { asm_imul_imm(as_, op0->sz == SZ_8, op0->reg, op1->imm); return; }
+        if (op0->kind == AOP_REG && op1->kind == AOP_MEM_BASE) {
+            if (op1->has_index) { asm_emit_mem_sib2(as_, 0x0F, 0xAF, true, op0->reg, op1->base, op1->index, op1->scale, op1->disp); }
+            else { asm_mem2(as_, 0x0F, 0xAF, true, op0->reg, op1->base, op1->disp); }
+            return;
+        }
+        ia_fail(ctx, "asm: unsupported imul operands");
+        return;
+    }
+
+    if (str_eq(mn, "shl") || str_eq(mn, "shr") || str_eq(mn, "sar")) {
+        var sd: int = 4;
+        if (str_eq(mn, "shr")) { sd = 5; }
+        else if (str_eq(mn, "sar")) { sd = 7; }
+        if (op0->kind == AOP_REG && op1->kind == AOP_IMM) { asm_shift_imm(as_, op0->sz == SZ_8, sd, op0->reg, op1->imm); return; }
+        if (op0->kind == AOP_REG && op1->kind == AOP_REG && op1->reg == RCX && op1->sz == SZ_1) {
+            asm_shift_cl(as_, op0->sz == SZ_8, sd, op0->reg);
+            return;
+        }
+        ia_fail(ctx, "asm: shift needs reg, imm/cl");
+        return;
+    }
+
+    ia_fail(ctx, str_concat(ctx->arena, "asm: unknown instruction ", mn));
+}
+
+func ia_assemble(cg: *Codegen, text: string) -> bool {
+    var ctx: AsmCtx = AsmCtx {
+        arena: cg->arena,
+        locals: map_new(32),
+        globals: map_new(32),
+        fns: &cg->fn_labels,
+        labels: map_new(16),
+        has_error: false,
+        error_msg: ""
+    };
+
+    // Snapshot visible locals (outermost to innermost)
+    var scopes_list: PtrVec = vec_new(8);
+    var cur: *CgScope = cg->scope;
+    while (cur != null) { vec_push(&scopes_list, cast<int>(cur)); cur = cur->prev; }
+    var si: int = scopes_list.len - 1;
+    while (si >= 0) {
+        let sc: *CgScope = cast<*CgScope>(vec_get(&scopes_list, si));
+        for (var vi: int = 0; vi < sc->vars.len; vi++) {
+            let lv: *LocalVar = cast<*LocalVar>(vec_get(&sc->vars, vi));
+            map_set(&ctx.locals, lv->name, -lv->off);
+        }
+        si--;
+    }
+    vec_free(&scopes_list);
+
+    // Snapshot globals
+    for (var gi: int = 0; gi < cg->globals.cap; gi++) {
+        let e: *StrMapEntry = cg->globals.entries + gi;
+        if (e->used != 0) {
+            let gv: *GlobalVar = cast<*GlobalVar>(e->val);
+            map_set(&ctx.globals, gv->name, gv->off);
+        }
+    }
+
+    // Split text into lines once
+    var lines: PtrVec = vec_new(32);
+    let tp: *byte = cast<*byte>(text);
+    let tn: int = len(text);
+    var pos: int = 0;
+    while (pos < tn) {
+        let lstart: int = pos;
+        while (pos < tn && *(tp + pos) != '\n') { pos++; }
+        let raw_line: string = ia_trim(cg->arena, arena_strndup(cg->arena, tp + lstart, pos - lstart));
+        let line: string = ia_strip_comment(cg->arena, raw_line);
+        if (len(line) > 0) {
+            vec_push(&lines, cast<int>(line));
+        }
+        if (pos < tn && *(tp + pos) == '\n') { pos++; }
+    }
+
+    // Pass 1: collect labels
+    for (var li: int = 0; li < lines.len; li++) {
+        let line: string = cast<string>(vec_get(&lines, li));
+        let ln: int = len(line);
+        let lp: *byte = cast<*byte>(line);
+        if (*(lp + ln - 1) == ':') {
+            let lname: string = ia_trim(cg->arena, arena_strndup(cg->arena, lp, ln - 1));
+            if (len(lname) == 0) { ia_fail(&ctx, "asm: empty label name"); break; }
+            if (map_has(&ctx.labels, lname)) { ia_fail(&ctx, "asm: duplicate label"); break; }
+            let lid: int = asm_label(&cg->as_);
+            map_set(&ctx.labels, lname, lid);
+        }
+    }
+
+    // Pass 2: emit
+    for (var li: int = 0; li < lines.len && !ctx.has_error; li++) {
+        let line: string = cast<string>(vec_get(&lines, li));
+        let ln: int = len(line);
+        let lp: *byte = cast<*byte>(line);
+        if (*(lp + ln - 1) == ':') {
+            let lname: string = ia_trim(cg->arena, arena_strndup(cg->arena, lp, ln - 1));
+            var lid: int = 0;
+            map_get(&ctx.labels, lname, &lid);
+            asm_bind(&cg->as_, lid);
+            continue;
+        }
+        if (ia_is_hex_bytes(cg->arena, line)) {
+            var hi: int = 0;
+            while (hi < ln) {
+                while (hi < ln && (is_space(cast<int>(*(lp + hi))) || *(lp + hi) == ',')) { hi++; }
+                if (hi >= ln) { break; }
+                let hstart: int = hi;
+                while (hi < ln && !is_space(cast<int>(*(lp + hi))) && *(lp + hi) != ',') { hi++; }
+                var tstart: int = hstart;
+                var tlen: int = hi - hstart;
+                if (tlen >= 2 && *(lp + tstart) == '0' && (*(lp + tstart + 1) == 'x' || *(lp + tstart + 1) == 'X')) {
+                    tstart += 2;
+                    tlen -= 2;
+                }
+                buf_push(&cg->as_.code, parse_hex_i64(lp + tstart, tlen));
+            }
+            continue;
+        }
+
+        // mnemonic + operands
+        var ws: int = 0;
+        while (ws < ln && !is_space(cast<int>(*(lp + ws)))) { ws++; }
+        let mn: string = ia_lower(cg->arena, arena_strndup(cg->arena, lp, ws));
+        let rest: string = ia_trim(cg->arena, arena_strndup(cg->arena, lp + ws, ln - ws));
+        var ops: PtrVec = vec_new(4);
+        if (len(rest) > 0) {
+            let op_strs: PtrVec = ia_split_ops(cg->arena, rest);
+            for (var oi: int = 0; oi < op_strs.len && !ctx.has_error; oi++) {
+                let op_ptr: *AsmOp = cast<*AsmOp>(arena_alloc(cg->arena, sizeof(AsmOp)));
+                *op_ptr = ia_parse_op(&ctx, cast<string>(vec_get(&op_strs, oi)));
+                vec_push(&ops, cast<int>(op_ptr));
+            }
+            vec_free(&op_strs);
+        }
+        if (!ctx.has_error) {
+            ia_emit_insn(&ctx, &cg->as_, mn, &ops);
+        }
+        vec_free(&ops);
+    }
+
+    vec_free(&lines);
+    free(ctx.locals.entries);
+    free(ctx.globals.entries);
+    free(ctx.labels.entries);
+    if (ctx.has_error) {
+        cg_fail(cg, ctx.error_msg);
+        return false;
+    }
+    return true;
+}

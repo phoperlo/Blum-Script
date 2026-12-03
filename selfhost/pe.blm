@@ -1,0 +1,515 @@
+// Minimal PE32+ (Windows x64 console executable) writer.
+// Mirrors `src/abi.rs` and `src/pe.rs`.
+
+enum AbiConst {
+    D_STDOUT = 0,
+    D_CHARBUF = 8,
+    D_INBUF = 16,
+    INBUF_LEN = 1024,
+    D_ARGC = 1040,
+    D_ARGV = 1048,
+    D_GLOBALS = 1056,
+
+    I_GETSTDHANDLE = 0,
+    I_WRITEFILE = 1,
+    I_EXITPROCESS = 2,
+    I_GETPROCESSHEAP = 3,
+    I_HEAPALLOC = 4,
+    I_HEAPFREE = 5,
+    I_READFILE = 6,
+    I_CREATEFILEA = 7,
+    I_CLOSEHANDLE = 8,
+    I_GETFILESIZEEX = 9,
+    I_GETCOMMANDLINEW = 10,
+    I_WIDECHARTOMULTIBYTE = 11
+}
+
+func pe_align_up(v: int, a: int) -> int {
+    if (v == 0) { return 0; }
+    return ((v + a - 1) / a) * a;
+}
+
+func pe_put_u16(buf: *byte, at: int, v: int) {
+    *(buf + at) = cast<byte>(v & 0xFF);
+    *(buf + at + 1) = cast<byte>((v >> 8) & 0xFF);
+}
+
+func pe_put_u32(buf: *byte, at: int, v: int) {
+    *(buf + at) = cast<byte>(v & 0xFF);
+    *(buf + at + 1) = cast<byte>((v >> 8) & 0xFF);
+    *(buf + at + 2) = cast<byte>((v >> 16) & 0xFF);
+    *(buf + at + 3) = cast<byte>((v >> 24) & 0xFF);
+}
+
+func pe_put_u64(buf: *byte, at: int, v: int) {
+    pe_put_u32(buf, at, v & 0xFFFFFFFF);
+    pe_put_u32(buf, at + 4, (v >> 32) & 0xFFFFFFFF);
+}
+
+func pe_emit_section_hdr(out: *ByteBuf, name: string, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) {
+    let base: int = out->len;
+    buf_push_zeros(out, 40);
+    var n: int = len(name);
+    if (n > 8) { n = 8; }
+    memcpy(out->data + base, cast<*byte>(name), n);
+    pe_put_u32(out->data, base + 8, vsize);
+    pe_put_u32(out->data, base + 12, rva);
+    pe_put_u32(out->data, base + 16, raw_size);
+    pe_put_u32(out->data, base + 20, raw_ptr);
+    pe_put_u32(out->data, base + 36, chars);
+}
+
+func pe_import_name(idx: int) -> string {
+    let imports: string[12] = [
+        "GetStdHandle",
+        "WriteFile",
+        "ExitProcess",
+        "GetProcessHeap",
+        "HeapAlloc",
+        "HeapFree",
+        "ReadFile",
+        "CreateFileA",
+        "CloseHandle",
+        "GetFileSizeEx",
+        "GetCommandLineW",
+        "WideCharToMultiByte"
+    ];
+    if (idx < 0 || idx >= 12) { return ""; }
+    return imports[idx];
+}
+
+func pe_build_idata(idata_rva: int, ilt_off_out: *int, iat_off_out: *int) -> ByteBuf {
+    let nimp: int = 12;
+    let dll: string = "kernel32.dll";
+
+    var off: int = 40;
+    let ilt_off: int = off;
+    off += (nimp + 1) * 8;
+    let iat_off: int = off;
+    off += (nimp + 1) * 8;
+    var hint_offs: int[12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for (var i: int = 0; i < nimp; i++) {
+        hint_offs[i] = off;
+        off += 2 + len(pe_import_name(i)) + 1;
+        if ((off % 2) == 1) { off++; }
+    }
+    let dll_off: int = off;
+    off += len(dll) + 1;
+    let idata_size: int = off;
+
+    *ilt_off_out = ilt_off;
+    *iat_off_out = iat_off;
+
+    var idata: ByteBuf = buf_new(idata_size + 16);
+    buf_push_zeros(&idata, idata_size);
+    if (idata_rva == 0) {
+        return idata;
+    }
+    pe_put_u32(idata.data, 0, idata_rva + ilt_off);
+    pe_put_u32(idata.data, 12, idata_rva + dll_off);
+    pe_put_u32(idata.data, 16, idata_rva + iat_off);
+    memcpy(idata.data + dll_off, cast<*byte>(dll), len(dll));
+    for (var i: int = 0; i < nimp; i++) {
+        let h: int = hint_offs[i];
+        let nm: string = pe_import_name(i);
+        memcpy(idata.data + h + 2, cast<*byte>(nm), len(nm));
+        let rva: int = idata_rva + h;
+        pe_put_u64(idata.data, ilt_off + 8 * i, rva);
+        pe_put_u64(idata.data, iat_off + 8 * i, rva);
+    }
+    return idata;
+}
+
+func pe_relocate_code(
+    as_: *Asm,
+    text_rva: int,
+    rdata_rva: int,
+    data_rva: int,
+    idata_rva: int,
+    iat_off: int,
+    code_out: *ByteBuf,
+    err: *string
+) -> bool {
+    let text_len: int = as_->code.len;
+    *code_out = buf_new(text_len + 16);
+    buf_push_bytes(code_out, as_->code.data, text_len);
+    for (var i: int = 0; i < as_->fixups.len; i++) {
+        let f: *FixupRec = cast<*FixupRec>(vec_get(&as_->fixups, i));
+        let here: int = text_rva + f->at + 4;
+        var disp: int = 0;
+        if (f->kind == FIX_LOCAL) {
+            let target: int = vec_get(&as_->labels, f->val);
+            if (target < 0) {
+                buf_free(code_out);
+                *err = "internal: unbound label";
+                return false;
+            }
+            disp = target - (f->at + 4);
+        } else if (f->kind == FIX_IAT) {
+            disp = (idata_rva + iat_off + 8 * f->val) - here;
+        } else if (f->kind == FIX_RDATA) {
+            disp = (rdata_rva + f->val) - here;
+        } else if (f->kind == FIX_DATA) {
+            disp = (data_rva + f->val) - here;
+        } else if (f->kind == FIX_DATA_AFTER) {
+            disp = (data_rva + f->val) - (text_rva + f->at + 4 + f->extra);
+        }
+        pe_put_u32(code_out->data, f->at, disp);
+    }
+    return true;
+}
+
+func pe_append_padded_section(out: *ByteBuf, src: *byte, len_: int, raw_end: int) {
+    if (len_ > 0) {
+        buf_push_bytes(out, src, len_);
+    }
+    if (out->len < raw_end) {
+        buf_push_zeros(out, raw_end - out->len);
+    }
+}
+
+func pe_write_exe(
+    path: string,
+    as_: *Asm,
+    rdata: *ByteBuf,
+    data: *ByteBuf,
+    entry: int,
+    err: *string
+) -> bool {
+    let SECT_ALIGN: int = 0x1000;
+    let FILE_ALIGN: int = 0x200;
+    let IMAGE_BASE: int = 0x140000000;
+    let HEADERS: int = 0x200;
+
+    var dummy_ilt: int = 0;
+    var dummy_iat: int = 0;
+    var idata_probe: ByteBuf = pe_build_idata(0, &dummy_ilt, &dummy_iat);
+    let idata_size: int = idata_probe.len;
+    buf_free(&idata_probe);
+
+    let text_len: int = as_->code.len;
+    let rdata_len: int = rdata->len;
+    let data_len: int = data->len;
+
+    let text_rva: int = SECT_ALIGN;
+    let rdata_rva: int = text_rva + pe_align_up(text_len, SECT_ALIGN);
+    let data_rva: int = rdata_rva + pe_align_up(rdata_len, SECT_ALIGN);
+    let idata_rva: int = data_rva + pe_align_up(data_len, SECT_ALIGN);
+
+    var ilt_off: int = 0;
+    var iat_off: int = 0;
+    var idata: ByteBuf = pe_build_idata(idata_rva, &ilt_off, &iat_off);
+
+    var code: ByteBuf = buf_new(0);
+    if (!pe_relocate_code(as_, text_rva, rdata_rva, data_rva, idata_rva, iat_off, &code, err)) {
+        buf_free(&idata);
+        return false;
+    }
+
+    let text_raw: int = pe_align_up(text_len, FILE_ALIGN);
+    let rdata_raw: int = pe_align_up(rdata_len, FILE_ALIGN);
+    let data_raw: int = pe_align_up(data_len, FILE_ALIGN);
+    let idata_raw: int = pe_align_up(idata_size, FILE_ALIGN);
+
+    let text_ptr: int = HEADERS;
+    let rdata_ptr: int = text_ptr + text_raw;
+    let data_ptr: int = rdata_ptr + rdata_raw;
+    let idata_ptr: int = data_ptr + data_raw;
+
+    let size_of_image: int = pe_align_up(idata_rva + idata_size, SECT_ALIGN);
+    let entry_rva: int = text_rva + entry;
+
+    var out: ByteBuf = buf_new(idata_ptr + idata_raw + 64);
+    buf_push(&out, 'M');
+    buf_push(&out, 'Z');
+    buf_push_zeros(&out, 0x3C - 2);
+    buf_push_u32(&out, 0x40);
+    buf_push(&out, 'P');
+    buf_push(&out, 'E');
+    buf_push(&out, 0);
+    buf_push(&out, 0);
+
+    // COFF
+    buf_push_u16(&out, 0x8664);
+    buf_push_u16(&out, 4);
+    buf_push_u32(&out, 0);
+    buf_push_u32(&out, 0);
+    buf_push_u32(&out, 0);
+    buf_push_u16(&out, 240);
+    buf_push_u16(&out, 0x0022);
+
+    // Optional header (240 bytes)
+    let opt_base: int = out.len;
+    buf_push_zeros(&out, 240);
+    pe_put_u16(out.data, opt_base + 0, 0x20B);
+    *(out.data + opt_base + 2) = 1;
+    pe_put_u32(out.data, opt_base + 4, text_raw);
+    pe_put_u32(out.data, opt_base + 8, rdata_raw + data_raw + idata_raw);
+    pe_put_u32(out.data, opt_base + 16, entry_rva);
+    pe_put_u32(out.data, opt_base + 20, text_rva);
+    pe_put_u64(out.data, opt_base + 24, IMAGE_BASE);
+    pe_put_u32(out.data, opt_base + 32, SECT_ALIGN);
+    pe_put_u32(out.data, opt_base + 36, FILE_ALIGN);
+    pe_put_u16(out.data, opt_base + 40, 6);
+    pe_put_u16(out.data, opt_base + 48, 6);
+    pe_put_u32(out.data, opt_base + 56, size_of_image);
+    pe_put_u32(out.data, opt_base + 60, HEADERS);
+    pe_put_u16(out.data, opt_base + 68, 3);
+    pe_put_u16(out.data, opt_base + 70, 0x0100);
+    pe_put_u64(out.data, opt_base + 72, 0x100000);
+    pe_put_u64(out.data, opt_base + 80, 0x1000);
+    pe_put_u64(out.data, opt_base + 88, 0x100000);
+    pe_put_u64(out.data, opt_base + 96, 0x1000);
+    pe_put_u32(out.data, opt_base + 108, 16);
+    pe_put_u32(out.data, opt_base + 112 + 8, idata_rva);
+    pe_put_u32(out.data, opt_base + 112 + 12, 40);
+
+    // section headers
+    pe_emit_section_hdr(&out, ".text", text_len, text_rva, text_raw, text_ptr, 0x60000020);
+    pe_emit_section_hdr(&out, ".rdata", rdata_len, rdata_rva, rdata_raw, rdata_ptr, 0x40000040);
+    pe_emit_section_hdr(&out, ".data", data_len, data_rva, data_raw, data_ptr, 0xC0000040);
+    pe_emit_section_hdr(&out, ".idata", idata_size, idata_rva, idata_raw, idata_ptr, 0xC0000040);
+
+    // bodies
+    if (out.len < HEADERS) { buf_push_zeros(&out, HEADERS - out.len); }
+    pe_append_padded_section(&out, code.data, text_len, text_ptr + text_raw);
+    pe_append_padded_section(&out, rdata->data, rdata_len, rdata_ptr + rdata_raw);
+    pe_append_padded_section(&out, data->data, data_len, data_ptr + data_raw);
+    pe_append_padded_section(&out, idata.data, idata_size, idata_ptr + idata_raw);
+
+    let ok: bool = write_entire_file(path, out.data, out.len);
+    if (!ok) {
+        *err = str_concat(as_->arena, "cannot write output file: ", path);
+    }
+    buf_free(&idata);
+    buf_free(&code);
+    buf_free(&out);
+    return ok;
+}
+
+func pe_sort_dedup_exports(in_exports: *PtrVec, out_exports: *PtrVec) {
+    var tmp: PtrVec = vec_new(in_exports->len);
+    for (var i: int = 0; i < in_exports->len; i++) {
+        vec_push(&tmp, vec_get(in_exports, i));
+    }
+    for (var i: int = 1; i < tmp.len; i++) {
+        let key_ptr: int = vec_get(&tmp, i);
+        let key: *ExportSym = cast<*ExportSym>(key_ptr);
+        var j: int = i - 1;
+        while (j >= 0) {
+            let cur: *ExportSym = cast<*ExportSym>(vec_get(&tmp, j));
+            if (str_cmp(cur->name, key->name) <= 0) { break; }
+            vec_set(&tmp, j + 1, cast<int>(cur));
+            j--;
+        }
+        vec_set(&tmp, j + 1, key_ptr);
+    }
+    var prev_name: string = "";
+    var has_prev: bool = false;
+    for (var i: int = 0; i < tmp.len; i++) {
+        let sym: *ExportSym = cast<*ExportSym>(vec_get(&tmp, i));
+        if (!has_prev || !str_eq(prev_name, sym->name)) {
+            vec_push(out_exports, cast<int>(sym));
+            prev_name = sym->name;
+            has_prev = true;
+        }
+    }
+    vec_free(&tmp);
+}
+
+func pe_write_dll(
+    path: string,
+    as_: *Asm,
+    rdata: *ByteBuf,
+    data: *ByteBuf,
+    entry: int,
+    exports_in: *PtrVec,
+    dll_name: string,
+    err: *string
+) -> bool {
+    let SECT_ALIGN: int = 0x1000;
+    let FILE_ALIGN: int = 0x200;
+    let IMAGE_BASE: int = 0x140000000;
+    let HEADERS_DLL: int = 0x400;
+
+    var all_exports: PtrVec = vec_new(exports_in->len);
+    pe_sort_dedup_exports(exports_in, &all_exports);
+    if (all_exports.len == 0) {
+        vec_free(&all_exports);
+        *err = "shared library has no exported functions or globals";
+        return false;
+    }
+
+    let ne: int = all_exports.len;
+    var eoff: int = 40;
+    let funcs_off: int = eoff;
+    eoff += 4 * ne;
+    let names_off: int = eoff;
+    eoff += 4 * ne;
+    let ords_off: int = eoff;
+    eoff += 2 * ne;
+    let dll_name_off: int = eoff;
+    eoff += len(dll_name) + 1;
+    var name_offs: PtrVec = vec_new(ne);
+    for (var i: int = 0; i < ne; i++) {
+        let sym: *ExportSym = cast<*ExportSym>(vec_get(&all_exports, i));
+        vec_push(&name_offs, eoff);
+        eoff += len(sym->name) + 1;
+    }
+    let edata_size: int = eoff;
+
+    var dummy_ilt: int = 0;
+    var dummy_iat: int = 0;
+    var idata_probe: ByteBuf = pe_build_idata(0, &dummy_ilt, &dummy_iat);
+    let idata_size: int = idata_probe.len;
+    buf_free(&idata_probe);
+
+    let text_len: int = as_->code.len;
+    let rdata_len: int = rdata->len;
+    let data_len: int = data->len;
+
+    let text_rva: int = SECT_ALIGN;
+    let rdata_rva: int = text_rva + pe_align_up(text_len, SECT_ALIGN);
+    let data_rva: int = rdata_rva + pe_align_up(rdata_len, SECT_ALIGN);
+    let idata_rva: int = data_rva + pe_align_up(data_len, SECT_ALIGN);
+    let edata_rva: int = idata_rva + pe_align_up(idata_size, SECT_ALIGN);
+    let reloc_rva: int = edata_rva + pe_align_up(edata_size, SECT_ALIGN);
+
+    var ilt_off: int = 0;
+    var iat_off: int = 0;
+    var idata: ByteBuf = pe_build_idata(idata_rva, &ilt_off, &iat_off);
+
+    var edata: ByteBuf = buf_new(edata_size + 16);
+    buf_push_zeros(&edata, edata_size);
+    pe_put_u32(edata.data, 12, edata_rva + dll_name_off);
+    pe_put_u32(edata.data, 16, 1);
+    pe_put_u32(edata.data, 20, ne);
+    pe_put_u32(edata.data, 24, ne);
+    pe_put_u32(edata.data, 28, edata_rva + funcs_off);
+    pe_put_u32(edata.data, 32, edata_rva + names_off);
+    pe_put_u32(edata.data, 36, edata_rva + ords_off);
+    memcpy(edata.data + dll_name_off, cast<*byte>(dll_name), len(dll_name));
+    for (var i: int = 0; i < ne; i++) {
+        let sym: *ExportSym = cast<*ExportSym>(vec_get(&all_exports, i));
+        var rva: int = text_rva + sym->off;
+        if (sym->is_global) {
+            rva = data_rva + sym->off;
+        }
+        let noff: int = vec_get(&name_offs, i);
+        pe_put_u32(edata.data, funcs_off + 4 * i, rva);
+        pe_put_u32(edata.data, names_off + 4 * i, edata_rva + noff);
+        pe_put_u16(edata.data, ords_off + 2 * i, i);
+        memcpy(edata.data + noff, cast<*byte>(sym->name), len(sym->name));
+    }
+    vec_free(&name_offs);
+    vec_free(&all_exports);
+
+    var reloc: ByteBuf = buf_new(16);
+    buf_push_zeros(&reloc, 12);
+    pe_put_u32(reloc.data, 0, text_rva);
+    pe_put_u32(reloc.data, 4, 12);
+    pe_put_u16(reloc.data, 8, 0);
+    pe_put_u16(reloc.data, 10, 0);
+
+    var code: ByteBuf = buf_new(0);
+    if (!pe_relocate_code(as_, text_rva, rdata_rva, data_rva, idata_rva, iat_off, &code, err)) {
+        buf_free(&idata);
+        buf_free(&edata);
+        buf_free(&reloc);
+        return false;
+    }
+
+    let text_raw: int = pe_align_up(text_len, FILE_ALIGN);
+    let rdata_raw: int = pe_align_up(rdata_len, FILE_ALIGN);
+    let data_raw: int = pe_align_up(data_len, FILE_ALIGN);
+    let idata_raw: int = pe_align_up(idata_size, FILE_ALIGN);
+    let edata_raw: int = pe_align_up(edata_size, FILE_ALIGN);
+    let reloc_raw: int = pe_align_up(reloc.len, FILE_ALIGN);
+
+    let text_ptr: int = HEADERS_DLL;
+    let rdata_ptr: int = text_ptr + text_raw;
+    let data_ptr: int = rdata_ptr + rdata_raw;
+    let idata_ptr: int = data_ptr + data_raw;
+    let edata_ptr: int = idata_ptr + idata_raw;
+    let reloc_ptr: int = edata_ptr + edata_raw;
+
+    let size_of_image: int = pe_align_up(reloc_rva + reloc.len, SECT_ALIGN);
+    let entry_rva: int = text_rva + entry;
+
+    var out: ByteBuf = buf_new(reloc_ptr + reloc_raw + 64);
+    buf_push(&out, 'M');
+    buf_push(&out, 'Z');
+    buf_push_zeros(&out, 0x3C - 2);
+    buf_push_u32(&out, 0x40);
+    buf_push(&out, 'P');
+    buf_push(&out, 'E');
+    buf_push(&out, 0);
+    buf_push(&out, 0);
+
+    // COFF
+    buf_push_u16(&out, 0x8664);
+    buf_push_u16(&out, 6);
+    buf_push_u32(&out, 0);
+    buf_push_u32(&out, 0);
+    buf_push_u32(&out, 0);
+    buf_push_u16(&out, 240);
+    buf_push_u16(&out, 0x2022);
+
+    // Optional header (240 bytes)
+    let opt_base: int = out.len;
+    buf_push_zeros(&out, 240);
+    pe_put_u16(out.data, opt_base + 0, 0x20B);
+    *(out.data + opt_base + 2) = 1;
+    pe_put_u32(out.data, opt_base + 4, text_raw);
+    pe_put_u32(out.data, opt_base + 8, rdata_raw + data_raw + idata_raw + edata_raw + reloc_raw);
+    pe_put_u32(out.data, opt_base + 16, entry_rva);
+    pe_put_u32(out.data, opt_base + 20, text_rva);
+    pe_put_u64(out.data, opt_base + 24, IMAGE_BASE);
+    pe_put_u32(out.data, opt_base + 32, SECT_ALIGN);
+    pe_put_u32(out.data, opt_base + 36, FILE_ALIGN);
+    pe_put_u16(out.data, opt_base + 40, 6);
+    pe_put_u16(out.data, opt_base + 48, 6);
+    pe_put_u32(out.data, opt_base + 56, size_of_image);
+    pe_put_u32(out.data, opt_base + 60, HEADERS_DLL);
+    pe_put_u16(out.data, opt_base + 68, 3);
+    pe_put_u16(out.data, opt_base + 70, 0x0140);
+    pe_put_u64(out.data, opt_base + 72, 0x100000);
+    pe_put_u64(out.data, opt_base + 80, 0x1000);
+    pe_put_u64(out.data, opt_base + 88, 0x100000);
+    pe_put_u64(out.data, opt_base + 96, 0x1000);
+    pe_put_u32(out.data, opt_base + 108, 16);
+    pe_put_u32(out.data, opt_base + 112, edata_rva);
+    pe_put_u32(out.data, opt_base + 116, edata_size);
+    pe_put_u32(out.data, opt_base + 112 + 8, idata_rva);
+    pe_put_u32(out.data, opt_base + 112 + 12, 40);
+    pe_put_u32(out.data, opt_base + 112 + 40, reloc_rva);
+    pe_put_u32(out.data, opt_base + 112 + 44, reloc.len);
+
+    // section headers
+    pe_emit_section_hdr(&out, ".text", text_len, text_rva, text_raw, text_ptr, 0x60000020);
+    pe_emit_section_hdr(&out, ".rdata", rdata_len, rdata_rva, rdata_raw, rdata_ptr, 0x40000040);
+    pe_emit_section_hdr(&out, ".data", data_len, data_rva, data_raw, data_ptr, 0xC0000040);
+    pe_emit_section_hdr(&out, ".idata", idata_size, idata_rva, idata_raw, idata_ptr, 0xC0000040);
+    pe_emit_section_hdr(&out, ".edata", edata_size, edata_rva, edata_raw, edata_ptr, 0x40000040);
+    pe_emit_section_hdr(&out, ".reloc", reloc.len, reloc_rva, reloc_raw, reloc_ptr, 0x42000040);
+
+    // bodies
+    if (out.len < HEADERS_DLL) { buf_push_zeros(&out, HEADERS_DLL - out.len); }
+    pe_append_padded_section(&out, code.data, text_len, text_ptr + text_raw);
+    pe_append_padded_section(&out, rdata->data, rdata_len, rdata_ptr + rdata_raw);
+    pe_append_padded_section(&out, data->data, data_len, data_ptr + data_raw);
+    pe_append_padded_section(&out, idata.data, idata_size, idata_ptr + idata_raw);
+    pe_append_padded_section(&out, edata.data, edata_size, edata_ptr + edata_raw);
+    pe_append_padded_section(&out, reloc.data, reloc.len, reloc_ptr + reloc_raw);
+
+    let ok: bool = write_entire_file(path, out.data, out.len);
+    if (!ok) {
+        *err = str_concat(as_->arena, "cannot write output file: ", path);
+    }
+    buf_free(&idata);
+    buf_free(&edata);
+    buf_free(&reloc);
+    buf_free(&code);
+    buf_free(&out);
+    return ok;
+}

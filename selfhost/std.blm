@@ -1,0 +1,601 @@
+// Base utilities for the self-hosted BlumScript compiler:
+// Arena allocator, ByteBuf, PtrVec, StrMap, string/path/char helpers and file I/O.
+
+// ---------------- ByteBuf ----------------
+
+struct ByteBuf {
+    data: *byte;
+    len: int;
+    cap: int;
+}
+
+func buf_new(cap: int) -> ByteBuf {
+    var c: int = cap;
+    if (c < 16) { c = 16; }
+    return ByteBuf { data: cast<*byte>(malloc(c)), len: 0, cap: c };
+}
+
+func buf_free(b: *ByteBuf) {
+    if (b->data != null) {
+        free(b->data);
+        b->data = null;
+    }
+    b->len = 0;
+    b->cap = 0;
+}
+
+func buf_reserve(b: *ByteBuf, extra: int) {
+    let need: int = b->len + extra;
+    if (need <= b->cap) { return; }
+    var ncap: int = b->cap;
+    if (ncap < 16) { ncap = 16; }
+    while (ncap < need) {
+        ncap = ncap * 2;
+    }
+    let ndata: *byte = cast<*byte>(malloc(ncap));
+    if (b->len > 0) {
+        memcpy(ndata, b->data, b->len);
+    }
+    if (b->data != null) {
+        free(b->data);
+    }
+    b->data = ndata;
+    b->cap = ncap;
+}
+
+func buf_push(b: *ByteBuf, v: int) {
+    buf_reserve(b, 1);
+    *(b->data + b->len) = cast<byte>(v & 0xFF);
+    b->len++;
+}
+
+func buf_push_u16(b: *ByteBuf, v: int) {
+    buf_reserve(b, 2);
+    *(b->data + b->len) = cast<byte>(v & 0xFF);
+    *(b->data + b->len + 1) = cast<byte>((v >> 8) & 0xFF);
+    b->len += 2;
+}
+
+func buf_push_u32(b: *ByteBuf, v: int) {
+    buf_reserve(b, 4);
+    *(b->data + b->len) = cast<byte>(v & 0xFF);
+    *(b->data + b->len + 1) = cast<byte>((v >> 8) & 0xFF);
+    *(b->data + b->len + 2) = cast<byte>((v >> 16) & 0xFF);
+    *(b->data + b->len + 3) = cast<byte>((v >> 24) & 0xFF);
+    b->len += 4;
+}
+
+func buf_push_u64(b: *ByteBuf, v: int) {
+    buf_push_u32(b, v & 0xFFFFFFFF);
+    buf_push_u32(b, (v >> 32) & 0xFFFFFFFF);
+}
+
+func buf_patch_u32(b: *ByteBuf, at: int, v: int) {
+    *(b->data + at) = cast<byte>(v & 0xFF);
+    *(b->data + at + 1) = cast<byte>((v >> 8) & 0xFF);
+    *(b->data + at + 2) = cast<byte>((v >> 16) & 0xFF);
+    *(b->data + at + 3) = cast<byte>((v >> 24) & 0xFF);
+}
+
+func buf_push_bytes(b: *ByteBuf, src: *byte, n: int) {
+    if (n <= 0) { return; }
+    buf_reserve(b, n);
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+func buf_push_str(b: *ByteBuf, s: string) {
+    let n: int = len(s);
+    if (n > 0) {
+        buf_push_bytes(b, cast<*byte>(s), n);
+    }
+}
+
+func buf_push_cstr(b: *ByteBuf, s: string) {
+    buf_push_str(b, s);
+    buf_push(b, 0);
+}
+
+func buf_push_zeros(b: *ByteBuf, n: int) {
+    if (n <= 0) { return; }
+    buf_reserve(b, n);
+    memset(b->data + b->len, 0, n);
+    b->len += n;
+}
+
+func buf_align(b: *ByteBuf, align: int) {
+    if (align <= 1) { return; }
+    let rem: int = b->len % align;
+    if (rem != 0) {
+        buf_push_zeros(b, align - rem);
+    }
+}
+
+func buf_cstr(b: *ByteBuf) -> string {
+    buf_reserve(b, 1);
+    *(b->data + b->len) = 0;
+    return cast<string>(b->data);
+}
+
+// ---------------- PtrVec ----------------
+
+struct PtrVec {
+    data: *int;
+    len: int;
+    cap: int;
+}
+
+func vec_new(cap: int) -> PtrVec {
+    var c: int = cap;
+    if (c < 8) { c = 8; }
+    return PtrVec { data: cast<*int>(malloc(c * 8)), len: 0, cap: c };
+}
+
+func vec_push(v: *PtrVec, item: int) {
+    if (v->len >= v->cap) {
+        var ncap: int = v->cap * 2;
+        if (ncap < 8) { ncap = 8; }
+        let ndata: *int = cast<*int>(malloc(ncap * 8));
+        if (v->len > 0) {
+            memcpy(ndata, v->data, v->len * 8);
+        }
+        if (v->data != null) {
+            free(v->data);
+        }
+        v->data = ndata;
+        v->cap = ncap;
+    }
+    *(v->data + v->len) = item;
+    v->len++;
+}
+
+func vec_get(v: *PtrVec, idx: int) -> int {
+    return *(v->data + idx);
+}
+
+func vec_set(v: *PtrVec, idx: int, val: int) {
+    *(v->data + idx) = val;
+}
+
+func vec_pop(v: *PtrVec) -> int {
+    v->len--;
+    return *(v->data + v->len);
+}
+
+func vec_free(v: *PtrVec) {
+    if (v->data != null) {
+        free(v->data);
+        v->data = null;
+    }
+    v->len = 0;
+    v->cap = 0;
+}
+
+// ---------------- Arena ----------------
+
+struct ArenaChunk {
+    mem: *byte;
+    used: int;
+    cap: int;
+    next: *ArenaChunk;
+}
+
+struct Arena {
+    head: *ArenaChunk;
+}
+
+func arena_new() -> Arena {
+    return Arena { head: null };
+}
+
+func arena_free(a: *Arena) {
+    var cur: *ArenaChunk = a->head;
+    while (cur != null) {
+        let nxt: *ArenaChunk = cur->next;
+        if (cur->mem != null) { free(cur->mem); }
+        free(cur);
+        cur = nxt;
+    }
+    a->head = null;
+}
+
+func arena_alloc(a: *Arena, size: int) -> *void {
+    var sz: int = size;
+    if (sz < 8) { sz = 8; }
+    sz = (sz + 7) & (-8);
+
+    if (a->head != null) {
+        if (a->head->used + sz <= a->head->cap) {
+            let p: *byte = a->head->mem + a->head->used;
+            a->head->used += sz;
+            memset(p, 0, sz);
+            return cast<*void>(p);
+        }
+    }
+
+    var ccap: int = 65536;
+    if (sz > ccap) { ccap = sz; }
+    let chunk: *ArenaChunk = cast<*ArenaChunk>(malloc(sizeof(ArenaChunk)));
+    chunk->mem = cast<*byte>(malloc(ccap));
+    chunk->used = sz;
+    chunk->cap = ccap;
+    chunk->next = a->head;
+    a->head = chunk;
+    memset(chunk->mem, 0, sz);
+    return cast<*void>(chunk->mem);
+}
+
+func arena_strndup(a: *Arena, src: *byte, n: int) -> string {
+    let p: *byte = cast<*byte>(arena_alloc(a, n + 1));
+    if (n > 0) {
+        memcpy(p, src, n);
+    }
+    *(p + n) = 0;
+    return cast<string>(p);
+}
+
+func arena_strdup(a: *Arena, s: string) -> string {
+    return arena_strndup(a, cast<*byte>(s), len(s));
+}
+
+func str_concat(a: *Arena, s1: string, s2: string) -> string {
+    let n1: int = len(s1);
+    let n2: int = len(s2);
+    let p: *byte = cast<*byte>(arena_alloc(a, n1 + n2 + 1));
+    if (n1 > 0) { memcpy(p, cast<*byte>(s1), n1); }
+    if (n2 > 0) { memcpy(p + n1, cast<*byte>(s2), n2); }
+    *(p + n1 + n2) = 0;
+    return cast<string>(p);
+}
+
+func str_concat3(a: *Arena, s1: string, s2: string, s3: string) -> string {
+    let n1: int = len(s1);
+    let n2: int = len(s2);
+    let n3: int = len(s3);
+    let p: *byte = cast<*byte>(arena_alloc(a, n1 + n2 + n3 + 1));
+    if (n1 > 0) { memcpy(p, cast<*byte>(s1), n1); }
+    if (n2 > 0) { memcpy(p + n1, cast<*byte>(s2), n2); }
+    if (n3 > 0) { memcpy(p + n1 + n2, cast<*byte>(s3), n3); }
+    *(p + n1 + n2 + n3) = 0;
+    return cast<string>(p);
+}
+
+// ---------------- Strings & Chars ----------------
+
+func str_eq(a: string, b: string) -> bool {
+    return strcmp(a, b) == 0;
+}
+
+func str_cmp(a: string, b: string) -> int {
+    let pa: *byte = cast<*byte>(a);
+    let pb: *byte = cast<*byte>(b);
+    let na: int = len(a);
+    let nb: int = len(b);
+    var n: int = na;
+    if (nb < n) { n = nb; }
+    for (var i: int = 0; i < n; i++) {
+        let ca: int = cast<int>(*(pa + i)) & 0xFF;
+        let cb: int = cast<int>(*(pb + i)) & 0xFF;
+        if (ca < cb) { return -1; }
+        if (ca > cb) { return 1; }
+    }
+    if (na < nb) { return -1; }
+    if (na > nb) { return 1; }
+    return 0;
+}
+
+func str_starts_with(s: string, prefix: string) -> bool {
+    let ns: int = len(s);
+    let np: int = len(prefix);
+    if (ns < np) { return false; }
+    return memcmp(cast<*byte>(s), cast<*byte>(prefix), np) == 0;
+}
+
+func ascii_lower(a: *Arena, s: string) -> string {
+    let n: int = len(s);
+    let src: *byte = cast<*byte>(s);
+    let dst: *byte = cast<*byte>(arena_alloc(a, n + 1));
+    for (var i: int = 0; i < n; i++) {
+        var c: int = cast<int>(*(src + i)) & 0xFF;
+        if (c >= 'A' && c <= 'Z') { c = c + 32; }
+        *(dst + i) = cast<byte>(c);
+    }
+    *(dst + n) = 0;
+    return cast<string>(dst);
+}
+
+func is_space(c: int) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12;
+}
+
+func is_digit(c: int) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+func is_alpha(c: int) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+func is_alnum(c: int) -> bool {
+    return is_alpha(c) || is_digit(c);
+}
+
+func is_hexdigit(c: int) -> bool {
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+func hex_val(c: int) -> int {
+    if (c >= '0' && c <= '9') { return c - '0'; }
+    if (c >= 'a' && c <= 'f') { return c - 'a' + 10; }
+    return c - 'A' + 10;
+}
+
+func parse_dec_i64(s: *byte, n: int) -> int {
+    var acc: int = 0;
+    for (var i: int = 0; i < n; i++) {
+        let c: int = cast<int>(*(s + i));
+        acc = acc * 10 + (c - '0');
+    }
+    return acc;
+}
+
+func parse_hex_i64(s: *byte, n: int) -> int {
+    var acc: int = 0;
+    for (var i: int = 0; i < n; i++) {
+        let c: int = cast<int>(*(s + i));
+        acc = (acc << 4) | hex_val(c);
+    }
+    return acc;
+}
+
+func parse_f64_bits(s: *byte, n: int) -> int {
+    var int_part: float = 0.0;
+    var frac_part: float = 0.0;
+    var div: float = 1.0;
+    var in_frac: bool = false;
+    for (var i: int = 0; i < n; i++) {
+        let c: int = cast<int>(*(s + i));
+        if (c == '.') {
+            in_frac = true;
+        } else if (!in_frac) {
+            int_part = int_part * 10.0 + to_float(c - '0');
+        } else {
+            div = div * 10.0;
+            frac_part = frac_part + to_float(c - '0') / div;
+        }
+    }
+    var val: float = int_part + frac_part;
+    return *cast<*int>(&val);
+}
+
+// ---------------- StrMap ----------------
+
+struct StrMapEntry {
+    key: string;
+    val: int;
+    used: int;
+}
+
+struct StrMap {
+    entries: *StrMapEntry;
+    cap: int;
+    len: int;
+}
+
+func fnv1a(s: string) -> int {
+    var h: int = -3750763034362895579; // 0xcbf29ce484222325
+    let p: *byte = cast<*byte>(s);
+    let n: int = len(s);
+    for (var i: int = 0; i < n; i++) {
+        h = h ^ cast<int>(*(p + i));
+        h = h * 1099511628211;
+    }
+    return h;
+}
+
+func map_new(cap: int) -> StrMap {
+    var c: int = 16;
+    while (c < cap) { c = c * 2; }
+    let esz: int = sizeof(StrMapEntry);
+    let entries: *StrMapEntry = cast<*StrMapEntry>(malloc(c * esz));
+    memset(entries, 0, c * esz);
+    return StrMap { entries: entries, cap: c, len: 0 };
+}
+
+func map_rehash(m: *StrMap) {
+    let old_entries: *StrMapEntry = m->entries;
+    let old_cap: int = m->cap;
+    let ncap: int = old_cap * 2;
+    let esz: int = sizeof(StrMapEntry);
+    let nentries: *StrMapEntry = cast<*StrMapEntry>(malloc(ncap * esz));
+    memset(nentries, 0, ncap * esz);
+    m->entries = nentries;
+    m->cap = ncap;
+    m->len = 0;
+    for (var i: int = 0; i < old_cap; i++) {
+        let e: *StrMapEntry = old_entries + i;
+        if (e->used != 0) {
+            map_set(m, e->key, e->val);
+        }
+    }
+    free(old_entries);
+}
+
+func map_set(m: *StrMap, key: string, val: int) {
+    if ((m->len + 1) * 2 >= m->cap) {
+        map_rehash(m);
+    }
+    let mask: int = m->cap - 1;
+    var idx: int = fnv1a(key) & mask;
+    while (true) {
+        let e: *StrMapEntry = m->entries + idx;
+        if (e->used == 0) {
+            e->key = key;
+            e->val = val;
+            e->used = 1;
+            m->len++;
+            return;
+        }
+        if (str_eq(e->key, key)) {
+            e->val = val;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+func map_get(m: *StrMap, key: string, out_val: *int) -> bool {
+    let mask: int = m->cap - 1;
+    var idx: int = fnv1a(key) & mask;
+    while (true) {
+        let e: *StrMapEntry = m->entries + idx;
+        if (e->used == 0) {
+            return false;
+        }
+        if (str_eq(e->key, key)) {
+            if (out_val != null) {
+                *out_val = e->val;
+            }
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+func map_has(m: *StrMap, key: string) -> bool {
+    return map_get(m, key, null);
+}
+
+func map_free(m: *StrMap) {
+    if (m->entries != null) {
+        free(m->entries);
+        m->entries = null;
+    }
+    m->cap = 0;
+    m->len = 0;
+}
+
+// ---------------- Paths & File I/O ----------------
+
+func path_dirname(a: *Arena, path: string) -> string {
+    let n: int = len(path);
+    let p: *byte = cast<*byte>(path);
+    var last_sep: int = -1;
+    for (var i: int = 0; i < n; i++) {
+        let c: int = cast<int>(*(p + i));
+        if (c == '/' || c == '\\') {
+            last_sep = i;
+        }
+    }
+    if (last_sep < 0) {
+        return ".";
+    }
+    if (last_sep == 0) {
+        return arena_strndup(a, p, 1);
+    }
+    return arena_strndup(a, p, last_sep);
+}
+
+func path_join(a: *Arena, dir: string, name: string) -> string {
+    if (str_eq(dir, ".")) {
+        return arena_strdup(a, name);
+    }
+    let nd: int = len(dir);
+    let pd: *byte = cast<*byte>(dir);
+    let last: int = cast<int>(*(pd + nd - 1));
+    if (last == '/' || last == '\\') {
+        return str_concat(a, dir, name);
+    }
+    return str_concat3(a, dir, "/", name);
+}
+
+func path_basename(a: *Arena, path: string) -> string {
+    let n: int = len(path);
+    let p: *byte = cast<*byte>(path);
+    var last_sep: int = -1;
+    for (var i: int = 0; i < n; i++) {
+        let c: int = cast<int>(*(p + i));
+        if (c == '/' || c == '\\') { last_sep = i; }
+    }
+    if (last_sep < 0) { return arena_strdup(a, path); }
+    return arena_strndup(a, p + last_sep + 1, n - last_sep - 1);
+}
+
+func path_ext(a: *Arena, path: string) -> string {
+    let n: int = len(path);
+    let p: *byte = cast<*byte>(path);
+    var i: int = n - 1;
+    while (i >= 0) {
+        let c: int = cast<int>(*(p + i));
+        if (c == '/' || c == '\\') { return ""; }
+        if (c == '.') {
+            return ascii_lower(a, arena_strndup(a, p + i + 1, n - i - 1));
+        }
+        i--;
+    }
+    return "";
+}
+
+func path_with_ext(a: *Arena, path: string, ext: string) -> string {
+    let n: int = len(path);
+    let p: *byte = cast<*byte>(path);
+    var dot: int = -1;
+    var i: int = n - 1;
+    while (i >= 0) {
+        let c: int = cast<int>(*(p + i));
+        if (c == '/' || c == '\\') { break; }
+        if (c == '.') { dot = i; break; }
+        i--;
+    }
+    var stem: string = path;
+    if (dot >= 0) {
+        stem = arena_strndup(a, p, dot);
+    }
+    if (len(ext) == 0) {
+        return arena_strdup(a, stem);
+    }
+    return str_concat3(a, stem, ".", ext);
+}
+
+func read_entire_file(path: string, out_len: *int) -> *byte {
+    let h: *void = open(path, 0);
+    if (h == null || cast<int>(h) == -1) {
+        return null;
+    }
+    let sz: int = file_size(h);
+    if (sz < 0) {
+        close(h);
+        return null;
+    }
+    let buf: *byte = cast<*byte>(malloc(sz + 1));
+    var total: int = 0;
+    while (total < sz) {
+        let n: int = read(h, buf + total, sz - total);
+        if (n <= 0) { break; }
+        total += n;
+    }
+    close(h);
+    *(buf + total) = 0;
+    if (out_len != null) {
+        *out_len = total;
+    }
+    return buf;
+}
+
+func write_entire_file(path: string, data: *byte, n: int) -> bool {
+    let h: *void = open(path, 1);
+    if (h == null || cast<int>(h) == -1) {
+        return false;
+    }
+    var off: int = 0;
+    while (off < n) {
+        let w: int = write(h, data + off, n - off);
+        if (w <= 0) {
+            close(h);
+            return false;
+        }
+        off += w;
+    }
+    close(h);
+    return true;
+}

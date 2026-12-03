@@ -475,28 +475,23 @@ pub enum Slot {
     Stack(usize),
 }
 
-/// Classify `kinds` exactly like the legacy backend: floats take `XMM0..3`
-/// (separate counter), everything else `RCX/RDX/R8/R9`, overflow goes to the
-/// stack in order.
+/// Classify `kinds` exactly like the legacy backend: the register class is
+/// chosen by the argument's overall position (Microsoft x64 rule), so a float
+/// in slot 1 uses `XMM1` and an integer in slot 2 uses `R8`.  Positions 4+
+/// go to the stack in order.
 pub fn abi_slots(kinds: &[Kind], gpr_start: usize) -> Vec<Slot> {
     let mut out = Vec::with_capacity(kinds.len());
-    let mut ik = gpr_start;
-    let mut fk = 0usize;
-    let mut sk = 0usize;
-    for k in kinds {
-        if k.is_float() {
-            if fk < 4 {
-                out.push(Slot::Xmm(fk));
-                fk += 1;
-                continue;
+    for (i, k) in kinds.iter().enumerate() {
+        let pos = gpr_start + i;
+        if pos < 4 {
+            if k.is_float() {
+                out.push(Slot::Xmm(pos));
+            } else {
+                out.push(Slot::Gpr(pos));
             }
-        } else if ik < 4 {
-            out.push(Slot::Gpr(ik));
-            ik += 1;
-            continue;
+        } else {
+            out.push(Slot::Stack(pos - 4));
         }
-        out.push(Slot::Stack(sk));
-        sk += 1;
     }
     out
 }

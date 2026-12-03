@@ -125,6 +125,10 @@ impl Asm {
     // ---- encoding primitives ----
 
     fn rex(&mut self, w: bool, r: u8, b: u8) {
+        self.rex_force(w, r, b, false);
+    }
+
+    fn rex_force(&mut self, w: bool, r: u8, b: u8, force: bool) {
         let mut v = 0x40;
         if w {
             v |= 8;
@@ -135,7 +139,7 @@ impl Asm {
         if b >= 8 {
             v |= 1;
         }
-        if v != 0x40 {
+        if v != 0x40 || force {
             self.code.push(v);
         }
     }
@@ -245,7 +249,14 @@ impl Asm {
     }
 
     pub fn store8(&mut self, base: u8, disp: i32, src: u8) {
-        self.mem(&[0x88], false, src, base, disp);
+        self.rex_force(false, src, base, src >= 4);
+        self.code.push(0x88);
+        let b = base & 7;
+        self.code.push(0x80 | ((src & 7) << 3) | b);
+        if b == 4 {
+            self.code.push(0x24);
+        }
+        self.code.extend_from_slice(&disp.to_le_bytes());
     }
 
     pub fn load8zx(&mut self, dst: u8, base: u8, disp: i32) {
@@ -273,6 +284,11 @@ impl Asm {
     /// `rep movsb` — copies RCX bytes from [RSI] to [RDI].
     pub fn rep_movsb(&mut self) {
         self.code.extend_from_slice(&[0xF3, 0xA4]);
+    }
+
+    /// `rep stosb` — fills RCX bytes at [RDI] with AL.
+    pub fn rep_stosb(&mut self) {
+        self.code.extend_from_slice(&[0xF3, 0xAA]);
     }
 
     pub fn lea(&mut self, dst: u8, base: u8, disp: i32) {
@@ -313,7 +329,12 @@ impl Asm {
     }
 
     pub fn store_rip8(&mut self, src: u8, fix: Fixup) {
-        self.rip(&[0x88], false, src, fix);
+        self.rex_force(false, src, 0, src >= 4);
+        self.code.push(0x88);
+        self.code.push(((src & 7) << 3) | 0x05);
+        let at = self.code.len() as u32;
+        self.code.extend_from_slice(&[0, 0, 0, 0]);
+        self.fixups.push((at, fix));
     }
 
     // ---- arithmetic ----
@@ -393,14 +414,14 @@ impl Asm {
     }
 
     pub fn add_imm8(&mut self, r: u8, v: u8) {
-        self.rex(false, 0, r);
+        self.rex_force(false, 0, r, r >= 4);
         self.code.push(0x80);
         self.code.push(0xC0 | (r & 7));
         self.code.push(v);
     }
 
     pub fn cmp_imm8(&mut self, r: u8, v: u8) {
-        self.rex(false, 0, r);
+        self.rex_force(false, 0, r, r >= 4);
         self.code.push(0x80);
         self.code.push(0xF8 | (r & 7));
         self.code.push(v);
@@ -687,7 +708,7 @@ impl Asm {
 
     /// `setcc r8` (`cc` is the 0..15 condition code).
     pub fn setcc_r(&mut self, cc: u8, r: u8) {
-        self.rex(false, 0, r);
+        self.rex_force(false, 0, r, r >= 4);
         self.code.extend_from_slice(&[0x0F, 0x90 + cc]);
         self.code.push(0xC0 | (r & 7));
     }

@@ -71,13 +71,23 @@ pub enum Expr {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Call(String, Vec<Expr>),
+    /// `[a, b, c]`
+    ArrayLit(Vec<Expr>),
+    /// `Point { x: 1, y: 2 }`
+    StructLit(String, Vec<(String, Expr)>),
     Index(Box<Expr>, Box<Expr>),
     Member(Box<Expr>, String),      // dot: value.field
     Arrow(Box<Expr>, String),       // ptr->field
     Assign(String, Box<Expr>),      // name = expr
     AssignLValue(Box<Expr>, Box<Expr>), // lvalue = expr (member/index/deref)
+    /// `lvalue op= expr`; the lvalue is evaluated exactly once.
+    AssignOp(Box<Expr>, BinOp, Box<Expr>),
+    /// `++lvalue` / `lvalue++`; `delta` is +1 or -1, `postfix` controls
+    /// whether the old or the new value is the result of the expression.
+    IncDec(Box<Expr>, i64, bool),
     Cast(Type, Box<Expr>),
     Sizeof(Type),
+    SizeofExpr(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
@@ -98,14 +108,32 @@ pub struct StructDecl {
 }
 
 #[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    /// `(constant, value)` in declaration order.  The parser resolves the
+    /// values, so the backend only needs the declaration for diagnostics.
+    pub values: Vec<(String, i64)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchCase {
+    /// `None` is the `default` arm.
+    pub value: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Let(String, Option<Type>, Expr),
     Var(String, Option<Type>, Expr),
     Assign(String, Expr),
     Func(FuncDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
+    DoWhile(Vec<Stmt>, Expr),
+    Switch(Expr, Vec<SwitchCase>),
     For(Box<Stmt>, Expr, Box<Stmt>, Vec<Stmt>),
     Return(Option<Expr>),
     Break,

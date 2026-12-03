@@ -1,0 +1,657 @@
+//! Integration parity and toolchain gate tests for BlumScript.
+//!
+//! Guards the self-hosting gate from `ROADMAP.md`: every language feature must
+//! produce identical output in `run` (IR interpreter), `run --no-ir` (legacy
+//! native backend), and a compiled native executable, while object/shared
+//! outputs and negative diagnostics must stay intact.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn blumsc() -> &'static str {
+    env!("CARGO_BIN_EXE_blumsc")
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+struct TempPath(PathBuf);
+
+impl TempPath {
+    fn new(prefix: &str, ext: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let name = if ext.is_empty() {
+            format!("blumsc_{}_{}_{}", prefix, std::process::id(), id)
+        } else {
+            format!("blumsc_{}_{}_{}.{}", prefix, std::process::id(), id, ext)
+        };
+        TempPath(std::env::temp_dir().join(name.replace(['/', '\\'], "_")))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn run_cmd(bin: &Path, args: &[&str]) -> Output {
+    Command::new(bin)
+        .current_dir(repo_root())
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to execute '{}': {}", bin.display(), e))
+}
+
+fn assert_ok(out: &Output, ctx: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{} failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+        ctx,
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn assert_three_way_parity(source: &Path, program_args: &[&str]) {
+    let src_str = source.to_str().expect("utf8 path");
+    let mut run_args = vec!["run", src_str];
+    let mut noir_args = vec!["run", src_str, "--no-ir"];
+    if !program_args.is_empty() {
+        run_args.push("--");
+        run_args.extend_from_slice(program_args);
+        noir_args.push("--");
+        noir_args.extend_from_slice(program_args);
+    }
+
+    let bin_path = TempPath::new("parity", if cfg!(windows) { "exe" } else { "elf" });
+    let bin_str = bin_path.path().to_str().expect("utf8 path");
+
+    let out_ir = assert_ok(&run_cmd(Path::new(blumsc()), &run_args), "run");
+    let out_noir = assert_ok(&run_cmd(Path::new(blumsc()), &noir_args), "run --no-ir");
+    assert_ok(
+        &run_cmd(Path::new(blumsc()), &["build", src_str, bin_str]),
+        "build",
+    );
+    let out_bin = assert_ok(&run_cmd(bin_path.path(), program_args), "native binary");
+
+    assert_eq!(out_ir, out_noir, "IR vs --no-ir mismatch for {}", src_str);
+    assert_eq!(out_ir, out_bin, "IR vs native binary mismatch for {}", src_str);
+}
+
+#[test]
+fn examples_parity() {
+    let examples = [
+        "hello",
+        "elseif",
+        "features",
+        "floats",
+        "lowlevel",
+        "structs_by_value",
+        "varargs",
+        "asm",
+        "imports",
+        "modern",
+    ];
+    for name in examples {
+        let p = repo_root().join("examples").join(format!("{}.blm", name));
+        assert_three_way_parity(&p, &[]);
+    }
+}
+
+#[test]
+fn block6_regressions_parity() {
+    let src = TempPath::new("reg", "blm");
+    fs::write(
+        src.path(),
+        r#"
+struct Pair { a: int; b: int; }
+struct Big { a: int; b: int; c: int; }
+
+func mix7(a: int, b: float, c: int, d: float, e: int, f: float, g: int) -> float {
+    return to_float(a + c + e + g) + b + d + f;
+}
+
+func make_big(x: int) -> Big {
+    return Big { a: x, b: x * 2, c: x * 3 };
+}
+
+func main() -> int {
+    print("mix7=", mix7(1, 0.5, 2, 1.5, 3, 2.5, 4));
+    let b: Big = make_big(7);
+    print("big=", b.a, b.b, b.c);
+
+    var acc: int = 0;
+    for (var i: int = 0; i < 6; i++) {
+        for (var j: int = 0; j < 6; j++) {
+            if (j == 2) { continue; }
+            if (j == 4) { break; }
+            acc += i * 10 + j;
+        }
+    }
+    print("acc=", acc);
+
+    var neg: int = -19;
+    print("div=", neg / 4, "mod=", neg % 4, "shl=", 3 << 4, "shr=", -32 >> 2);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    assert_three_way_parity(src.path(), &[]);
+}
+
+#[test]
+fn argc_argv_and_file_io_parity() {
+    let data_file = TempPath::new("io", "txt");
+    let data_path = data_file.path().to_str().unwrap().replace('\\', "/");
+    let src = TempPath::new("cli_io", "blm");
+    let program = format!(
+        r#"
+func main() -> int {{
+    print("argc=", argc());
+    for (var i: int = 1; i < argc(); i++) {{
+        print("arg=", argv(i));
+    }}
+    let h: *void = open("{p}", 1);
+    let msg: string = "self-host-ok";
+    let w: int = write(h, msg, len(msg));
+    close(h);
+
+    let h2: *void = open("{p}", 0);
+    let sz: int = file_size(h2);
+    let buf: *byte = cast<*byte>(malloc(32));
+    let r: int = read(h2, buf, 31);
+    buf[r] = 0;
+    close(h2);
+    print("w=", w, "sz=", sz, "data=", cast<string>(buf));
+    free(buf);
+    return 0;
+}}
+"#,
+        p = data_path
+    );
+    fs::write(src.path(), program).unwrap();
+    assert_three_way_parity(src.path(), &["alpha", "beta"]);
+}
+
+#[test]
+fn negative_diagnostics_include_file_and_line() {
+    let cases = [
+        (
+            "func main() -> int {\n    let x: int = 1;\n    x = 2;\n    return x;\n}\n",
+            "immutable binding",
+        ),
+        (
+            "func f(x: int) -> int {\n    return va_int(0);\n}\nfunc main() -> int { return f(1); }\n",
+            "variadic",
+        ),
+        (
+            "func f(a: int, b: int) -> int { return a + b; }\nfunc main() -> int { return f(1); }\n",
+            "expects 2 argument(s)",
+        ),
+        (
+            "func helper() -> int { return 1; }\n",
+            "no `main` function found",
+        ),
+    ];
+
+    for (idx, (code, needle)) in cases.iter().enumerate() {
+        let src = TempPath::new(&format!("neg{}", idx), "blm");
+        fs::write(src.path(), code).unwrap();
+        let out = run_cmd(Path::new(blumsc()), &["check", src.path().to_str().unwrap()]);
+        assert!(
+            !out.status.success(),
+            "expected failure for negative case {}",
+            idx
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "case {} stderr missing '{}':\n{}",
+            idx,
+            needle,
+            stderr
+        );
+    }
+}
+
+#[test]
+fn builds_shared_libraries_and_objects() {
+    let lib = repo_root().join("examples").join("lib.blm");
+    let lib_str = lib.to_str().unwrap();
+
+    assert_ok(&run_cmd(Path::new(blumsc()), &["check", lib_str, "--lib"]), "check --lib");
+    let run_lib = run_cmd(Path::new(blumsc()), &["run", lib_str]);
+    assert!(!run_lib.status.success(), "running a library without main must fail");
+
+    let dll = TempPath::new("lib", "dll");
+    let so = TempPath::new("lib", "so");
+    assert_ok(
+        &run_cmd(Path::new(blumsc()), &["build", lib_str, dll.path().to_str().unwrap()]),
+        "build dll",
+    );
+    assert_ok(
+        &run_cmd(Path::new(blumsc()), &["build", lib_str, so.path().to_str().unwrap()]),
+        "build so",
+    );
+    assert!(fs::read(dll.path()).unwrap().starts_with(b"MZ"));
+    assert!(fs::read(so.path()).unwrap().starts_with(b"\x7fELF"));
+
+    let hello = repo_root().join("examples").join("hello.blm");
+    let hello_str = hello.to_str().unwrap();
+    let obj = TempPath::new("hello", "obj");
+    let elfobj = TempPath::new("hello", "o");
+    assert_ok(
+        &run_cmd(Path::new(blumsc()), &["build", hello_str, obj.path().to_str().unwrap()]),
+        "build obj",
+    );
+    assert_ok(
+        &run_cmd(Path::new(blumsc()), &["build", hello_str, elfobj.path().to_str().unwrap()]),
+        "build elfobj",
+    );
+    assert!(fs::read(elfobj.path()).unwrap().starts_with(b"\x7fELF"));
+}
+
+#[cfg(windows)]
+fn verify_lib_dll(dll: &Path) {
+    use std::ffi::CString;
+
+    #[repr(C)]
+    struct Pair {
+        a: i64,
+        b: i64,
+    }
+
+    extern "system" {
+        fn LoadLibraryA(lpLibFileName: *const u8) -> *mut std::ffi::c_void;
+        fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const i8) -> *const std::ffi::c_void;
+        fn FreeLibrary(hLibModule: *mut std::ffi::c_void) -> i32;
+    }
+
+    let c_path = CString::new(dll.to_str().unwrap()).unwrap();
+    unsafe {
+        let h = LoadLibraryA(c_path.as_ptr() as *const u8);
+        assert!(!h.is_null(), "LoadLibraryA failed");
+
+        let p_add = GetProcAddress(h, c"add".as_ptr());
+        let p_mul = GetProcAddress(h, c"mul".as_ptr());
+        let p_cnt = GetProcAddress(h, c"call_count".as_ptr());
+        let p_calls = GetProcAddress(h, c"calls".as_ptr());
+        let p_pair_sum = GetProcAddress(h, c"pair_sum".as_ptr());
+        let p_scale = GetProcAddress(h, c"scale".as_ptr());
+        assert!(
+            !p_add.is_null()
+                && !p_mul.is_null()
+                && !p_cnt.is_null()
+                && !p_calls.is_null()
+                && !p_pair_sum.is_null()
+                && !p_scale.is_null()
+        );
+
+        let add: extern "win64" fn(i64, i64) -> i64 = std::mem::transmute(p_add);
+        let mul: extern "win64" fn(i64, i64) -> i64 = std::mem::transmute(p_mul);
+        let call_count: extern "win64" fn() -> i64 = std::mem::transmute(p_cnt);
+        let pair_sum: extern "win64" fn(*const Pair) -> i64 = std::mem::transmute(p_pair_sum);
+        let scale: extern "win64" fn(*mut f64, f64) = std::mem::transmute(p_scale);
+
+        assert_eq!(add(2, 3), 5);
+        assert_eq!(mul(4, 5), 20);
+        assert_eq!(call_count(), 2);
+        assert_eq!(*(p_calls as *const i64), 2);
+        let pair = Pair { a: 17, b: 25 };
+        assert_eq!(pair_sum(&pair), 42);
+        let mut v: f64 = 2.5;
+        scale(&mut v, 4.0);
+        assert!((v - 10.0).abs() < 1e-12);
+
+        FreeLibrary(h);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_dll_loads_and_exports_functions_and_globals() {
+    let lib = repo_root().join("examples").join("lib.blm");
+    let dll = TempPath::new("load_test", "dll");
+    assert_ok(
+        &run_cmd(
+            Path::new(blumsc()),
+            &["build", lib.to_str().unwrap(), dll.path().to_str().unwrap()],
+        ),
+        "build load_test.dll",
+    );
+    verify_lib_dll(dll.path());
+}
+
+#[test]
+fn selfhost_primitives_parity() {
+    let helper = TempPath::new("sh_helper", "blm");
+    let main_src = TempPath::new("sh_main", "blm");
+    let bin_out = TempPath::new("sh_bin", "bin");
+    let helper_name = helper
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let bin_path = bin_out.path().to_str().unwrap().replace('\\', "/");
+
+    fs::write(
+        helper.path(),
+        r#"
+struct ByteBuf {
+    data: *byte;
+    len: int;
+    cap: int;
+}
+
+func buf_new(cap: int) -> ByteBuf {
+    return ByteBuf { data: cast<*byte>(malloc(cap)), len: 0, cap: cap };
+}
+
+func buf_push(b: *ByteBuf, v: byte) {
+    if (b->len >= b->cap) {
+        let ncap: int = b->cap * 2;
+        let ndata: *byte = cast<*byte>(malloc(ncap));
+        memcpy(ndata, b->data, b->len);
+        free(b->data);
+        b->data = ndata;
+        b->cap = ncap;
+    }
+    *(b->data + b->len) = v;
+    b->len++;
+}
+
+func buf_free(b: *ByteBuf) {
+    free(b->data);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        main_src.path(),
+        format!(
+            r#"
+import "{helper}";
+
+enum NodeKind {{ NK_NUM = 1, NK_ADD = 2, NK_MUL = 3 }}
+
+struct AstNode {{
+    kind: int;
+    val: int;
+    left: *AstNode;
+    right: *AstNode;
+}}
+
+struct Arena {{
+    mem: *byte;
+    used: int;
+}}
+
+func arena_new(sz: int) -> Arena {{
+    return Arena {{ mem: cast<*byte>(malloc(sz)), used: 0 }};
+}}
+
+func arena_alloc_node(a: *Arena) -> *AstNode {{
+    let p: *AstNode = cast<*AstNode>(a->mem + a->used);
+    a->used += sizeof(AstNode);
+    return p;
+}}
+
+func mk_num(a: *Arena, v: int) -> *AstNode {{
+    let n: *AstNode = arena_alloc_node(a);
+    n->kind = NK_NUM;
+    n->val = v;
+    n->left = null;
+    n->right = null;
+    return n;
+}}
+
+func mk_bin(a: *Arena, kind: int, l: *AstNode, r: *AstNode) -> *AstNode {{
+    let n: *AstNode = arena_alloc_node(a);
+    n->kind = kind;
+    n->val = 0;
+    n->left = l;
+    n->right = r;
+    return n;
+}}
+
+func eval_node(n: *AstNode) -> int {{
+    switch (n->kind) {{
+        case NK_NUM:
+            return n->val;
+        case NK_ADD:
+            return eval_node(n->left) + eval_node(n->right);
+        case NK_MUL:
+            return eval_node(n->left) * eval_node(n->right);
+        default:
+            return -1;
+    }}
+}}
+
+// Mutual recursion (forward call before definition)
+func ping(n: int) -> int {{
+    if (n <= 0) {{ return 0; }}
+    return 1 + pong(n - 1);
+}}
+
+func pong(n: int) -> int {{
+    if (n <= 0) {{ return 0; }}
+    return 2 + ping(n - 1);
+}}
+
+func main() -> int {{
+    var arena: Arena = arena_new(4096);
+    // (2 + 3) * (4 + 5) = 45
+    let tree: *AstNode = mk_bin(
+        &arena,
+        NK_MUL,
+        mk_bin(&arena, NK_ADD, mk_num(&arena, 2), mk_num(&arena, 3)),
+        mk_bin(&arena, NK_ADD, mk_num(&arena, 4), mk_num(&arena, 5))
+    );
+    print("ast=", eval_node(tree), "ping=", ping(4));
+
+    var buf: ByteBuf = buf_new(4);
+    buf_push(&buf, 0x4D);
+    buf_push(&buf, 0x5A);
+    buf_push(&buf, 0x00);
+    buf_push(&buf, 0xFF);
+    buf_push(&buf, 0x2A);
+    buf_push(&buf, 0x00);
+
+    let h: *void = open("{bin_path}", 1);
+    let written: int = write(h, buf.data, buf.len);
+    close(h);
+
+    let h2: *void = open("{bin_path}", 0);
+    let fsz: int = file_size(h2);
+    let rbuf: *byte = cast<*byte>(malloc(16));
+    let rd: int = read(h2, rbuf, 16);
+    close(h2);
+
+    print("bin=", written, fsz, rd, memcmp(buf.data, rbuf, buf.len), rbuf[0], rbuf[2], rbuf[4]);
+
+    free(rbuf);
+    buf_free(&buf);
+    free(arena.mem);
+    return 0;
+}}
+"#,
+            helper = helper_name,
+            bin_path = bin_path
+        ),
+    )
+    .unwrap();
+
+    assert_three_way_parity(main_src.path(), &[]);
+}
+
+#[cfg(windows)]
+#[test]
+fn selfhost_bootstrap_fixpoint() {
+    let sh_main = repo_root().join("selfhost").join("main.blm");
+    let sh_str = sh_main.to_str().unwrap();
+
+    let s1 = TempPath::new("sh_stage1", "exe");
+    let s2 = TempPath::new("sh_stage2", "exe");
+    let s3 = TempPath::new("sh_stage3", "exe");
+
+    assert_ok(
+        &run_cmd(Path::new(blumsc()), &["build", sh_str, s1.path().to_str().unwrap()]),
+        "rust builds stage1",
+    );
+    assert_ok(
+        &run_cmd(s1.path(), &["build", sh_str, s2.path().to_str().unwrap()]),
+        "stage1 builds stage2",
+    );
+    assert_ok(
+        &run_cmd(s2.path(), &["build", sh_str, s3.path().to_str().unwrap()]),
+        "stage2 builds stage3",
+    );
+
+    let b2 = fs::read(s2.path()).unwrap();
+    let b3 = fs::read(s3.path()).unwrap();
+    assert_eq!(b2, b3, "stage2 and stage3 binaries must be byte-for-byte identical");
+
+    // Verify stage2 compiles and matches Rust output on all runnable examples
+    for name in [
+        "hello",
+        "elseif",
+        "features",
+        "floats",
+        "lowlevel",
+        "structs_by_value",
+        "modern",
+        "asm",
+        "imports",
+        "varargs",
+    ] {
+        let ex = repo_root().join("examples").join(format!("{}.blm", name));
+        let ex_str = ex.to_str().unwrap();
+        let out_bin = TempPath::new(&format!("sh_ex_{}", name), "exe");
+        assert_ok(
+            &run_cmd(s2.path(), &["build", ex_str, out_bin.path().to_str().unwrap()]),
+            &format!("stage2 build {}", name),
+        );
+        let self_out = assert_ok(&run_cmd(out_bin.path(), &[]), &format!("stage2 run built {}", name));
+        let rust_out = assert_ok(&run_cmd(Path::new(blumsc()), &["run", ex_str]), "rust run");
+        assert_eq!(self_out, rust_out, "stage2 build parity mismatch for {}", name);
+        if name != "asm" && name != "imports" && name != "varargs" {
+            let interp_out = assert_ok(
+                &run_cmd(s2.path(), &["run", ex_str]),
+                &format!("stage2 interp run {}", name),
+            );
+            assert_eq!(interp_out, rust_out, "stage2 interp parity mismatch for {}", name);
+        }
+    }
+
+    // Also verify stage2 compiles variadic functions (`va_int` / `va_float`)
+    let va_src = TempPath::new("sh_va", "blm");
+    let va_bin = TempPath::new("sh_va", "exe");
+    fs::write(
+        va_src.path(),
+        r#"
+func sum_mixed(n: int, ...) -> float {
+    var acc: float = 0.0;
+    for (var i: int = 1; i <= n; i++) {
+        if ((i % 2) == 1) {
+            acc = acc + to_float(va_int(i));
+        } else {
+            acc = acc + va_float(i);
+        }
+    }
+    return acc;
+}
+func main() -> int {
+    print("va=", sum_mixed(4, 10, 2.5, 20, 3.25));
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    assert_ok(
+        &run_cmd(
+            s2.path(),
+            &["build", va_src.path().to_str().unwrap(), va_bin.path().to_str().unwrap()],
+        ),
+        "stage2 build varargs",
+    );
+    let self_va = assert_ok(&run_cmd(va_bin.path(), &[]), "stage2 run varargs");
+    let rust_va = assert_ok(
+        &run_cmd(Path::new(blumsc()), &["run", va_src.path().to_str().unwrap()]),
+        "rust run varargs",
+    );
+    assert_eq!(self_va, rust_va);
+    let interp_va = assert_ok(
+        &run_cmd(s2.path(), &["run", va_src.path().to_str().unwrap()]),
+        "stage2 interp varargs",
+    );
+    assert_eq!(interp_va, rust_va);
+
+    // Verify stage2 supports all target formats (.dll, .obj, .elf, .so, .o)
+    let lib = repo_root().join("examples").join("lib.blm");
+    let lib_str = lib.to_str().unwrap();
+    let hello = repo_root().join("examples").join("hello.blm");
+    let hello_str = hello.to_str().unwrap();
+
+    assert_ok(&run_cmd(s2.path(), &["check", lib_str, "--lib"]), "stage2 check --lib");
+
+    let sh_dll = TempPath::new("sh_lib", "dll");
+    let sh_obj = TempPath::new("sh_hello", "obj");
+    let sh_elf = TempPath::new("sh_hello", "elf");
+    let sh_so = TempPath::new("sh_lib", "so");
+    let sh_o = TempPath::new("sh_hello", "o");
+
+    assert_ok(&run_cmd(s2.path(), &["build", lib_str, "-o", sh_dll.path().to_str().unwrap()]), "stage2 build dll");
+    assert_ok(&run_cmd(s2.path(), &["build", hello_str, "-o", sh_obj.path().to_str().unwrap()]), "stage2 build obj");
+    assert_ok(&run_cmd(s2.path(), &["build", hello_str, "--format", "elf", "-o", sh_elf.path().to_str().unwrap()]), "stage2 build elf");
+    assert_ok(&run_cmd(s2.path(), &["build", lib_str, "-o", sh_so.path().to_str().unwrap()]), "stage2 build so");
+    assert_ok(&run_cmd(s2.path(), &["build", hello_str, "-o", sh_o.path().to_str().unwrap()]), "stage2 build elfobj");
+
+    verify_lib_dll(sh_dll.path());
+
+    let b_obj = fs::read(sh_obj.path()).unwrap();
+    assert_eq!(&b_obj[0..2], &[0x64, 0x86]); // IMAGE_FILE_MACHINE_AMD64
+
+    let b_elf = fs::read(sh_elf.path()).unwrap();
+    assert!(b_elf.starts_with(b"\x7fELF") && b_elf[16] == 2); // ET_EXEC
+
+    let b_so = fs::read(sh_so.path()).unwrap();
+    assert!(b_so.starts_with(b"\x7fELF") && b_so[16] == 3); // ET_DYN
+
+    let b_o = fs::read(sh_o.path()).unwrap();
+    assert!(b_o.starts_with(b"\x7fELF") && b_o[16] == 1); // ET_REL
+
+    // Verify stage2 --no-ir, hex, --emit-ir, --version, and -- args
+    let noir_bin = TempPath::new("sh_hello_noir", "exe");
+    assert_ok(
+        &run_cmd(s2.path(), &["build", hello_str, "--no-ir", "-o", noir_bin.path().to_str().unwrap()]),
+        "stage2 build --no-ir",
+    );
+    let noir_out = assert_ok(&run_cmd(noir_bin.path(), &[]), "stage2 run --no-ir");
+    let ref_hello = assert_ok(&run_cmd(Path::new(blumsc()), &["run", hello_str]), "rust run hello");
+    assert_eq!(noir_out, ref_hello);
+
+    let hex_out = assert_ok(&run_cmd(s2.path(), &["hex", hello_str]), "stage2 hex");
+    assert!(hex_out.contains("; .text") && hex_out.contains("00000000  "));
+
+    let ir_out = assert_ok(&run_cmd(s2.path(), &["check", hello_str, "--emit-ir"]), "stage2 --emit-ir");
+    assert!(ir_out.contains("func fib") && ir_out.contains("func main"));
+
+    let ver_out = assert_ok(&run_cmd(s2.path(), &["--version"]), "stage2 --version");
+    assert!(ver_out.contains("blumsc 1.1.0"));
+}

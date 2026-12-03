@@ -139,9 +139,15 @@ if (Test-Path $uninstallSrc) {
 }
 
 # ---- version file ----
+$version = "1.1.0"
+$cargoTomlPath = if ($project) { Join-Path $project "Cargo.toml" } else { "" }
+if ($cargoTomlPath -and (Test-Path $cargoTomlPath)) {
+    $rawToml = Get-Content -Raw $cargoTomlPath
+    if ($rawToml -match '(?m)^version\s*=\s*"([^"]+)"') { $version = $Matches[1] }
+}
 @"
 BlumScript
-version: 1.0.0
+version: $version
 installed: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
 compiler: $binDir\blumsc.exe
 site: $siteDir\index.html

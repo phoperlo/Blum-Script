@@ -19,6 +19,7 @@
 //! 64-bit references (`IMAGE_REL_AMD64_ADDR64`) are supported by the writer for
 //! future data tables and are described by [`Reloc::Abs64`].
 
+use crate::codeview;
 use crate::x64::{Asm, Fixup};
 use std::collections::HashMap;
 use std::fs;
@@ -31,6 +32,8 @@ const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_SCN_ALIGN_8BYTES: u32 = 0x0040_0000;
 const IMAGE_SCN_ALIGN_16BYTES: u32 = 0x0050_0000;
+const IMAGE_SCN_ALIGN_1BYTES: u32 = 0x0010_0000;
+const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 
 const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
 const IMAGE_SYM_CLASS_STATIC: u8 = 3;
@@ -164,6 +167,10 @@ pub struct Object<'a> {
     pub imports: &'a [(&'a str, &'a str)],
     /// `.text` offset of the generated entry point, exported as `blumsc_start`.
     pub entry: u32,
+    /// `(code offset, source line)` markers for the whole `.text`.
+    pub lines: &'a [(u32, u32)],
+    /// Source file name recorded in CodeView.
+    pub source: &'a str,
 }
 
 /// Write a COFF object file to `path`.
@@ -190,6 +197,15 @@ pub fn build(obj: &Object) -> Result<Vec<u8>, String> {
     let mut text = asm.code.clone();
     let pad = align_up(text_len, 16) - text_len;
     text.extend(std::iter::repeat(0u8).take(pad as usize));
+
+    // ---- CodeView --------------------------------------------------------
+    let debug = codeview::build(
+        obj.fns,
+        obj.entry,
+        obj.lines,
+        obj.source,
+        asm.code.len() as u32,
+    );
 
     // ---- symbols ---------------------------------------------------------
     // Index 0..2 are the section symbols: relocations to `.rdata`/`.data` and
@@ -315,12 +331,17 @@ pub fn build(obj: &Object) -> Result<Vec<u8>, String> {
     // stores the addend; keep the field consistent with the relocation above.
 
     // ---- file layout -----------------------------------------------------
-    let nsec = 3u32;
+    let nsec = 4u32;
     let headers = 20 + 40 * nsec;
 
     let mut offsets: Vec<u32> = Vec::new();
     let mut ptr = headers;
-    for size in [text.len() as u32, rdata.len() as u32, data.len() as u32] {
+    for size in [
+        text.len() as u32,
+        rdata.len() as u32,
+        data.len() as u32,
+        debug.len() as u32,
+    ] {
         offsets.push(ptr);
         ptr += align_up(size, 4);
     }
@@ -397,6 +418,17 @@ pub fn build(obj: &Object) -> Result<Vec<u8>, String> {
             | IMAGE_SCN_MEM_WRITE
             | IMAGE_SCN_ALIGN_8BYTES,
     ));
+    out.extend_from_slice(&section_header(
+        ".debug$S",
+        debug.len() as u32,
+        offsets[3],
+        0,
+        0,
+        IMAGE_SCN_CNT_INITIALIZED_DATA
+            | IMAGE_SCN_MEM_READ
+            | IMAGE_SCN_MEM_DISCARDABLE
+            | IMAGE_SCN_ALIGN_1BYTES,
+    ));
 
     // ---- section contents ------------------------------------------------
     out.extend_from_slice(&text);
@@ -404,6 +436,8 @@ pub fn build(obj: &Object) -> Result<Vec<u8>, String> {
     out.extend_from_slice(&rdata);
     out.resize(offsets[2] as usize, 0);
     out.extend_from_slice(&data);
+    out.resize(offsets[3] as usize, 0);
+    out.extend_from_slice(&debug);
     out.resize(reloc_ptr_text as usize, 0);
 
     // ---- relocations -----------------------------------------------------
