@@ -99,16 +99,53 @@ if (Test-Path $prebuilt) {
 # ---- installation directory ----
 $installDir = Join-Path $env:LOCALAPPDATA "BlumScript"
 $binDir     = Join-Path $installDir "bin"
+$selfDir    = Join-Path $installDir "selfhost"
 $docsDir    = Join-Path $installDir "docs"
 $exampDir   = Join-Path $installDir "examples"
 $siteDir    = Join-Path $installDir "site"
 
 Write-Step "installing to $installDir"
-New-Item -ItemType Directory -Force -Path $binDir, $docsDir, $exampDir, $siteDir | Out-Null
+New-Item -ItemType Directory -Force -Path $binDir, $selfDir, $docsDir, $exampDir, $siteDir | Out-Null
 
 # ---- copy compiler ----
 Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
 Write-Ok "compiler: $binDir\blumsc.exe"
+
+# ---- copy or build self-hosted compiler + sources ----
+$selfExeSrc = if (Test-Path $prebuilt) {
+    Join-Path $scriptDir "blumsc_self.exe"
+} elseif ($project) {
+    Join-Path $project "target\release\blumsc_self.exe"
+} else { "" }
+
+if ($project -and ((-not (Test-Path $selfExeSrc)) -or $Build)) {
+    $selfMain = Join-Path $project "selfhost\main.blm"
+    if (Test-Path $selfMain) {
+        $s1Exe = Join-Path $project "target\release\blumsc_s1.exe"
+        Write-Step "building self-hosted compiler (stage1 -> blumsc_self.exe)..."
+        Push-Location $project
+        try {
+            & $exe build $selfMain -o $s1Exe
+            if ($LASTEXITCODE -ne 0) { Fail "stage1 selfhost build failed" }
+            & $s1Exe build $selfMain -o $selfExeSrc
+            if ($LASTEXITCODE -ne 0) { Fail "stage2 selfhost build failed" }
+        } finally {
+            Pop-Location
+        }
+    }
+}
+
+if ($selfExeSrc -and (Test-Path $selfExeSrc)) {
+    Copy-Item -Force $selfExeSrc (Join-Path $binDir "blumsc_self.exe")
+    Write-Ok "selfhost compiler: $binDir\blumsc_self.exe"
+}
+
+$srcSelfhost = Join-Path $assetRoot "selfhost"
+if (Test-Path $srcSelfhost) {
+    Get-ChildItem -Path $srcSelfhost -Filter "*.blm" -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item -Force $_.FullName $selfDir }
+    Write-Ok "selfhost sources -> $selfDir"
+}
 
 # ---- copy docs ----
 foreach ($doc in @("README.md", "DOCUMENTATION.md")) {

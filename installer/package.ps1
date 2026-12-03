@@ -33,13 +33,37 @@ try {
 $exe = Join-Path $project "target\release\blumsc.exe"
 if (-not (Test-Path $exe)) { Fail "compiler binary not found: $exe" }
 
+$selfMain = Join-Path $project "selfhost\main.blm"
+$s1Exe    = Join-Path $project "target\release\blumsc_s1.exe"
+$selfExe  = Join-Path $project "target\release\blumsc_self.exe"
+if (-not (Test-Path $selfMain)) { Fail "selfhost entry not found: $selfMain" }
+
+Step "building self-hosted compiler (stage1 -> blumsc_self.exe)"
+Push-Location $project
+try {
+    & $exe build $selfMain -o $s1Exe
+    if ($LASTEXITCODE -ne 0) { Fail "stage1 selfhost build failed" }
+    & $s1Exe build $selfMain -o $selfExe
+    if ($LASTEXITCODE -ne 0) { Fail "stage2 selfhost build failed" }
+} finally {
+    Pop-Location
+}
+Remove-Item -Force -ErrorAction SilentlyContinue $s1Exe
+if (-not (Test-Path $selfExe)) { Fail "self-hosted binary not found: $selfExe" }
+Ok "blumsc_self.exe"
+
 $dist = Join-Path $project "dist"
 Step "preparing $dist"
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-New-Item -ItemType Directory -Force -Path $dist, (Join-Path $dist "examples"), (Join-Path $dist "site") | Out-Null
+New-Item -ItemType Directory -Force -Path $dist, (Join-Path $dist "examples"), (Join-Path $dist "site"), (Join-Path $dist "selfhost") | Out-Null
 
 Copy-Item -Force $exe (Join-Path $dist "blumsc.exe")
-Ok "blumsc.exe"
+Copy-Item -Force $selfExe (Join-Path $dist "blumsc_self.exe")
+Ok "blumsc.exe & blumsc_self.exe"
+
+Get-ChildItem -Path (Join-Path $project "selfhost") -Filter "*.blm" -File |
+    ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $dist "selfhost") }
+Ok "selfhost sources"
 
 foreach ($doc in @("README.md", "DOCUMENTATION.md")) {
     $p = Join-Path $project $doc
@@ -61,9 +85,40 @@ foreach ($f in @("install.ps1", "install.bat", "uninstall.ps1")) {
 }
 Ok "installer scripts"
 
+$cargoToml = Get-Content -Raw (Join-Path $project "Cargo.toml")
+$version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.1.0" }
+
+# ---- build standalone GUI setup.exe with embedded payload ----
+$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$setupCs = Join-Path $installerDir "BlumScriptSetup.cs"
+if (-not (Test-Path $csc)) { Fail "C# compiler not found: $csc" }
+if (-not (Test-Path $setupCs)) { Fail "GUI installer source not found: $setupCs" }
+
+$payloadZip = Join-Path $project "target\payload.zip"
+if (Test-Path $payloadZip) { Remove-Item -Force $payloadZip }
+Step "packing embedded GUI payload ($payloadZip)"
+Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $payloadZip
+
+$setupRootExe = Join-Path $project "BlumScript-$version-Setup.exe"
+$setupDistExe = Join-Path $dist "BlumScriptSetup.exe"
+Step "compiling GUI installer ($setupRootExe)"
+& $csc /nologo /target:winexe /optimize+ /codepage:65001 `
+    /r:System.Windows.Forms.dll `
+    /r:System.Drawing.dll `
+    /r:System.IO.Compression.dll `
+    /r:System.IO.Compression.FileSystem.dll `
+    "/resource:$payloadZip,payload.zip" `
+    "/out:$setupRootExe" `
+    $setupCs
+$cscExit = $LASTEXITCODE
+Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
+if ($cscExit -ne 0 -or -not (Test-Path $setupRootExe)) {
+    Fail "GUI installer compilation failed (exit $cscExit)"
+}
+Copy-Item -Force $setupRootExe $setupDistExe
+Ok "GUI installer: $setupRootExe"
+
 if (-not $NoZip) {
-    $cargoToml = Get-Content -Raw (Join-Path $project "Cargo.toml")
-    $version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.0.0" }
     $zip = Join-Path $project "blumscript-$version-windows.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
     Step "compressing $zip"
@@ -73,5 +128,6 @@ if (-not $NoZip) {
 
 Write-Host ""
 Write-Host "Package ready: $dist" -ForegroundColor Green
-Write-Host "Run $(Join-Path $dist 'install.bat') to install on Windows." -ForegroundColor Yellow
+Write-Host "GUI Setup: $setupRootExe" -ForegroundColor Yellow
+Write-Host "Archive  : $project\blumscript-$version-windows.zip" -ForegroundColor Yellow
 Write-Host ""

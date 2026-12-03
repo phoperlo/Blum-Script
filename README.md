@@ -173,13 +173,19 @@ site/index.html
 
 ## Установщик
 
-Windows-установщик собирает компилятор (если нужно), копирует `blumsc.exe`, документацию, примеры и сайт в `%LOCALAPPDATA%\BlumScript`, добавляет `bin` в пользовательский `PATH` и создаёт деинсталлятор:
+Для Windows есть полноценный графический мастер установки **`BlumScript-1.1.0-Setup.exe`** (единый `.exe` со встроенным архивом: не требует Rust, админ-прав и консоли):
+- устанавливает `blumsc.exe`, self-hosted `blumsc_self.exe`, исходники `selfhost/*.blm`, документацию, примеры и локальный сайт;
+- даёт выбрать каталог установки (по умолчанию `%LOCALAPPDATA%\BlumScript`), настраивает пользовательский `PATH` (`WM_SETTINGCHANGE`);
+- создаёт ярлыки в меню «Пуск» и регистрирует приложение в «Приложения и возможности» для удаления в один клик.
+
+Сборка установщика и архива:
 
 ```
-installer/install.bat        # двойной клик
-installer/install.ps1        # параметры: -Source, -NoPath, -Build, -Open
-installer/uninstall.ps1      # удаление
-installer/package.ps1        # dist/ + zip для распространения
+installer/BlumScriptSetup.cs # исходник Windows GUI-мастера (.NET 4.x WinForms)
+installer/package.ps1        # собирает dist/, BlumScript-1.1.0-Setup.exe и zip
+installer/install.bat        # запускает BlumScriptSetup.exe (или install.ps1)
+installer/install.ps1        # консольный режим: -Source, -NoPath, -Build, -Open
+installer/uninstall.ps1      # удаление через PowerShell
 ```
 
 Подробности: **[installer/README.md](installer/README.md)**.

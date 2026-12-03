@@ -1,69 +1,69 @@
 # Установщик BlumScript
 
-## Быстрая установка (Windows)
+## 1. Удобный GUI-установщик (рекомендуется)
 
-1. Запустите `install.bat` двойным кликом.
-   Либо из терминала:
+Запустите **`BlumScript-1.1.0-Setup.exe`** двойным кликом (или `BlumScriptSetup.exe` внутри дистрибутива):
+
+- единый `.exe`-мастер со встроенными бинарниками и материалами (не требует Rust/Cargo и прав администратора);
+- выбор папки установки (по умолчанию `%LOCALAPPDATA%\BlumScript`), чекбоксы для `PATH`, self-hosted компилятора (`blumsc_self.exe` + `selfhost/*.blm`), ярлыков в меню «Пуск» и открытия обучающего сайта;
+- автоматическое обновление пользовательского `PATH` с уведомлением `WM_SETTINGCHANGE`;
+- регистрация в «Приложения и возможности» (Settings → Apps) для удаления в один клик.
+
+Что устанавливается:
+
+```
+BlumScript\
+├── bin\
+│   ├── blumsc.exe
+│   └── blumsc_self.exe
+├── selfhost\*.blm
+├── docs\README.md
+├── docs\DOCUMENTATION.md
+├── examples\*.blm
+├── site\index.html
+├── BlumScriptSetup.exe
+├── uninstall.ps1
+└── version.txt
+```
+
+Тихий режим (для CI / скриптов):
+
+```powershell
+.\BlumScript-1.1.0-Setup.exe --silent
+.\BlumScript-1.1.0-Setup.exe --silent --dir "C:\Tools\BlumScript" --no-path
+.\BlumScript-1.1.0-Setup.exe --uninstall --silent
+```
+
+## 2. Альтернатива: `install.bat` / `install.ps1`
+
+1. Если `BlumScriptSetup.exe` лежит рядом, `install.bat` автоматически открывает графический мастер.
+   Иначе запускает консольный скрипт:
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-2. Установка идёт в `%LOCALAPPDATA%\BlumScript`:
-
-   ```
-   BlumScript\
-   ├── bin\blumsc.exe
-   ├── docs\README.md
-   ├── docs\DOCUMENTATION.md
-   ├── examples\*.blm
-   ├── site\index.html
-   ├── uninstall.ps1
-   └── version.txt
-   ```
-
-3. Каталог `bin` добавляется в пользовательский `PATH`.
-   Откройте **новый** терминал и проверьте:
-
-   ```powershell
-   blumsc run "%LOCALAPPDATA%\BlumScript\examples\hello.blm"
-   ```
-
-## Параметры `install.ps1`
-
-| Параметр | Описание |
-|----------|----------|
+| Параметр `install.ps1` | Описание |
+|------------------------|----------|
 | `-Source <path>` | путь к проекту `blumscript_rust` (по умолчанию — родитель каталога `installer`) |
 | `-NoPath` | не менять пользовательский `PATH` |
-| `-Build` | принудительно пересобрать компилятор через `cargo build --release` |
+| `-Build` | принудительно пересобрать `blumsc.exe` и `blumsc_self.exe` |
 | `-Open` | открыть обучающий сайт после установки |
 
-Примеры:
-
-```powershell
-.\install.ps1 -Build -Open
-.\install.ps1 -Source "C:\src\blumscript_rust" -NoPath
-```
-
-## Упаковка дистрибутива
+## 3. Упаковка дистрибутива
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 ```
 
-Создаст:
+Соберёт `blumsc.exe` + self-hosted `blumsc_self.exe`, подготовит `..\dist\`, скомпилирует GUI-мастер `..\BlumScript-1.1.0-Setup.exe` (via `.NET 4.x csc.exe`) и упакует `..\blumscript-1.1.0-windows.zip`.
 
-- `..\dist\` — готовый набор (`blumsc.exe`, документация, примеры, сайт, установщик);
-- `..\blumscript-1.0.0-windows.zip` — архив для распространения.
+## 4. Удаление
 
-В упакованном виде `install.ps1` использует `blumsc.exe`, лежащий рядом с ним,
-и не требует Rust/Cargo у конечного пользователя.
-
-## Удаление
+- Через **Параметры Windows → Приложения и возможности → BlumScript Compiler**;
+- Либо через ярлык **«Удалить BlumScript»** в меню «Пуск»;
+- Либо вручную:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\BlumScript\uninstall.ps1"
+"%LOCALAPPDATA%\BlumScript\BlumScriptSetup.exe" --uninstall
 ```
-
-Скрипт убирает `bin` из `PATH` и удаляет каталог установки.
-Флаг `-NoPath` оставляет `PATH` без изменений.

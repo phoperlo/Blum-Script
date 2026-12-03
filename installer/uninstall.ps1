@@ -36,6 +36,18 @@ if (-not $NoPath) {
     Write-Host "  skipped PATH modification (-NoPath)" -ForegroundColor DarkGray
 }
 
+$startMenuDir = Join-Path ([Environment]::GetFolderPath("Programs")) "BlumScript"
+if (Test-Path $startMenuDir) {
+    Remove-Item -Recurse -Force $startMenuDir
+    Write-Host "  removed Start Menu shortcuts" -ForegroundColor Green
+}
+
+$regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BlumScript"
+if (Test-Path $regPath) {
+    Remove-Item -Recurse -Force $regPath
+    Write-Host "  removed Windows Apps & Features registration" -ForegroundColor Green
+}
+
 Write-Host "  removing $installDir ..." -ForegroundColor Cyan
 Set-Location $env:TEMP
 Remove-Item -Recurse -Force $installDir
