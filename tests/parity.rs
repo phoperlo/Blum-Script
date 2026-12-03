@@ -205,6 +205,10 @@ fn negative_diagnostics_include_file_and_line() {
             "func helper() -> int { return 1; }\n",
             "no `main` function found",
         ),
+        (
+            "func main() -> int { return file_size(\"file.txt\"); }\n",
+            "file_size() expects a file handle",
+        ),
     ];
 
     for (idx, (code, needle)) in cases.iter().enumerate() {
@@ -223,6 +227,15 @@ fn negative_diagnostics_include_file_and_line() {
             idx,
             needle,
             stderr
+        );
+        let out_noir = run_cmd(
+            Path::new(blumsc()),
+            &["check", "--no-ir", src.path().to_str().unwrap()],
+        );
+        assert!(
+            !out_noir.status.success(),
+            "expected --no-ir failure for negative case {}",
+            idx
         );
     }
 }
@@ -654,4 +667,109 @@ func main() -> int {
 
     let ver_out = assert_ok(&run_cmd(s2.path(), &["--version"]), "stage2 --version");
     assert!(ver_out.contains("blumsc 1.1.0"));
+
+    // QA regression checks on both stage0 (Rust) and stage2 (self-hosted):
+    // 1) BUG-01: inline asm `add/sub/cmp reg, [global]` & `[local]` direction bit
+    // 2) BUG-02 + EX_ASSIGN: `v->data[i] = val` and chained `a = b = val`
+    let qa_src = TempPath::new("sh_qa_reg", "blm");
+    let qa_bin_s0 = TempPath::new("sh_qa_s0", "exe");
+    let qa_bin_s2 = TempPath::new("sh_qa_s2", "exe");
+    fs::write(
+        qa_src.path(),
+        r#"
+var g_asm_val: int = 10;
+struct QaVec { data: *int; }
+
+func main() -> int {
+    var loc: int = 5;
+    var res: int = 0;
+    asm {
+        mov rax, 31
+        add rax, [g_asm_val]
+        sub rax, [loc]
+        mov [res], rax
+    }
+    var v: *QaVec = cast<*QaVec>(malloc(sizeof(QaVec)));
+    v->data = cast<*int>(malloc(16));
+    v->data[0] = 42;
+    var a: int = 0;
+    var b: int = 0;
+    a = b = 7;
+    print(res, " ", g_asm_val, " ", v->data[0], " ", a, " ", b);
+    free(v->data);
+    free(v);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    assert_ok(
+        &run_cmd(
+            Path::new(blumsc()),
+            &["build", qa_src.path().to_str().unwrap(), qa_bin_s0.path().to_str().unwrap()],
+        ),
+        "stage0 build qa regression",
+    );
+    assert_ok(
+        &run_cmd(
+            s2.path(),
+            &["build", qa_src.path().to_str().unwrap(), qa_bin_s2.path().to_str().unwrap()],
+        ),
+        "stage2 build qa regression",
+    );
+    let qa_out_s0 = assert_ok(&run_cmd(qa_bin_s0.path(), &[]), "run qa_s0");
+    let qa_out_s2 = assert_ok(&run_cmd(qa_bin_s2.path(), &[]), "run qa_s2");
+    assert_eq!(qa_out_s0.trim(), "36 10 42 7 7");
+    assert_eq!(qa_out_s2, qa_out_s0);
+
+    // 3) BUG-03: stage2 rejects string passed to file_size()
+    let bad_fsz = TempPath::new("sh_bad_fsz", "blm");
+    fs::write(bad_fsz.path(), "func main() -> int { return file_size(\"nope.txt\"); }\n").unwrap();
+    let bad_res = run_cmd(s2.path(), &["check", bad_fsz.path().to_str().unwrap()]);
+    assert!(!bad_res.status.success(), "stage2 must reject string in file_size()");
+
+    // 4) RUNTIME-01: read(0, ...) / write(1, ...) via piped stdin/stdout
+    let io0_src = TempPath::new("sh_stdin", "blm");
+    let io0_s0 = TempPath::new("sh_stdin_s0", "exe");
+    let io0_s2 = TempPath::new("sh_stdin_s2", "exe");
+    fs::write(
+        io0_src.path(),
+        r#"
+func main() -> int {
+    var buf: *byte = cast<*byte>(malloc(32));
+    let n: int = read(0, buf, 16);
+    write(1, buf, n);
+    free(buf);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    assert_ok(
+        &run_cmd(
+            Path::new(blumsc()),
+            &["build", io0_src.path().to_str().unwrap(), io0_s0.path().to_str().unwrap()],
+        ),
+        "stage0 build stdin",
+    );
+    assert_ok(
+        &run_cmd(
+            s2.path(),
+            &["build", io0_src.path().to_str().unwrap(), io0_s2.path().to_str().unwrap()],
+        ),
+        "stage2 build stdin",
+    );
+    for exe in [io0_s0.path(), io0_s2.path()] {
+        use std::io::Write;
+        let mut child = Command::new(exe)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn stdin test");
+        child.stdin.as_mut().unwrap().write_all(b"ping").unwrap();
+        drop(child.stdin.take());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "stdin exe failed");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ping");
+    }
 }

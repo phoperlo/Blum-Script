@@ -2273,9 +2273,15 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             }
             "file_size" => {
                 self.expect_nargs(name, args, 1)?;
-                let g = self.rt_args(args)?;
+                let (h, hty) = self.value(&args[0])?;
+                if !matches!(hty, Type::Int | Type::UInt | Type::Ptr(_)) {
+                    return Err(format!(
+                        "file_size() expects a file handle (*void or int), got {:?}",
+                        hty
+                    ));
+                }
                 let d = self
-                    .rt("bs_file_size", g, None, Some(Kind::I64))
+                    .rt("bs_file_size", vec![h], None, Some(Kind::I64))
                     .unwrap();
                 Ok((d, Type::Int))
             }

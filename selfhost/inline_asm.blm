@@ -742,8 +742,9 @@ func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
             return;
         }
         if (op0->kind == AOP_REG && (op1->kind == AOP_MEM_BASE || op1->kind == AOP_MEM_DATA)) {
-            var opb: int = opcode;
-            if (op0->sz == SZ_1) { opb--; }
+            // `opcode` encodes r/m <- reg; reg <- r/m sets the direction bit (+2).
+            var opb: int = opcode + 2;
+            if (op0->sz == SZ_1) { opb = opcode + 1; }
             let w: bool = op0->sz == SZ_8;
             if (op1->kind == AOP_MEM_DATA) { asm_rip1(as_, opb, w, op0->reg, FIX_DATA, op1->imm); }
             else if (op1->has_index) { asm_emit_mem_sib1(as_, opb, w, op0->reg, op1->base, op1->index, op1->scale, op1->disp); }

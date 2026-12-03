@@ -538,6 +538,7 @@ func ig_type_of(g: *IgGen, e: *ExprNode) -> *TypeInfo {
             return ig_field_info(g, sname, e->str_val, &fo);
         }
         case EX_ASSIGN:
+            return ig_type_of(g, e->left);
         case EX_ASSIGN_LVALUE:
             return ig_type_of(g, e->right);
         case EX_ASSIGN_OP:
@@ -1233,7 +1234,15 @@ func ig_call(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) -> int 
     }
     if (str_eq(name, "file_size")) {
         if (args->len != 1) { *out_ty = ig_fail(g, "file_size expects 1 arg"); return 0; }
-        let gpr: PtrVec = ig_rt_args(g, args);
+        var hty: *TypeInfo = null;
+        let hv: int = ig_value(g, cast<*ExprNode>(vec_get(args, 0)), &hty);
+        if (g->has_error) { *out_ty = ty_prim(a, TY_INT); return 0; }
+        if (hty->kind != TY_INT && hty->kind != TY_UINT && hty->kind != TY_PTR) {
+            *out_ty = ig_fail(g, "file_size() expects a file handle (*void or int)");
+            return 0;
+        }
+        var gpr: PtrVec = vec_new(1);
+        vec_push(&gpr, hv);
         *out_ty = ty_prim(a, TY_INT);
         return ig_rt(g, "bs_file_size", gpr, false, 0, true, ir_kind_prim(IR_I64));
     }
@@ -1478,7 +1487,7 @@ func ig_value(g: *IgGen, e: *ExprNode, out_ty: **TypeInfo) -> int {
             return v;
         }
         case EX_ASSIGN:
-            return ig_assign_var(g, e->str_val, e->right, out_ty);
+            return ig_assign_var(g, e->str_val, e->left, out_ty);
         case EX_ASSIGN_LVALUE: {
             var p: IgPlace = ig_place(g, e->left);
             let addr: int = ig_addr_of(g, &p);

@@ -882,7 +882,8 @@ fn emit(
                     }
                 }
                 (Op::R(d, sz), Op::M(m, _)) => {
-                    let op = if *sz == Sz::B1 { opcode - 1 } else { opcode };
+                    // `opcode` encodes r/m <- reg; reg <- r/m sets the direction bit (+2).
+                    let op = if *sz == Sz::B1 { opcode + 1 } else { opcode + 2 };
                     match m {
                         Mem::Data(off) => {
                             asm.emit_rip(&[op], *sz == Sz::B8, *d, *off);

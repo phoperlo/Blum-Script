@@ -2402,7 +2402,14 @@ impl Native {
             }
             "file_size" => {
                 self.expect_nargs(name, args, 1)?;
-                self.args_to_regs(args, &[RCX])?;
+                let t = self.expr(&args[0])?;
+                if !matches!(t, Type::Int | Type::UInt | Type::Ptr(_)) {
+                    return Err(format!(
+                        "file_size() expects a file handle (*void or int), got {:?}",
+                        t
+                    ));
+                }
+                self.asm.mov_rr(RCX, RAX);
                 self.call_rt("bs_file_size")?;
                 Ok(Type::Int)
             }

@@ -534,7 +534,7 @@ switch (x) { case 1: break; default: break; }
 break; continue; return expr;</code></pre></div>
   <h3>Структуры, enum и указатели</h3>
   <div class="code-wrap"><pre><code>struct Name { field: type; }
-enum Color { Red, Green = 5, Blue }
+enum Color { Red, Green = 5, Blue }   // константы в глобальной области: Red (не Color.Red)
 var p: *Name = cast&lt;*Name&gt;(malloc(sizeof(Name)));
 p-&gt;field = value;
 var q: *int = &amp;some_int;
@@ -547,7 +547,9 @@ free(p);</code></pre></div>
     <tr><td><code>len(s)</code>, <code>strlen(s)</code></td><td>длина строки</td></tr>
     <tr><td><code>malloc(n)</code>, <code>free(p)</code></td><td>ручное выделение и освобождение памяти</td></tr>
     <tr><td><code>memcpy</code>, <code>memset</code>, <code>memcmp</code>, <code>strcpy</code>, <code>strcmp</code></td><td>операции с памятью и C-строками</td></tr>
-    <tr><td><code>open</code>, <code>read</code>, <code>write</code>, <code>close</code>, <code>file_size</code></td><td>файловый ввод-вывод</td></tr>
+    <tr><td><code>open(path, mode)</code>, <code>close(fd)</code></td><td>открытие/закрытие файла (<code>mode</code>: 0=R, 1=W, 2=RW &rarr; <code>*void</code>)</td></tr>
+    <tr><td><code>read(fd, buf, len)</code>, <code>write(fd, buf, len)</code></td><td>ввод-вывод по дескриптору <code>fd</code> (включая <code>0</code>/<code>1</code>/<code>2</code> — stdin/stdout/stderr, или <code>open("CONIN$", 0)</code>)</td></tr>
+    <tr><td><code>file_size(fd)</code></td><td>размер открытого файла по дескриптору <code>fd: *void | int</code> от <code>open</code></td></tr>
     <tr><td><code>argc()</code>, <code>argv(i)</code></td><td>аргументы командной строки</td></tr>
     <tr><td><code>to_int(x)</code>, <code>to_float(x)</code></td><td>приведение</td></tr>
     <tr><td><code>sizeof(T)</code>, <code>cast&lt;T&gt;(x)</code></td><td>размер и приведение типа</td></tr>

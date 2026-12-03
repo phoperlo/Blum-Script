@@ -709,10 +709,19 @@ impl Machine {
             "bs_file_read" => {
                 let buf = args[1];
                 let len = args[2] as usize;
+                let mut tmp = vec![0u8; len];
+                if args[0] == 0 {
+                    match std::io::stdin().read(&mut tmp) {
+                        Ok(n) => {
+                            self.mem.write(buf, &tmp[..n])?;
+                            return Ok(n as u64);
+                        }
+                        Err(_) => return Ok(0),
+                    }
+                }
                 let Some(f) = self.files.get_mut(&args[0]) else {
                     return Ok(0);
                 };
-                let mut tmp = vec![0u8; len];
                 match f.read(&mut tmp) {
                     Ok(n) => {
                         self.mem.write(buf, &tmp[..n])?;
@@ -723,6 +732,16 @@ impl Machine {
             }
             "bs_file_write" => {
                 let bytes = self.mem.read(args[1], args[2])?.to_vec();
+                if args[0] == 1 {
+                    let _ = std::io::stdout().write_all(&bytes);
+                    let _ = std::io::stdout().flush();
+                    return Ok(bytes.len() as u64);
+                }
+                if args[0] == 2 {
+                    let _ = std::io::stderr().write_all(&bytes);
+                    let _ = std::io::stderr().flush();
+                    return Ok(bytes.len() as u64);
+                }
                 let Some(f) = self.files.get_mut(&args[0]) else {
                     return Ok(0);
                 };

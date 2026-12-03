@@ -1315,8 +1315,12 @@ func cg_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
     }
     if (str_eq(name, "file_size")) {
         if (args->len != 1) { return cg_fail(cg, "file_size expects 1 argument"); }
-        let r1: int[1] = [RCX];
-        cg_args_to_regs(cg, args, &r1[0], 1);
+        let hty: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_INT); }
+        if (hty->kind != TY_INT && hty->kind != TY_UINT && hty->kind != TY_PTR) {
+            return cg_fail(cg, "file_size() expects a file handle (*void or int)");
+        }
+        asm_mov_rr(&cg->as_, RCX, RAX);
         cg_call_rt(cg, "bs_file_size");
         return ty_prim(cg->arena, TY_INT);
     }
