@@ -25,6 +25,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:BLUMSC_NO_UPDATE = "1"
 
 function Step([string]$m) { Write-Host "  -> $m" -ForegroundColor Cyan }
 function Ok([string]$m)   { Write-Host "  OK $m" -ForegroundColor Green }

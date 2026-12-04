@@ -894,11 +894,17 @@ func main() -> int {
     let t0: int = ticks_ms();
     sleep_ms(5);
     let t1: int = ticks_ms();
+    let ev: string = getenv("SYSTEMROOT");
+    let ep: string = exe_path();
+    let has_env: bool = len(ev) > 0;
+    let has_exe: bool = len(ep) > 0;
+    free(cast<*byte>(ev));
+    free(cast<*byte>(ep));
 
     print(ok_rw, ":", n, ":", txt, ":", ex1, ":", del_ok, ":", ex2, "|");
     print(full, ":", sub, ":", pos, "|");
     print(rval, ":", log, ":", lval, "|");
-    print(ec1, ":", ec2, ":", t1 >= t0);
+    print(ec1, ":", ec2, ":", t1 >= t0, ":", has_env, ":", has_exe);
     return 0;
 }
 "#,
@@ -944,7 +950,7 @@ func main() -> int {
     let o_s0 = assert_ok(&run_cmd(ext_s0_bin.path(), &ext_args), "run ext s0");
     assert_eq!(
         o_s0,
-        "true:6:AB:true:true:false|\nhi blum:blum:4|\n15:4321:111307|\n37:37:true\n"
+        "true:6:AB:true:true:false|\nhi blum:blum:4|\n15:4321:111307|\n37:37:true:true:true\n"
     );
     let _ = fs::remove_file(f_out.path());
     let o_s2 = assert_ok(&run_cmd(ext_s2_bin.path(), &ext_args), "run ext s2");
@@ -993,6 +999,12 @@ func main() -> int {
         "stage0 run asm.blm",
     );
     assert_eq!(s2_run_asm, s0_run_asm);
+
+    let s2_noup = assert_ok(
+        &run_cmd(s2.path(), &["check", hello_str, "--no-update"]),
+        "stage2 check --no-update",
+    );
+    assert!(s2_noup.contains("ok:"));
 }
 
 #[test]
@@ -1052,10 +1064,16 @@ func main() -> int {
     let e1: int = exec(ch_p);
     let pid: int = spawn(ch_p);
     let e2: int = wait(pid);
+    let ev: string = getenv("SYSTEMROOT");
+    let ep: string = exe_path();
+    let ok_ev: bool = len(ev) > 0;
+    let ok_ep: bool = len(ep) > 0;
+    free(cast<*byte>(ev));
+    free(cast<*byte>(ep));
 
     print(sz, ":", w_ok, ":", exists_before, ":", del_ok, ":", exists_after, "|");
     print(p.a, ":", p.b, ":", p.c, ":", flag, "|");
-    print(t, ":", sub, ":", idx, "|", e1, ":", e2);
+    print(t, ":", sub, ":", idx, "|", e1, ":", e2, "|", ok_ev, ":", ok_ep);
     return 0;
 }
 "#,

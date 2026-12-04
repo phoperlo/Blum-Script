@@ -679,7 +679,7 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             }
             "close" | "exit" | "sleep_ms" => Ok(Type::Void),
             "read_bytes" => Ok(Type::Ptr(Box::new(Type::Byte))),
-            "read_file" | "substr" => Ok(Type::String),
+            "read_file" | "substr" | "getenv" | "exe_path" => Ok(Type::String),
             "write_bytes" | "file_exists" | "delete_file" => Ok(Type::Bool),
             _ => {
                 let f = self
@@ -2498,6 +2498,20 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 }
                 let d = self.rt("bs_str_find", vec![a, b], None, Some(Kind::I64)).unwrap();
                 Ok((d, Type::Int))
+            }
+            "getenv" => {
+                self.expect_nargs(name, args, 1)?;
+                let (k, kt) = self.value(&args[0])?;
+                if !matches!(kt, Type::String) {
+                    return Err("getenv() expects a string variable name".into());
+                }
+                let d = self.rt("bs_getenv", vec![k], None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::String))
+            }
+            "exe_path" => {
+                self.expect_nargs(name, args, 0)?;
+                let d = self.rt("bs_exe_path", vec![], None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::String))
             }
             _ => self.call_user(name, args),
         }

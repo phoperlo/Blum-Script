@@ -1,0 +1,272 @@
+// Self-updater and GitHub release check for the self-hosted BlumScript CLI.
+// Uses pure BlumScript stdlib builtins (getenv, exe_path, ticks_ms, read_file,
+// write_bytes, file_exists, delete_file, exec) + PowerShell TLS 1.2 helper on Windows.
+
+func upd_parse_i64(s: string) -> int {
+    if (s == null) { return 0; }
+    var v: int = 0;
+    var i: int = 0;
+    let p: *byte = cast<*byte>(s);
+    while (i < len(s)) {
+        let c: int = cast<int>(*(p + i));
+        if (c >= '0' && c <= '9') {
+            v = v * 10 + (c - '0');
+            i++;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+func upd_fmt_i64(a: *Arena, val: int) -> string {
+    var v: int = val;
+    if (v < 0) { v = -v; }
+    if (v == 0) { return "0"; }
+    var rev: byte[32] = 0;
+    var n: int = 0;
+    while (v > 0 && n < 31) {
+        rev[n] = cast<byte>('0' + (v % 10));
+        v = v / 10;
+        n++;
+    }
+    let out: *byte = arena_alloc(a, n + 1);
+    for (var i: int = 0; i < n; i++) {
+        *(out + i) = rev[n - 1 - i];
+    }
+    *(out + n) = 0;
+    return cast<string>(out);
+}
+
+func upd_cleanup_old(a: *Arena) {
+    let me: string = exe_path();
+    if (len(me) > 0) {
+        let old_exe: string = str_concat(a, me, ".old");
+        if (file_exists(old_exe)) {
+            delete_file(old_exe);
+        }
+    }
+    free(cast<*byte>(me));
+}
+
+func upd_is_installed(a: *Arena, me: string) -> bool {
+    let exe_dir: string = path_dirname(a, me);
+    let root_dir: string = path_dirname(a, exe_dir);
+    if (file_exists(path_join(a, root_dir, "version.txt"))) { return true; }
+    if (file_exists(path_join(a, root_dir, "BlumScriptSetup.exe"))) { return true; }
+    if (file_exists(path_join(a, exe_dir, "BlumScriptSetup.exe"))) { return true; }
+    return false;
+}
+
+func upd_run_ps(a: *Arena, cur_ver: string, me: string, explicit: bool, stamp_path: string) -> bool {
+    let exe_dir: string = path_dirname(a, me);
+    let root_dir: string = path_dirname(a, exe_dir);
+    var install_root: string = exe_dir;
+    if (file_exists(path_join(a, root_dir, "version.txt")) || file_exists(path_join(a, root_dir, "BlumScriptSetup.exe"))) {
+        install_root = root_dir;
+    }
+
+    var tmp_dir: string = getenv("TEMP");
+    var base_dir: string = tmp_dir;
+    if (len(base_dir) == 0) { base_dir = exe_dir; }
+    let stamp_str: string = upd_fmt_i64(a, ticks_ms());
+    let ps_path: string = path_join(a, base_dir, str_concat3(a, "blumsc_upd_", stamp_str, ".ps1"));
+    let res_path: string = path_join(a, base_dir, str_concat3(a, "blumsc_upd_", stamp_str, ".res"));
+
+    var ps: ByteBuf = buf_new(2048);
+    buf_push_str(&ps, "param([string]$CurVer,[string]$InstallRoot,[string]$MeExe,[string]$StatusOut,[string]$Explicit)\n");
+    buf_push_str(&ps, "$ErrorActionPreference = 'Stop'\n");
+    buf_push_str(&ps, "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\n");
+    buf_push_str(&ps, "$isExp = ($Explicit -eq '1')\n");
+    buf_push_str(&ps, "try {\n");
+    buf_push_str(&ps, "  $hdr = @{ 'User-Agent' = 'BlumScript-Updater'; 'Accept' = 'application/vnd.github+json' }\n");
+    buf_push_str(&ps, "  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/phoperlo/Blum-Script/releases?per_page=10' -Headers $hdr -TimeoutSec 4\n");
+    buf_push_str(&ps, "  $best = $null; $bestVer = [version]$CurVer\n");
+    buf_push_str(&ps, "  foreach ($r in @($rels)) {\n");
+    buf_push_str(&ps, "    if ($r.draft -or $r.prerelease) { continue }\n");
+    buf_push_str(&ps, "    $t = [string]$r.tag_name\n");
+    buf_push_str(&ps, "    if ($t -match '-rust$') { continue }\n");
+    buf_push_str(&ps, "    try { $v = [version]$t.TrimStart('v','V'); if ($v -gt $bestVer) { $bestVer = $v; $best = $r } } catch {}\n");
+    buf_push_str(&ps, "  }\n");
+    buf_push_str(&ps, "  if (-not $best) {\n");
+    buf_push_str(&ps, "    if ($isExp) { Write-Host \"[blumsc] Latest version ($CurVer) is already installed.\" }\n");
+    buf_push_str(&ps, "    exit 0\n");
+    buf_push_str(&ps, "  }\n");
+    buf_push_str(&ps, "  $exeDir = Split-Path -Parent $MeExe\n");
+    buf_push_str(&ps, "  $leaf = Split-Path -Leaf $exeDir\n");
+    buf_push_str(&ps, "  $isBinLayout = ($leaf -ieq 'bin') -and (Test-Path (Join-Path $InstallRoot 'version.txt'))\n");
+    buf_push_str(&ps, "  if ($isBinLayout) {\n");
+    buf_push_str(&ps, "    $asset = $best.assets | Where-Object { $_.name -like '*SelfHosted-Setup.exe' } | Select-Object -First 1\n");
+    buf_push_str(&ps, "  } else {\n");
+    buf_push_str(&ps, "    $asset = $best.assets | Where-Object { $_.name -like '*selfhosted*windows.zip' } | Select-Object -First 1\n");
+    buf_push_str(&ps, "  }\n");
+    buf_push_str(&ps, "  if (-not $asset) { if ($isExp) { Write-Host \"[blumsc] Release $bestVer has no matching asset.\" }; exit 0 }\n");
+    buf_push_str(&ps, "  Write-Host \"[blumsc] New version $bestVer available (current $CurVer). Updating...\"\n");
+    buf_push_str(&ps, "  $dlFile = Join-Path $env:TEMP ('blumsc_dl_' + $bestVer + '_' + $asset.name)\n");
+    buf_push_str(&ps, "  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dlFile -TimeoutSec 60 -UseBasicParsing\n");
+    buf_push_str(&ps, "  $oldExe = $MeExe + '.old'\n");
+    buf_push_str(&ps, "  if (Test-Path $oldExe) { Remove-Item -Force $oldExe -ErrorAction SilentlyContinue }\n");
+    buf_push_str(&ps, "  $renamed = $false\n");
+    buf_push_str(&ps, "  if (Test-Path $MeExe) { Move-Item -Force $MeExe $oldExe; $renamed = $true }\n");
+    buf_push_str(&ps, "  try {\n");
+    buf_push_str(&ps, "    $env:BLUMSC_NO_UPDATE = '1'\n");
+    buf_push_str(&ps, "    if ($isBinLayout) {\n");
+    buf_push_str(&ps, "      $p = Start-Process -FilePath $dlFile -ArgumentList @('--silent','--dir',$InstallRoot,'--no-path') -Wait -PassThru\n");
+    buf_push_str(&ps, "      if ($p.ExitCode -ne 0 -or -not (Test-Path $MeExe)) { throw \"installer exit $($p.ExitCode)\" }\n");
+    buf_push_str(&ps, "    } else {\n");
+    buf_push_str(&ps, "      $extDir = Join-Path $env:TEMP ('blumsc_ext_' + $bestVer)\n");
+    buf_push_str(&ps, "      if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }\n");
+    buf_push_str(&ps, "      Expand-Archive -Path $dlFile -DestinationPath $extDir -Force\n");
+    buf_push_str(&ps, "      Copy-Item -Recurse -Force (Join-Path $extDir '*') $exeDir\n");
+    buf_push_str(&ps, "      Remove-Item -Recurse -Force $extDir -ErrorAction SilentlyContinue\n");
+    buf_push_str(&ps, "      if (-not (Test-Path $MeExe)) { throw 'missing updated blumsc.exe' }\n");
+    buf_push_str(&ps, "    }\n");
+    buf_push_str(&ps, "    Set-Content -NoNewline -Encoding ASCII -Path $StatusOut -Value ('UPDATED:' + $bestVer)\n");
+    buf_push_str(&ps, "    Write-Host \"[blumsc] Updated to $bestVer.\"\n");
+    buf_push_str(&ps, "  } catch {\n");
+    buf_push_str(&ps, "    if ($renamed -and (Test-Path $oldExe) -and -not (Test-Path $MeExe)) { Move-Item -Force $oldExe $MeExe -ErrorAction SilentlyContinue }\n");
+    buf_push_str(&ps, "    throw\n");
+    buf_push_str(&ps, "  } finally {\n");
+    buf_push_str(&ps, "    Remove-Item -Force $dlFile -ErrorAction SilentlyContinue\n");
+    buf_push_str(&ps, "  }\n");
+    buf_push_str(&ps, "} catch {\n");
+    buf_push_str(&ps, "  if ($isExp) { Write-Host \"[blumsc] Update failed: $($_.Exception.Message)\" }\n");
+    buf_push_str(&ps, "}\n");
+
+    let wrote: bool = write_bytes(ps_path, ps.data, ps.len);
+    buf_free(&ps);
+    free(cast<*byte>(tmp_dir));
+    if (!wrote) { return false; }
+
+    var exp_flag: string = "0";
+    if (explicit) { exp_flag = "1"; }
+
+    var cmd: ByteBuf = buf_new(256);
+    buf_push_str(&cmd, "powershell -NoProfile -ExecutionPolicy Bypass -File \"");
+    buf_push_str(&cmd, ps_path);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, cur_ver);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, install_root);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, me);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, res_path);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, exp_flag);
+    buf_push(&cmd, '"');
+    buf_push(&cmd, 0);
+    exec(cast<string>(cmd.data));
+    buf_free(&cmd);
+
+    delete_file(ps_path);
+
+    let now_s: string = upd_fmt_i64(a, ticks_ms());
+    write_bytes(stamp_path, cast<*byte>(now_s), len(now_s));
+
+    var updated: bool = false;
+    if (file_exists(res_path)) {
+        let status: string = read_file(res_path);
+        if (status != null) {
+            if (str_starts_with(status, "UPDATED:")) {
+                updated = true;
+            }
+            free(cast<*byte>(status));
+        }
+        delete_file(res_path);
+    }
+    return updated;
+}
+
+func upd_reexec_self(me: string) -> int {
+    var cmd: ByteBuf = buf_new(256);
+    buf_push(&cmd, '"');
+    buf_push_str(&cmd, me);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, argv(1));
+    buf_push(&cmd, '"');
+    var inserted: bool = false;
+    for (var i: int = 2; i < argc(); i++) {
+        let a_i: string = argv(i);
+        if (str_eq(a_i, "--") && !inserted) {
+            buf_push_str(&cmd, " --no-update");
+            inserted = true;
+        }
+        buf_push_str(&cmd, " \"");
+        buf_push_str(&cmd, a_i);
+        buf_push(&cmd, '"');
+    }
+    if (!inserted) {
+        buf_push_str(&cmd, " --no-update");
+    }
+    buf_push(&cmd, 0);
+    let code: int = exec(cast<string>(cmd.data));
+    buf_free(&cmd);
+    return code;
+}
+
+func upd_check_before_cmd(a: *Arena, cur_ver: string, cmd: string, no_update: bool, out_code: *int) -> bool {
+    upd_cleanup_old(a);
+    let is_exp: bool = str_eq(cmd, "update");
+    if (!is_exp) {
+        if (no_update) { return false; }
+        let env_dis: string = getenv("BLUMSC_NO_UPDATE");
+        let disabled: bool = str_eq(env_dis, "1");
+        free(cast<*byte>(env_dis));
+        if (disabled) { return false; }
+    }
+
+    let me: string = exe_path();
+    if (len(me) == 0) {
+        free(cast<*byte>(me));
+        if (is_exp) {
+            print("error: cannot resolve compiler executable path");
+            *out_code = 1;
+            return true;
+        }
+        return false;
+    }
+
+    if (!is_exp && !upd_is_installed(a, me)) {
+        free(cast<*byte>(me));
+        return false;
+    }
+
+    var tmp_dir: string = getenv("TEMP");
+    var stamp_dir: string = tmp_dir;
+    if (len(stamp_dir) == 0) { stamp_dir = path_dirname(a, me); }
+    let stamp_path: string = path_join(a, stamp_dir, "blumsc_update_stamp.txt");
+
+    if (!is_exp && file_exists(stamp_path)) {
+        let st_txt: string = read_file(stamp_path);
+        if (st_txt != null) {
+            let st_len: int = len(st_txt);
+            let prev_t: int = upd_parse_i64(st_txt);
+            free(cast<*byte>(st_txt));
+            let now_t: int = ticks_ms();
+            // Check GitHub at most once per 30 minutes (or once per reboot if ticks reset)
+            if (st_len > 0 && now_t >= prev_t && (now_t - prev_t) < 1800000) {
+                free(cast<*byte>(tmp_dir));
+                free(cast<*byte>(me));
+                return false;
+            }
+        }
+    }
+
+    let did_update: bool = upd_run_ps(a, cur_ver, me, is_exp, stamp_path);
+    free(cast<*byte>(tmp_dir));
+
+    if (is_exp) {
+        free(cast<*byte>(me));
+        *out_code = 0;
+        return true;
+    }
+    if (did_update) {
+        let rc: int = upd_reexec_self(me);
+        free(cast<*byte>(me));
+        *out_code = rc;
+        return true;
+    }
+    free(cast<*byte>(me));
+    return false;
+}

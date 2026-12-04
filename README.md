@@ -62,13 +62,16 @@ gdb hello.elf
 ## CLI
 
 ```
-blumsc run   <file.blm> [--emit-ir]
-blumsc build <file.blm> [out] [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib] [--emit-bytes] [--no-ir] [--emit-ir]
-blumsc check <file.blm> [--lib] [--no-ir] [--emit-ir]
+blumsc run    <file.blm> [--emit-ir] [--no-ir] [--no-update] [-- <args>...]
+blumsc build  <file.blm> [out] [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib] [--emit-bytes] [--no-ir] [--emit-ir] [--no-update]
+blumsc check  <file.blm> [--lib] [--no-ir] [--emit-ir] [--no-update]
+blumsc update                       # проверить обновления на GitHub и обновиться вручную
 blumsc tokens <file.blm>
 blumsc ast    <file.blm>
 blumsc hex    <file.blm>
 ```
+
+Установленный `blumsc` автоматически проверяет наличие новой версии на GitHub Releases (с кэшем раз в 30 минут) при запуске `run` / `build` / `check` / `obj` / `hex`, скачивает свежую `Self-Hosted` сборку, подменяет бинарник и сразу продолжает выполнение команды уже новой версией. Отключить проверку можно флагом `--no-update` или переменной `BLUMSC_NO_UPDATE=1`.
 
 `--emit-bytes` / `hex` печатают сгенерированный машинный код hex-дампом.
 `--emit-ir` показывает оптимизированное IR, карту регистров и спиллы,
@@ -119,7 +122,7 @@ printf("%d\n", add(2, 3));   // 5
 - строки и встроенные: `s1 + s2`, `s += s2`, `substr`, `str_find`, `print`, `len`, `strlen`, `to_int`, `to_float`, `memcpy`, `memset`, `memcmp`, `strcmp`, `strcpy`
 - консольный ввод: `read_str()`, `read_int()`, `read_char()`
 - файлы и байты (включая произвольные существующие файлы с `\0`): `open`, `read`, `write`, `file_size`, `close`, `read_bytes`, `read_file`, `write_bytes`, `file_exists`, `delete_file`
-- подпроцессы и тайминг: `exec(cmd)`, `spawn(cmd)`, `wait(handle)`, `exit(code)`, `sleep_ms(ms)`, `ticks_ms()`
+- подпроцессы, окружение и тайминг: `exec(cmd)`, `spawn(cmd)`, `wait(handle)`, `exit(code)`, `sleep_ms(ms)`, `ticks_ms()`, `getenv(name)`, `exe_path()`
 - вещественные числа `float` (IEEE-754 double) на SSE2: арифметика, сравнения, `XMM0..3` в ABI, печать 6 знаков, `nan`/`inf`
 - `import "file.blm"` с рекурсивным раскрытием
 - `asm { ... }` — текстовый inline-ассемблер (мнемоники, метки, доступ к локальным и глобальным переменным) плюс совместимый режим raw hex-байтов

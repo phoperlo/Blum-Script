@@ -34,6 +34,8 @@ pub const I_GETEXITCODEPROCESS: u32 = 14;
 pub const I_DELETEFILEA: u32 = 15;
 pub const I_SLEEP: u32 = 16;
 pub const I_GETTICKCOUNT64: u32 = 17;
+pub const I_GETENVIRONMENTVARIABLEA: u32 = 18;
+pub const I_GETMODULEFILENAMEA: u32 = 19;
 
 pub const IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "GetStdHandle"),
@@ -54,6 +56,8 @@ pub const IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "DeleteFileA"),
     ("kernel32.dll", "Sleep"),
     ("kernel32.dll", "GetTickCount64"),
+    ("kernel32.dll", "GetEnvironmentVariableA"),
+    ("kernel32.dll", "GetModuleFileNameA"),
 ];
 
 /// Size of the runtime-managed prefix in `.data`.

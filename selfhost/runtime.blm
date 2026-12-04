@@ -1518,6 +1518,76 @@ func rt_wait_win(as_: *Asm) -> int {
     return f;
 }
 
+func rt_getenv_win(as_: *Asm, ma: int) -> int {
+    let f: int = asm_label(as_);
+    let not_found: int = asm_label(as_);
+    asm_bind(as_, f);
+    asm_push_r(as_, RBX);
+    asm_push_r(as_, R12);
+    asm_push_r(as_, RBP);
+    asm_mov_rr(as_, RBP, RSP);
+    asm_sub_rsp(as_, 48);
+    asm_mov_rr(as_, RBX, RCX);
+
+    asm_mov_rr(as_, RCX, RBX);
+    asm_xor_rr(as_, RDX, RDX);
+    asm_xor_rr(as_, R8, R8);
+    asm_call_iat(as_, I_GETENVIRONMENTVARIABLEA);
+    asm_test_rr(as_, RAX, RAX);
+    asm_jcc(as_, CC_E, not_found);
+
+    asm_mov_rr(as_, R12, RAX);
+    asm_mov_rr(as_, RCX, RAX);
+    asm_call_rel(as_, ma);
+    asm_store(as_, RBP, -8, RAX);
+
+    asm_mov_rr(as_, RCX, RBX);
+    asm_mov_rr(as_, RDX, RAX);
+    asm_mov_rr(as_, R8, R12);
+    asm_call_iat(as_, I_GETENVIRONMENTVARIABLEA);
+    asm_load(as_, RAX, RBP, -8);
+    asm_leave(as_);
+    asm_pop_r(as_, R12);
+    asm_pop_r(as_, RBX);
+    asm_ret(as_);
+
+    asm_bind(as_, not_found);
+    asm_mov_imm64(as_, RCX, 1);
+    asm_call_rel(as_, ma);
+    asm_xor_rr(as_, RCX, RCX);
+    asm_store8(as_, RAX, 0, RCX);
+    asm_leave(as_);
+    asm_pop_r(as_, R12);
+    asm_pop_r(as_, RBX);
+    asm_ret(as_);
+    return f;
+}
+
+func rt_exe_path_win(as_: *Asm, ma: int) -> int {
+    let f: int = asm_label(as_);
+    let ok: int = asm_label(as_);
+    asm_bind(as_, f);
+    asm_push_r(as_, RBX);
+    asm_sub_rsp(as_, 32);
+    asm_mov_imm64(as_, RCX, 4096);
+    asm_call_rel(as_, ma);
+    asm_mov_rr(as_, RBX, RAX);
+    asm_xor_rr(as_, RCX, RCX);
+    asm_mov_rr(as_, RDX, RBX);
+    asm_mov_imm64(as_, R8, 4096);
+    asm_call_iat(as_, I_GETMODULEFILENAMEA);
+    asm_test_rr(as_, RAX, RAX);
+    asm_jcc(as_, CC_NE, ok);
+    asm_xor_rr(as_, RCX, RCX);
+    asm_store8(as_, RBX, 0, RCX);
+    asm_bind(as_, ok);
+    asm_mov_rr(as_, RAX, RBX);
+    asm_add_rsp(as_, 32);
+    asm_pop_r(as_, RBX);
+    asm_ret(as_);
+    return f;
+}
+
 func rt_emit_win(as_: *Asm, rt_map: *StrMap, null_off: int) {
     let ma: int = asm_label(as_);
     let w: int = rt_write_win(as_);
@@ -1574,6 +1644,8 @@ func rt_emit_win(as_: *Asm, rt_map: *StrMap, null_off: int) {
     map_set(rt_map, "bs_spawn", sp);
     map_set(rt_map, "bs_wait", wt);
     map_set(rt_map, "bs_exec", rt_exec(as_, sp, wt));
+    map_set(rt_map, "bs_getenv", rt_getenv_win(as_, ma));
+    map_set(rt_map, "bs_exe_path", rt_exe_path_win(as_, ma));
 }
 
 // ---------------- Linux syscalls runtime ----------------
@@ -2018,6 +2090,141 @@ func rt_wait_linux(as_: *Asm) -> int {
     return f;
 }
 
+func rt_getenv_linux(as_: *Asm, sl: int, mc: int, ma: int) -> int {
+    let f: int = asm_label(as_);
+    let loop_e: int = asm_label(as_);
+    let cmp_loop: int = asm_label(as_);
+    let found: int = asm_label(as_);
+    let not_found: int = asm_label(as_);
+    let done: int = asm_label(as_);
+
+    asm_bind(as_, f);
+    asm_push_r(as_, RBX);
+    asm_push_r(as_, R12);
+    asm_push_r(as_, R13);
+    asm_push_r(as_, R14);
+    asm_push_r(as_, R15);
+
+    asm_mov_rr(as_, R12, RCX);
+    asm_call_rel(as_, sl);
+    asm_mov_rr(as_, R13, RAX);
+
+    asm_load_rip(as_, RAX, FIX_DATA, D_ARGV);
+    asm_test_rr(as_, RAX, RAX);
+    asm_jcc(as_, CC_E, not_found);
+    asm_load_rip(as_, RDX, FIX_DATA, D_ARGC);
+    asm_add_imm32(as_, RDX, 1);
+    asm_shl_imm(as_, RDX, 3);
+    asm_add_rr(as_, RAX, RDX);
+    asm_mov_rr(as_, R14, RAX);
+
+    asm_bind(as_, loop_e);
+    asm_load(as_, RBX, R14, 0);
+    asm_test_rr(as_, RBX, RBX);
+    asm_jcc(as_, CC_E, not_found);
+    asm_add_imm32(as_, R14, 8);
+
+    asm_xor_rr(as_, RCX, RCX);
+    asm_bind(as_, cmp_loop);
+    asm_cmp_rr(as_, RCX, R13);
+    asm_jcc(as_, CC_E, found);
+    asm_mov_rr(as_, RAX, RBX);
+    asm_add_rr(as_, RAX, RCX);
+    asm_load8zx(as_, R10, RAX, 0);
+    asm_mov_rr(as_, RAX, R12);
+    asm_add_rr(as_, RAX, RCX);
+    asm_load8zx(as_, R11, RAX, 0);
+    asm_cmp_rr(as_, R10, R11);
+    asm_jcc(as_, CC_NE, loop_e);
+    asm_inc_r(as_, RCX);
+    asm_jmp(as_, cmp_loop);
+
+    asm_bind(as_, found);
+    asm_mov_rr(as_, RAX, RBX);
+    asm_add_rr(as_, RAX, R13);
+    asm_load8zx(as_, R10, RAX, 0);
+    asm_cmp_imm8(as_, R10, '=');
+    asm_jcc(as_, CC_NE, loop_e);
+    asm_inc_r(as_, RAX);
+    asm_mov_rr(as_, R15, RAX);
+    asm_mov_rr(as_, RCX, R15);
+    asm_call_rel(as_, sl);
+    asm_add_imm32(as_, RAX, 1);
+    asm_mov_rr(as_, R13, RAX);
+    asm_mov_rr(as_, RCX, RAX);
+    asm_call_rel(as_, ma);
+    asm_mov_rr(as_, RBX, RAX);
+    asm_mov_rr(as_, RCX, RBX);
+    asm_mov_rr(as_, RDX, R15);
+    asm_mov_rr(as_, R8, R13);
+    asm_call_rel(as_, mc);
+    asm_mov_rr(as_, RAX, RBX);
+    asm_jmp(as_, done);
+
+    asm_bind(as_, not_found);
+    asm_mov_imm64(as_, RCX, 1);
+    asm_call_rel(as_, ma);
+    asm_xor_rr(as_, RCX, RCX);
+    asm_store8(as_, RAX, 0, RCX);
+
+    asm_bind(as_, done);
+    asm_pop_r(as_, R15);
+    asm_pop_r(as_, R14);
+    asm_pop_r(as_, R13);
+    asm_pop_r(as_, R12);
+    asm_pop_r(as_, RBX);
+    asm_ret(as_);
+    return f;
+}
+
+func rt_exe_path_linux(as_: *Asm, ma: int) -> int {
+    let f: int = asm_label(as_);
+    let empty: int = asm_label(as_);
+    let done: int = asm_label(as_);
+    asm_bind(as_, f);
+    asm_push_r(as_, RDI);
+    asm_push_r(as_, RSI);
+    asm_push_r(as_, RBX);
+    asm_push_r(as_, RBP);
+    asm_mov_rr(as_, RBP, RSP);
+    asm_sub_rsp(as_, 32);
+
+    asm_mov_imm64(as_, RAX, 0x65732f636f72702f);
+    asm_store(as_, RBP, -16, RAX);
+    asm_mov_imm64(as_, RAX, 0x00006578652f666c);
+    asm_store(as_, RBP, -8, RAX);
+
+    asm_mov_imm64(as_, RCX, 4096);
+    asm_call_rel(as_, ma);
+    asm_mov_rr(as_, RBX, RAX);
+
+    asm_mov_imm64(as_, RAX, 89);
+    asm_lea(as_, RDI, RBP, -16);
+    asm_mov_rr(as_, RSI, RBX);
+    asm_mov_imm64(as_, RDX, 4095);
+    asm_syscall(as_);
+    asm_test_rr(as_, RAX, RAX);
+    asm_jcc(as_, CC_LE, empty);
+    asm_mov_rr(as_, R10, RBX);
+    asm_add_rr(as_, R10, RAX);
+    asm_xor_rr(as_, RCX, RCX);
+    asm_store8(as_, R10, 0, RCX);
+    asm_jmp(as_, done);
+
+    asm_bind(as_, empty);
+    asm_xor_rr(as_, RCX, RCX);
+    asm_store8(as_, RBX, 0, RCX);
+
+    asm_bind(as_, done);
+    asm_mov_rr(as_, RAX, RBX);
+    asm_leave(as_);
+    asm_pop_r(as_, RBX);
+    asm_pop_r(as_, RSI);
+    asm_pop_r(as_, RDI);
+    asm_ret(as_);
+    return f;
+}
+
 func rt_emit_linux(as_: *Asm, rt_map: *StrMap, null_off: int) {
     let ma: int = asm_label(as_);
     let w: int = rt_write_linux(as_);
@@ -2072,4 +2279,6 @@ func rt_emit_linux(as_: *Asm, rt_map: *StrMap, null_off: int) {
     map_set(rt_map, "bs_spawn", sp);
     map_set(rt_map, "bs_wait", wt);
     map_set(rt_map, "bs_exec", rt_exec(as_, sp, wt));
+    map_set(rt_map, "bs_getenv", rt_getenv_linux(as_, sl, mc, ma));
+    map_set(rt_map, "bs_exe_path", rt_exe_path_linux(as_, ma));
 }

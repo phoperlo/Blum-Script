@@ -390,7 +390,8 @@ func cg_type_of_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
         return ty_prim(cg->arena, TY_BOOL);
     }
     if (str_eq(name, "strcpy") || str_eq(name, "read_str") || str_eq(name, "argv") ||
-        str_eq(name, "read_file") || str_eq(name, "substr")) {
+        str_eq(name, "read_file") || str_eq(name, "substr") || str_eq(name, "getenv") ||
+        str_eq(name, "exe_path")) {
         return ty_prim(cg->arena, TY_STRING);
     }
     if (str_eq(name, "read_bytes")) {
@@ -1447,6 +1448,20 @@ func cg_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
         cg_args_to_regs(cg, args, &r2[0], 2);
         cg_call_rt(cg, "bs_str_find");
         return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "getenv")) {
+        if (args->len != 1) { return cg_fail(cg, "getenv expects 1 argument"); }
+        let kt: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_STRING); }
+        if (kt->kind != TY_STRING) { return cg_fail(cg, "getenv() expects a string variable name"); }
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_getenv");
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "exe_path")) {
+        if (args->len != 0) { return cg_fail(cg, "exe_path expects 0 arguments"); }
+        cg_call_rt(cg, "bs_exe_path");
+        return ty_prim(cg->arena, TY_STRING);
     }
     return cg_call_user(cg, name, args);
 }

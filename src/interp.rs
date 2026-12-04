@@ -921,6 +921,29 @@ impl Machine {
                     Err(_) => Ok((-1i64) as u64),
                 }
             }
+            "bs_getenv" => {
+                let name = self.mem.cstr(args[0])?;
+                let val = std::env::var(&name).unwrap_or_default();
+                let bytes = val.as_bytes();
+                let p = self.alloc(bytes.len() as u64 + 1)?;
+                if !bytes.is_empty() {
+                    self.mem.write(p, bytes)?;
+                }
+                self.mem.write(p + bytes.len() as u64, &[0])?;
+                Ok(p)
+            }
+            "bs_exe_path" => {
+                let path_s = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let bytes = path_s.as_bytes();
+                let p = self.alloc(bytes.len() as u64 + 1)?;
+                if !bytes.is_empty() {
+                    self.mem.write(p, bytes)?;
+                }
+                self.mem.write(p + bytes.len() as u64, &[0])?;
+                Ok(p)
+            }
             other => Err(format!("interpreter: unsupported runtime helper '{}'", other)),
         }
     }

@@ -140,10 +140,11 @@ blumsc build hello.blm -o hello.exe
 ## 5. CLI
 
 ```
-blumsc run   <file.blm> [--emit-ir] [--no-ir] [-- <args>...]
-blumsc build <file.blm> [out] [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib|--shared] [--emit-obj] [--emit-bytes] [--no-ir] [--emit-ir]
-blumsc obj   <file.blm> [-o out.obj] [--format obj|elfobj]
-blumsc check <file.blm> [--lib] [--no-ir] [--emit-ir]
+blumsc run   <file.blm> [--emit-ir] [--no-ir] [--no-update] [-- <args>...]
+blumsc build <file.blm> [out] [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib|--shared] [--emit-obj] [--emit-bytes] [--no-ir] [--emit-ir] [--no-update]
+blumsc obj   <file.blm> [-o out.obj] [--format obj|elfobj] [--no-update]
+blumsc check <file.blm> [--lib] [--no-ir] [--emit-ir] [--no-update]
+blumsc update
 blumsc tokens <file.blm>
 blumsc ast    <file.blm>
 blumsc hex    <file.blm>
@@ -155,6 +156,7 @@ blumsc hex    <file.blm>
 | `obj`   | Собрать объектный файл (COFF `.obj` или ELF64 `.o` при `--format elfobj`). |
 | `run`   | Исполнить программу интерпретатором IR, ничего не записывая на диск. Код возврата и аргументы после `--` пробрасываются в `argc()`/`argv(i)`. Программы с `asm {}` и режим `--no-ir` автоматически исполняются через временный нативный бинарник (`exec` + `delete_file`). |
 | `check` | Только лексика + парсинг + семантика/кодоген. Ничего не пишет на диск. |
+| `update`| Принудительно проверить наличие новой `Self-Hosted` версии на GitHub Releases и обновить установленный компилятор. |
 | `tokens`| Дамп токенов. |
 | `ast`   | Дамп AST в отладочном виде. |
 | `hex`   | Синоним `build --emit-bytes`. |
@@ -162,6 +164,7 @@ blumsc hex    <file.blm>
 | `-V`, `--version` | Версия. |
 | `--no-ir` | Отключить IR-конвейер: тела функций собираются legacy-кодогеном. Нужен для A/B-сравнения и как аварийный путь. |
 | `--emit-ir` | Напечатать оптимизированный IR, карту регистров и статистику спиллов в stderr. |
+| `--no-update` | Пропустить автоматическую проверку обновлений на GitHub при запуске текущей команды (также можно задать переменную среды `BLUMSC_NO_UPDATE=1`). |
 | `--lib`, `--shared` | Собрать/проверить разделяемую библиотеку: `main` не требуется, функции и глобалы экспортируются. |
 | `--format dll`, `--format so` | То же, что `--lib`, но с явным выбором PE/ELF. |
 
@@ -689,7 +692,7 @@ free(buf);
 | `file_size(fd)` | `(*void \| int) -> int` | Размер файла по открытому дескриптору от `open` (`GetFileSizeEx`); передача строки запрещена компилятором |
 | `close(fd)` | `(*void \| int) -> void` | `CloseHandle` |
 | `read_bytes(path, out_len)` | `(string, *int) -> *byte` | Читает весь файл целиком с диска (любые бинарные байты, вкл. `\0`), пишет размер в `*out_len` и возвращает heap-буфер (`free`) или `null` |
-| `read_file(path)` | `(string) -> string` | Читает существующий файл в нуль-терминированную heap-строку (`free`) или `""` при ошибке |
+| `read_file(path)` | `(string) -> string` | Читает существующий файл в нуль-терминированную heap-строку (`free`) или `null` при ошибке |
 | `write_bytes(path, ptr, len)` | `(string, *byte \| string, int) -> bool` | Создаёт/перезаписывает файл `path` ровно `len` байтами из `ptr` |
 | `file_exists(path)` | `(string) -> bool` | Проверяет существование файла на диске |
 | `delete_file(path)` | `(string) -> bool` | Удаляет файл с диска (`DeleteFileA` / `unlink`) |
@@ -699,6 +702,8 @@ free(buf);
 | `exit(code)` | `(int) -> void` | Немедленно завершает текущий процесс с кодом `code` |
 | `sleep_ms(ms)` | `(int) -> void` | Приостанавливает поток на `ms` миллисекунд (`Sleep` / `nanosleep`) |
 | `ticks_ms()` | `() -> int` | Монотонный счётчик времени в миллисекундах (`GetTickCount64` / `clock_gettime`) |
+| `getenv(name)` | `(string) -> string` | Читает переменную окружения процесса (`""`, если не задана; выделяется в heap) |
+| `exe_path()` | `() -> string` | Полный путь к текущему исполняемому файлу (`GetModuleFileNameA` / `/proc/self/exe`) |
 | `va_int(i)` | `(int) -> int` | Позиционный слот `i` вариативной функции: `[rbp + 16 + 8*i]` (см. §11.1) |
 | `va_float(i)` | `(int) -> float` | То же, но читает слот как `double` |
 | `memcpy(dst, src, n)` | `(ptr, ptr, int) -> ptr` | Копирует `n` байт, возвращает `dst` |

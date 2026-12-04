@@ -1660,8 +1660,80 @@ pub fn emit(asm: &mut Asm, null_off: u32) -> Labels {
     l.insert("bs_spawn".into(), sp);
     l.insert("bs_wait".into(), wt);
     l.insert("bs_exec".into(), exec_rt(asm, sp, wt));
+    l.insert("bs_getenv".into(), getenv_win(asm, ma));
+    l.insert("bs_exe_path".into(), exe_path_win(asm, ma));
 
     l
+}
+
+fn getenv_win(asm: &mut Asm, ma: u32) -> u32 {
+    let f = asm.label();
+    let not_found = asm.label();
+    asm.bind(f);
+    asm.push_r(RBX);
+    asm.push_r(R12);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(48);
+    asm.mov_rr(RBX, RCX);
+
+    asm.mov_rr(RCX, RBX);
+    asm.xor_rr(RDX, RDX);
+    asm.xor_rr(R8, R8);
+    asm.call_iat(I_GETENVIRONMENTVARIABLEA);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, not_found);
+
+    asm.mov_rr(R12, RAX);
+    asm.mov_rr(RCX, RAX);
+    asm.call_rel(ma);
+    asm.store(RBP, -8, RAX);
+
+    asm.mov_rr(RCX, RBX);
+    asm.mov_rr(RDX, RAX);
+    asm.mov_rr(R8, R12);
+    asm.call_iat(I_GETENVIRONMENTVARIABLEA);
+    asm.load(RAX, RBP, -8);
+    asm.leave();
+    asm.pop_r(R12);
+    asm.pop_r(RBX);
+    asm.ret();
+
+    asm.bind(not_found);
+    asm.mov_imm64(RCX, 1);
+    asm.call_rel(ma);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(RAX, 0, RCX);
+    asm.leave();
+    asm.pop_r(R12);
+    asm.pop_r(RBX);
+    asm.ret();
+    f
+}
+
+fn exe_path_win(asm: &mut Asm, ma: u32) -> u32 {
+    let f = asm.label();
+    let ok = asm.label();
+    asm.bind(f);
+    asm.push_r(RBX);
+    asm.sub_rsp(32);
+    asm.mov_imm64(RCX, 4096);
+    asm.call_rel(ma);
+    asm.mov_rr(RBX, RAX);
+    asm.xor_rr(RCX, RCX);
+    asm.mov_rr(RDX, RBX);
+    asm.mov_imm64(R8, 4096);
+    asm.call_iat(I_GETMODULEFILENAMEA);
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_NE, ok);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(RBX, 0, RCX);
+    asm.bind(ok);
+    asm.mov_rr(RAX, RBX);
+    asm.add_rsp(32);
+    asm.pop_r(RBX);
+    asm.ret();
+    f
 }
 
 // ---------------------------------------------------------------------------
@@ -2188,6 +2260,143 @@ pub fn emit_linux(asm: &mut Asm, null_off: u32) -> Labels {
     l.insert("bs_spawn".into(), sp);
     l.insert("bs_wait".into(), wt);
     l.insert("bs_exec".into(), exec_rt(asm, sp, wt));
+    l.insert("bs_getenv".into(), getenv_linux(asm, sl, mc, ma));
+    l.insert("bs_exe_path".into(), exe_path_linux(asm, ma));
 
     l
+}
+
+fn getenv_linux(asm: &mut Asm, sl: u32, mc: u32, ma: u32) -> u32 {
+    let f = asm.label();
+    let loop_e = asm.label();
+    let cmp_loop = asm.label();
+    let found = asm.label();
+    let not_found = asm.label();
+    let done = asm.label();
+
+    asm.bind(f);
+    asm.push_r(RBX);
+    asm.push_r(R12);
+    asm.push_r(R13);
+    asm.push_r(R14);
+    asm.push_r(R15);
+
+    asm.mov_rr(R12, RCX);
+    asm.call_rel(sl);
+    asm.mov_rr(R13, RAX);
+
+    asm.load_rip(RAX, Fixup::Data(D_ARGV));
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_E, not_found);
+    asm.load_rip(RDX, Fixup::Data(D_ARGC));
+    asm.add_imm32(RDX, 1);
+    asm.shl_imm(RDX, 3);
+    asm.add_rr(RAX, RDX);
+    asm.mov_rr(R14, RAX);
+
+    asm.bind(loop_e);
+    asm.load(RBX, R14, 0);
+    asm.test_rr(RBX, RBX);
+    asm.jcc(CC_E, not_found);
+    asm.add_imm32(R14, 8);
+
+    asm.xor_rr(RCX, RCX);
+    asm.bind(cmp_loop);
+    asm.cmp_rr(RCX, R13);
+    asm.jcc(CC_E, found);
+    asm.mov_rr(RAX, RBX);
+    asm.add_rr(RAX, RCX);
+    asm.load8zx(R10, RAX, 0);
+    asm.mov_rr(RAX, R12);
+    asm.add_rr(RAX, RCX);
+    asm.load8zx(R11, RAX, 0);
+    asm.cmp_rr(R10, R11);
+    asm.jcc(CC_NE, loop_e);
+    asm.inc_r(RCX);
+    asm.jmp(cmp_loop);
+
+    asm.bind(found);
+    asm.mov_rr(RAX, RBX);
+    asm.add_rr(RAX, R13);
+    asm.load8zx(R10, RAX, 0);
+    asm.cmp_imm8(R10, b'=');
+    asm.jcc(CC_NE, loop_e);
+    asm.inc_r(RAX);
+    asm.mov_rr(R15, RAX);
+    asm.mov_rr(RCX, R15);
+    asm.call_rel(sl);
+    asm.add_imm32(RAX, 1);
+    asm.mov_rr(R13, RAX);
+    asm.mov_rr(RCX, RAX);
+    asm.call_rel(ma);
+    asm.mov_rr(RBX, RAX);
+    asm.mov_rr(RCX, RBX);
+    asm.mov_rr(RDX, R15);
+    asm.mov_rr(R8, R13);
+    asm.call_rel(mc);
+    asm.mov_rr(RAX, RBX);
+    asm.jmp(done);
+
+    asm.bind(not_found);
+    asm.mov_imm64(RCX, 1);
+    asm.call_rel(ma);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(RAX, 0, RCX);
+
+    asm.bind(done);
+    asm.pop_r(R15);
+    asm.pop_r(R14);
+    asm.pop_r(R13);
+    asm.pop_r(R12);
+    asm.pop_r(RBX);
+    asm.ret();
+    f
+}
+
+fn exe_path_linux(asm: &mut Asm, ma: u32) -> u32 {
+    let f = asm.label();
+    let empty = asm.label();
+    let done = asm.label();
+    asm.bind(f);
+    asm.push_r(RDI);
+    asm.push_r(RSI);
+    asm.push_r(RBX);
+    asm.push_r(RBP);
+    asm.mov_rr(RBP, RSP);
+    asm.sub_rsp(32);
+
+    asm.mov_imm64(RAX, 0x65732f636f72702f);
+    asm.store(RBP, -16, RAX);
+    asm.mov_imm64(RAX, 0x00006578652f666c);
+    asm.store(RBP, -8, RAX);
+
+    asm.mov_imm64(RCX, 4096);
+    asm.call_rel(ma);
+    asm.mov_rr(RBX, RAX);
+
+    asm.mov_imm64(RAX, 89);
+    asm.lea(RDI, RBP, -16);
+    asm.mov_rr(RSI, RBX);
+    asm.mov_imm64(RDX, 4095);
+    asm.syscall();
+    asm.test_rr(RAX, RAX);
+    asm.jcc(CC_LE, empty);
+    asm.mov_rr(R10, RBX);
+    asm.add_rr(R10, RAX);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(R10, 0, RCX);
+    asm.jmp(done);
+
+    asm.bind(empty);
+    asm.xor_rr(RCX, RCX);
+    asm.store8(RBX, 0, RCX);
+
+    asm.bind(done);
+    asm.mov_rr(RAX, RBX);
+    asm.leave();
+    asm.pop_r(RBX);
+    asm.pop_r(RSI);
+    asm.pop_r(RDI);
+    asm.ret();
+    f
 }

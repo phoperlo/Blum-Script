@@ -569,7 +569,7 @@ impl Native {
             }
             "close" | "exit" | "sleep_ms" => Ok(Type::Void),
             "read_bytes" => Ok(Type::Ptr(Box::new(Type::Byte))),
-            "read_file" | "substr" => Ok(Type::String),
+            "read_file" | "substr" | "getenv" | "exe_path" => Ok(Type::String),
             "write_bytes" | "file_exists" | "delete_file" => Ok(Type::Bool),
             _ => {
                 let f = self
@@ -2627,6 +2627,21 @@ impl Native {
                 self.args_to_regs(args, &[RCX, RDX])?;
                 self.call_rt("bs_str_find")?;
                 Ok(Type::Int)
+            }
+            "getenv" => {
+                self.expect_nargs(name, args, 1)?;
+                let t = self.expr(&args[0])?;
+                if !matches!(t, Type::String) {
+                    return Err("getenv() expects a string variable name".into());
+                }
+                self.asm.mov_rr(RCX, RAX);
+                self.call_rt("bs_getenv")?;
+                Ok(Type::String)
+            }
+            "exe_path" => {
+                self.expect_nargs(name, args, 0)?;
+                self.call_rt("bs_exe_path")?;
+                Ok(Type::String)
             }
             _ => self.call_user(name, args),
         }

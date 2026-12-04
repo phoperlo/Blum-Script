@@ -554,18 +554,21 @@ free(p);</code></pre></div>
     <tr><td><code>file_exists(path)</code>, <code>delete_file(path)</code></td><td>проверка существования и удаление файла на диске</td></tr>
     <tr><td><code>exec(cmd)</code>, <code>spawn(cmd)</code>, <code>wait(h)</code>, <code>exit(code)</code></td><td>запуск подпроцессов (синхронно/асинхронно), ожидание и выход с кодом</td></tr>
     <tr><td><code>sleep_ms(ms)</code>, <code>ticks_ms()</code></td><td>пауза потока и монотонный таймер в миллисекундах</td></tr>
+    <tr><td><code>getenv(name)</code>, <code>exe_path()</code></td><td>чтение переменной окружения и путь к текущему исполняемому файлу</td></tr>
     <tr><td><code>argc()</code>, <code>argv(i)</code></td><td>аргументы командной строки</td></tr>
     <tr><td><code>to_int(x)</code>, <code>to_float(x)</code></td><td>приведение</td></tr>
     <tr><td><code>sizeof(T)</code>, <code>cast&lt;T&gt;(x)</code></td><td>размер и приведение типа</td></tr>
   </table>
   <h3>CLI</h3>
-  <div class="code-wrap"><pre><code>blumsc run   file.blm [--emit-ir] [-- &lt;args&gt;...]
-blumsc build file.blm [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib] [--emit-bytes] [--no-ir] [--emit-ir]
-blumsc obj   file.blm [-o out.obj] [--format obj|elfobj]
-blumsc hex   file.blm
-blumsc check file.blm [--lib]
+  <div class="code-wrap"><pre><code>blumsc run    file.blm [--emit-ir] [--no-ir] [--no-update] [-- &lt;args&gt;...]
+blumsc build  file.blm [-o out] [--format exe|dll|obj|elf|so|elfobj] [--lib] [--emit-bytes] [--no-ir] [--emit-ir] [--no-update]
+blumsc obj    file.blm [-o out.obj] [--format obj|elfobj] [--no-update]
+blumsc hex    file.blm [--no-update]
+blumsc check  file.blm [--lib] [--no-update]
+blumsc update
 blumsc tokens file.blm
 blumsc ast    file.blm</code></pre></div>
+  <p>Установленный <code>blumsc</code> автоматически проверяет обновления на GitHub Releases при запуске/сборке (не чаще раза в 30 минут; отключить: <code>--no-update</code> или <code>BLUMSC_NO_UPDATE=1</code>).</p>
   <p>Тела функций компилируются через трёхадресное IR: оптимизации, затем
   линейная регистровая аллокация. <code>--emit-ir</code> показывает IR и карту
   регистров, <code>--no-ir</code> собирает старым прямым путём AST → x64.</p>

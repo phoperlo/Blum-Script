@@ -615,6 +615,30 @@ func intp_rt(m: *IntpMachine, name: string, gpr: *PtrVec, has_xmm: bool, xmm_val
         free(cast<*byte>(cmd));
         return rc;
     }
+    if (str_eq(name, "bs_getenv")) {
+        let key: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let val: string = getenv(key);
+        free(cast<*byte>(key));
+        let n: int = len(val);
+        let p: int = intp_alloc(m, n + 1);
+        if (!m->has_error) {
+            if (n > 0) { memcpy(m->buf + p, cast<*byte>(val), n); }
+            *(m->buf + p + n) = 0;
+        }
+        free(cast<*byte>(val));
+        return p;
+    }
+    if (str_eq(name, "bs_exe_path")) {
+        let ep: string = exe_path();
+        let n: int = len(ep);
+        let p: int = intp_alloc(m, n + 1);
+        if (!m->has_error) {
+            if (n > 0) { memcpy(m->buf + p, cast<*byte>(ep), n); }
+            *(m->buf + p + n) = 0;
+        }
+        free(cast<*byte>(ep));
+        return p;
+    }
     return intp_fail(m, "interpreter: unsupported runtime helper");
 }
 

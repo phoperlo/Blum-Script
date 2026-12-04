@@ -20,6 +20,9 @@ import "regalloc.blm";
 import "ircg.blm";
 import "interp.blm";
 import "codegen.blm";
+import "updater.blm";
+
+func blumsc_version() -> string { return "1.1.0"; }
 
 enum OutFmt {
     FMT_NONE = 0,
@@ -94,13 +97,14 @@ func fmt_u64_str(a: *Arena, val: int) -> string {
 }
 
 func print_usage() {
-    print("BlumScript self-hosted compiler (blumsc 1.1.0)");
+    print("BlumScript self-hosted compiler (blumsc ", blumsc_version(), ")");
     print("usage:");
-    print("  blumsc run    <file.blm> [--emit-ir] [-- <args>...]");
-    print("  blumsc build  <file.blm> [out] [-o out] [--lib|--shared] [--emit-obj] [--format <fmt>] [--emit-bytes] [--emit-ir] [--no-ir]");
-    print("  blumsc obj    <file.blm> [-o out.obj] [--format obj|elfobj]");
-    print("  blumsc hex    <file.blm>");
-    print("  blumsc check  <file.blm>");
+    print("  blumsc run    <file.blm> [--emit-ir] [--no-ir] [--no-update] [-- <args>...]");
+    print("  blumsc build  <file.blm> [out] [-o out] [--lib|--shared] [--emit-obj] [--format <fmt>] [--emit-bytes] [--emit-ir] [--no-ir] [--no-update]");
+    print("  blumsc obj    <file.blm> [-o out.obj] [--format obj|elfobj] [--no-update]");
+    print("  blumsc hex    <file.blm> [--no-update]");
+    print("  blumsc check  <file.blm> [--lib] [--no-ir] [--emit-ir] [--no-update]");
+    print("  blumsc update");
     print("  blumsc tokens <file.blm>");
     print("  blumsc ast    <file.blm>");
 }
@@ -181,8 +185,14 @@ func main() -> int {
         return 0;
     }
     if (str_eq(cmd, "-V") || str_eq(cmd, "--version") || str_eq(cmd, "version")) {
-        print("blumsc 1.1.0");
+        print("blumsc ", blumsc_version());
         return 0;
+    }
+    if (str_eq(cmd, "update")) {
+        var upd_arena: Arena = arena_new();
+        var ucode: int = 0;
+        upd_check_before_cmd(&upd_arena, blumsc_version(), cmd, false, &ucode);
+        return ucode;
     }
     if (argc() < 3) {
         print_usage();
@@ -197,6 +207,7 @@ func main() -> int {
     var emit_bytes: bool = str_eq(cmd, "hex");
     var use_ir: bool = true;
     var dump_ir: bool = false;
+    var no_update: bool = false;
     var prog_args: PtrVec = vec_new(8);
     var i: int = 3;
     while (i < argc()) {
@@ -246,6 +257,9 @@ func main() -> int {
             use_ir = true;
             dump_ir = true;
             i++;
+        } else if (str_eq(arg, "--no-update")) {
+            no_update = true;
+            i++;
         } else if (!str_starts_with(arg, "-") && len(out_path) == 0) {
             out_path = arg;
             i++;
@@ -253,6 +267,14 @@ func main() -> int {
             print("error: unknown option '", arg, "'");
             vec_free(&prog_args);
             return 1;
+        }
+    }
+
+    if (str_eq(cmd, "run") || str_eq(cmd, "build") || str_eq(cmd, "obj") || str_eq(cmd, "hex") || str_eq(cmd, "check")) {
+        var handoff_code: int = 0;
+        if (upd_check_before_cmd(&arena, blumsc_version(), cmd, no_update, &handoff_code)) {
+            vec_free(&prog_args);
+            return handoff_code;
         }
     }
 
