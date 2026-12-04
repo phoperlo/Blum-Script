@@ -23,6 +23,7 @@ enum TokKind {
     TOK_RETURN,
     TOK_BREAK,
     TOK_CONTINUE,
+    TOK_DEFER,
     TOK_TRUE,
     TOK_FALSE,
     TOK_NULL,
@@ -148,6 +149,7 @@ func keyword_or_ident(word: string) -> int {
     if (str_eq(word, "return"))   { return TOK_RETURN; }
     if (str_eq(word, "break"))    { return TOK_BREAK; }
     if (str_eq(word, "continue")) { return TOK_CONTINUE; }
+    if (str_eq(word, "defer"))    { return TOK_DEFER; }
     if (str_eq(word, "true"))     { return TOK_TRUE; }
     if (str_eq(word, "false"))    { return TOK_FALSE; }
     if (str_eq(word, "null"))     { return TOK_NULL; }
@@ -503,6 +505,7 @@ func tok_kind_name(k: int) -> string {
         case TOK_RETURN:         return "Return";
         case TOK_BREAK:          return "Break";
         case TOK_CONTINUE:       return "Continue";
+        case TOK_DEFER:          return "Defer";
         case TOK_TRUE:           return "True";
         case TOK_FALSE:          return "False";
         case TOK_NULL:           return "Null";

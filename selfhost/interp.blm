@@ -16,11 +16,14 @@ struct IntpMachine {
     sp: int;
     heap: int;
     files: PtrVec;      // *void host handles (null if closed/unused)
+    procs: PtrVec;      // *void host process handles (null if waited/unused)
     args: *PtrVec;      // strings
     arg_ptrs: PtrVec;
     out_buf: ByteBuf;
     prog: StrMap;       // name -> *IrFunc
     depth: int;
+    exited: bool;
+    exit_code: int;
     has_error: bool;
     error_msg: string;
 }
@@ -284,6 +287,24 @@ func intp_parse_int(s: string) -> int {
 
 // ---------------- runtime helpers ----------------
 
+func intp_host_cstr(m: *IntpMachine, addr: int) -> string {
+    if (addr == 0) {
+        let p: *byte = cast<*byte>(malloc(1));
+        *p = 0;
+        return cast<string>(p);
+    }
+    let n: int = intp_cstr_len(m, addr);
+    if (m->has_error) {
+        let p: *byte = cast<*byte>(malloc(1));
+        *p = 0;
+        return cast<string>(p);
+    }
+    let buf: *byte = cast<*byte>(malloc(n + 1));
+    if (n > 0) { memcpy(buf, m->buf + addr, n); }
+    *(buf + n) = 0;
+    return cast<string>(buf);
+}
+
 func intp_rt(m: *IntpMachine, name: string, gpr: *PtrVec, has_xmm: bool, xmm_val: int) -> int {
     if (str_eq(name, "bs_write")) {
         let addr: int = vec_get(gpr, 0);
@@ -354,15 +375,11 @@ func intp_rt(m: *IntpMachine, name: string, gpr: *PtrVec, has_xmm: bool, xmm_val
         return v;
     }
     if (str_eq(name, "bs_open")) {
-        let pa: int = vec_get(gpr, 0);
-        let n: int = intp_cstr_len(m, pa);
-        if (m->has_error) { return -1; }
-        let pstr: *byte = cast<*byte>(malloc(n + 1));
-        if (n > 0) { memcpy(pstr, m->buf + pa, n); }
-        *(pstr + n) = 0;
+        let pstr: string = intp_host_cstr(m, vec_get(gpr, 0));
+        if (m->has_error) { free(cast<*byte>(pstr)); return -1; }
         let mode: int = vec_get(gpr, 1);
-        let h: *void = open(cast<string>(pstr), mode);
-        free(pstr);
+        let h: *void = open(pstr, mode);
+        free(cast<*byte>(pstr));
         if (h == null || cast<int>(h) == -1) { return -1; }
         let idx: int = m->files.len;
         vec_push(&m->files, cast<int>(h));
@@ -479,6 +496,124 @@ func intp_rt(m: *IntpMachine, name: string, gpr: *PtrVec, has_xmm: bool, xmm_val
     }
     if (str_eq(name, "bs_free")) {
         return 0;
+    }
+    if (str_eq(name, "bs_exit")) {
+        m->exited = true;
+        m->exit_code = vec_get(gpr, 0);
+        return 0;
+    }
+    if (str_eq(name, "bs_str_cat")) {
+        let sa: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let sb: string = intp_host_cstr(m, vec_get(gpr, 1));
+        let la: int = len(sa);
+        let lb: int = len(sb);
+        let p: int = intp_alloc(m, la + lb + 1);
+        if (!m->has_error) {
+            if (la > 0) { memcpy(m->buf + p, cast<*byte>(sa), la); }
+            if (lb > 0) { memcpy(m->buf + p + la, cast<*byte>(sb), lb); }
+            *(m->buf + p + la + lb) = 0;
+        }
+        free(cast<*byte>(sa));
+        free(cast<*byte>(sb));
+        return p;
+    }
+    if (str_eq(name, "bs_substr")) {
+        let s: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let sub: string = substr(s, vec_get(gpr, 1), vec_get(gpr, 2));
+        free(cast<*byte>(s));
+        let n: int = len(sub);
+        let p: int = intp_alloc(m, n + 1);
+        if (!m->has_error) {
+            if (n > 0) { memcpy(m->buf + p, cast<*byte>(sub), n); }
+            *(m->buf + p + n) = 0;
+        }
+        free(cast<*byte>(sub));
+        return p;
+    }
+    if (str_eq(name, "bs_str_find")) {
+        let a: int = vec_get(gpr, 0);
+        let b: int = vec_get(gpr, 1);
+        if (a == 0 || b == 0) { return -1; }
+        let hay: string = intp_host_cstr(m, a);
+        let ndl: string = intp_host_cstr(m, b);
+        let r: int = str_find(hay, ndl);
+        free(cast<*byte>(hay));
+        free(cast<*byte>(ndl));
+        return r;
+    }
+    if (str_eq(name, "bs_read_bytes") || str_eq(name, "bs_read_file")) {
+        let path: string = intp_host_cstr(m, vec_get(gpr, 0));
+        var sz: int = 0;
+        let hb: *byte = read_bytes(path, &sz);
+        free(cast<*byte>(path));
+        if (hb == null) { return 0; }
+        let p: int = intp_alloc(m, sz + 1);
+        if (!m->has_error) {
+            if (sz > 0) { memcpy(m->buf + p, hb, sz); }
+            *(m->buf + p + sz) = 0;
+            if (str_eq(name, "bs_read_bytes")) {
+                let out_ptr: int = vec_get(gpr, 1);
+                if (out_ptr != 0) { intp_write_u64(m, out_ptr, sz); }
+            }
+        }
+        free(hb);
+        return p;
+    }
+    if (str_eq(name, "bs_write_bytes")) {
+        let path: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let d: int = vec_get(gpr, 1);
+        let n: int = vec_get(gpr, 2);
+        var ok: bool = false;
+        if (intp_check(m, d, n)) {
+            ok = write_bytes(path, m->buf + d, n);
+        }
+        free(cast<*byte>(path));
+        if (ok) { return 1; }
+        return 0;
+    }
+    if (str_eq(name, "bs_file_exists")) {
+        let path: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let ok: bool = file_exists(path);
+        free(cast<*byte>(path));
+        if (ok) { return 1; }
+        return 0;
+    }
+    if (str_eq(name, "bs_delete_file")) {
+        let path: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let ok: bool = delete_file(path);
+        free(cast<*byte>(path));
+        if (ok) { return 1; }
+        return 0;
+    }
+    if (str_eq(name, "bs_sleep_ms")) {
+        sleep_ms(vec_get(gpr, 0));
+        return 0;
+    }
+    if (str_eq(name, "bs_ticks_ms")) {
+        return ticks_ms();
+    }
+    if (str_eq(name, "bs_spawn")) {
+        let cmd: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let h: *void = spawn(cmd);
+        free(cast<*byte>(cmd));
+        if (h == null) { return 0; }
+        let idx: int = m->procs.len;
+        vec_push(&m->procs, cast<int>(h));
+        return idx + 16;
+    }
+    if (str_eq(name, "bs_wait")) {
+        let pid: int = vec_get(gpr, 0) - 16;
+        if (pid < 0 || pid >= m->procs.len) { return -1; }
+        let h: *void = cast<*void>(vec_get(&m->procs, pid));
+        if (h == null) { return -1; }
+        vec_set(&m->procs, pid, 0);
+        return wait(h);
+    }
+    if (str_eq(name, "bs_exec")) {
+        let cmd: string = intp_host_cstr(m, vec_get(gpr, 0));
+        let rc: int = exec(cmd);
+        free(cast<*byte>(cmd));
+        return rc;
     }
     return intp_fail(m, "interpreter: unsupported runtime helper");
 }
@@ -769,9 +904,9 @@ func intp_call(
                 default:
                     break;
             }
-            if (m->has_error) { break; }
+            if (m->has_error || m->exited) { break; }
         }
-        if (m->has_error) { break; }
+        if (m->has_error || m->exited) { break; }
 
         if (blk->term.kind == TERM_GOTO) {
             bi = blk->term.b1;
@@ -826,11 +961,14 @@ func intp_run(mod: *IrModule, dump: bool, args: *PtrVec, err: *string) -> int {
         sp: INTP_STACK_BASE,
         heap: INTP_HEAP_BASE,
         files: vec_new(8),
+        procs: vec_new(8),
         args: args,
         arg_ptrs: vec_new(args->len),
         out_buf: buf_new(256),
         prog: map_new(mod->fns.len * 2 + 16),
         depth: 0,
+        exited: false,
+        exit_code: 0,
         has_error: false,
         error_msg: ""
     };
@@ -864,7 +1002,8 @@ func intp_run(mod: *IrModule, dump: bool, args: *PtrVec, err: *string) -> int {
         intp_flush_line(&m);
     }
 
-    let exit_code: int = (code << 32) >> 32;
+    var exit_code: int = (code << 32) >> 32;
+    if (m.exited) { exit_code = m.exit_code; }
     if (m.has_error) { *err = m.error_msg; }
 
     arena_free(&a_dump);
@@ -873,6 +1012,11 @@ func intp_run(mod: *IrModule, dump: bool, args: *PtrVec, err: *string) -> int {
         if (h != null) { close(h); }
     }
     vec_free(&m.files);
+    for (var i: int = 0; i < m.procs.len; i++) {
+        let h: *void = cast<*void>(vec_get(&m.procs, i));
+        if (h != null) { wait(h); }
+    }
+    vec_free(&m.procs);
     vec_free(&m.arg_ptrs);
     buf_free(&m.out_buf);
     map_free(&m.prog);

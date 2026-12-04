@@ -1,7 +1,7 @@
 // Source loading and recursive `import "file.blm";` expansion.
 // Mirrors `src/imports.rs` (depth limit 64, cycle protection).
 
-func file_exists(path: string) -> bool {
+func imp_file_exists(path: string) -> bool {
     let h: *void = open(path, 0);
     if (h == null || cast<int>(h) == -1) {
         return false;
@@ -32,7 +32,7 @@ func expand_line_import(a: *Arena, line: *byte, n: int, base_dir: string, out_na
     if (i >= n) { return false; }
     let raw: string = arena_strndup(a, line + start, i - start);
     var target: string = path_join(a, base_dir, raw);
-    if (!file_exists(target)) {
+    if (!imp_file_exists(target)) {
         target = str_concat(a, target, ".blm");
     }
     *out_name = target;

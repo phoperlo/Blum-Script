@@ -86,6 +86,10 @@ pub struct Native {
     depth: usize,
     breaks: Vec<u32>,
     continues: Vec<u32>,
+    defers: Vec<Vec<Stmt>>,
+    break_defers: Vec<usize>,
+    continue_defers: Vec<usize>,
+    defer_depth: usize,
     cur_ret: Type,
     cur_ret_ptr: Option<usize>,
     cur_variadic: bool,
@@ -169,6 +173,10 @@ pub fn compile_with(program: &[Stmt], opts: Options) -> Result<Output, String> {
         depth: 0,
         breaks: Vec::new(),
         continues: Vec::new(),
+        defers: Vec::new(),
+        break_defers: Vec::new(),
+        continue_defers: Vec::new(),
+        defer_depth: 0,
         cur_ret: Type::Void,
         cur_ret_ptr: None,
         cur_variadic: false,
@@ -268,6 +276,7 @@ fn has_inline_asm(stmts: &[Stmt]) -> bool {
                 || has_inline_asm(b)
         }
         Stmt::Block(b) => has_inline_asm(b),
+        Stmt::Defer(inner) => has_inline_asm(std::slice::from_ref(&**inner)),
         _ => false,
     })
 }
@@ -297,6 +306,10 @@ pub fn lower_module(program: &[Stmt]) -> Result<IrModule, String> {
         depth: 0,
         breaks: Vec::new(),
         continues: Vec::new(),
+        defers: Vec::new(),
+        break_defers: Vec::new(),
+        continue_defers: Vec::new(),
+        defer_depth: 0,
         cur_ret: Type::Void,
         cur_ret_ptr: None,
         cur_variadic: false,
@@ -550,9 +563,14 @@ impl Native {
             "argv" => Ok(Type::String),
             "va_int" => Ok(Type::Int),
             "va_float" => Ok(Type::Float),
-            "open" => Ok(Type::Ptr(Box::new(Type::Void))),
-            "read" | "write" | "file_size" => Ok(Type::Int),
-            "close" => Ok(Type::Void),
+            "open" | "spawn" => Ok(Type::Ptr(Box::new(Type::Void))),
+            "read" | "write" | "file_size" | "exec" | "wait" | "ticks_ms" | "str_find" => {
+                Ok(Type::Int)
+            }
+            "close" | "exit" | "sleep_ms" => Ok(Type::Void),
+            "read_bytes" => Ok(Type::Ptr(Box::new(Type::Byte))),
+            "read_file" | "substr" => Ok(Type::String),
+            "write_bytes" | "file_exists" | "delete_file" => Ok(Type::Bool),
             _ => {
                 let f = self
                     .fns
@@ -848,6 +866,10 @@ impl Native {
         self.scopes.clear();
         self.breaks.clear();
         self.continues.clear();
+        self.defers.clear();
+        self.break_defers.clear();
+        self.continue_defers.clear();
+        self.defer_depth = 0;
         self.scopes.push(Vec::new());
 
         // A return value larger than 8 bytes comes back through a hidden
@@ -1127,6 +1149,7 @@ impl Native {
 
     fn stmts(&mut self, list: &[Stmt]) -> Result<(), String> {
         self.scopes.push(Vec::new());
+        self.defers.push(Vec::new());
         let mut err = None;
         for s in list {
             if let Err(e) = self.stmt(s) {
@@ -1134,7 +1157,40 @@ impl Native {
                 break;
             }
         }
+        if err.is_none() {
+            let from = self.defers.len() - 1;
+            if let Err(e) = self.unwind_defers(from) {
+                err = Some(e);
+            }
+        }
+        self.defers.pop();
         self.scopes.pop();
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn has_defers_from(&self, from_depth: usize) -> bool {
+        from_depth < self.defers.len() && self.defers[from_depth..].iter().any(|l| !l.is_empty())
+    }
+
+    fn unwind_defers(&mut self, from_depth: usize) -> Result<(), String> {
+        if from_depth >= self.defers.len() {
+            return Ok(());
+        }
+        let layers: Vec<Vec<Stmt>> = self.defers[from_depth..].to_vec();
+        self.defer_depth += 1;
+        let mut err = None;
+        'outer: for layer in layers.into_iter().rev() {
+            for d in layer.into_iter().rev() {
+                if let Err(e) = self.stmt(&d) {
+                    err = Some(e);
+                    break 'outer;
+                }
+            }
+        }
+        self.defer_depth -= 1;
         match err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1200,7 +1256,11 @@ impl Native {
                 self.jump_if_false(cond, end)?;
                 self.breaks.push(end);
                 self.continues.push(top);
+                self.break_defers.push(self.defers.len());
+                self.continue_defers.push(self.defers.len());
                 let r = self.stmts(body);
+                self.break_defers.pop();
+                self.continue_defers.pop();
                 self.breaks.pop();
                 self.continues.pop();
                 r?;
@@ -1212,9 +1272,13 @@ impl Native {
             Stmt::Switch(subject, cases) => self.switch_stmt(subject, cases),
             Stmt::For(init, cond, update, body) => self.for_loop(init, cond, update, body),
             Stmt::Return(v) => {
+                if self.defer_depth > 0 {
+                    return Err("`return` inside `defer` is not supported".into());
+                }
                 let rt = self.cur_ret.clone();
                 let rsz = self.size_of(&rt)?;
                 let by_ref = self.is_aggregate(&rt) && rsz > 8;
+                let has_defers = self.has_defers_from(0);
                 match v {
                     Some(e) => {
                         let vt = self.expr(e)?;
@@ -1228,31 +1292,67 @@ impl Native {
                             self.asm.load(RDI, RBP, -(off as i32));
                             self.asm.mov_imm64(RCX, rsz as i64);
                             self.asm.rep_movsb();
+                            if has_defers {
+                                self.unwind_defers(0)?;
+                            }
                             self.asm.load(RAX, RBP, -(off as i32));
                         } else {
                             self.coerce_to(&vt, &rt)?;
+                            if has_defers {
+                                let tmp = self.alloc(8);
+                                if matches!(rt, Type::Float) {
+                                    self.asm.movsd_mem_xmm(RBP, -(tmp as i32), XMM0);
+                                    self.unwind_defers(0)?;
+                                    self.asm.movsd_xmm_mem(XMM0, RBP, -(tmp as i32));
+                                } else {
+                                    self.asm.store(RBP, -(tmp as i32), RAX);
+                                    self.unwind_defers(0)?;
+                                    self.asm.load(RAX, RBP, -(tmp as i32));
+                                }
+                            }
                         }
                     }
-                    None => self.asm.mov_imm64(RAX, 0),
+                    None => {
+                        if has_defers {
+                            self.unwind_defers(0)?;
+                        }
+                        self.asm.mov_imm64(RAX, 0);
+                    }
                 }
                 self.asm.leave();
                 self.asm.ret();
                 Ok(())
             }
             Stmt::Break => {
+                if self.defer_depth > 0 {
+                    return Err("`break` inside `defer` is not supported".into());
+                }
                 let l = *self
                     .breaks
                     .last()
                     .ok_or_else(|| "`break` outside of a loop".to_string())?;
+                let d = *self.break_defers.last().unwrap_or(&self.defers.len());
+                self.unwind_defers(d)?;
                 self.asm.jmp(l);
                 Ok(())
             }
             Stmt::Continue => {
+                if self.defer_depth > 0 {
+                    return Err("`continue` inside `defer` is not supported".into());
+                }
                 let l = *self
                     .continues
                     .last()
                     .ok_or_else(|| "`continue` outside of a loop".to_string())?;
+                let d = *self.continue_defers.last().unwrap_or(&self.defers.len());
+                self.unwind_defers(d)?;
                 self.asm.jmp(l);
+                Ok(())
+            }
+            Stmt::Defer(inner) => {
+                if let Some(top) = self.defers.last_mut() {
+                    top.push((**inner).clone());
+                }
                 Ok(())
             }
             Stmt::Expr(e) => {
@@ -1277,7 +1377,11 @@ impl Native {
         self.asm.bind(top);
         self.breaks.push(end);
         self.continues.push(cont);
+        self.break_defers.push(self.defers.len());
+        self.continue_defers.push(self.defers.len());
         let r = self.stmts(body);
+        self.break_defers.pop();
+        self.continue_defers.pop();
         self.breaks.pop();
         self.continues.pop();
         r?;
@@ -1319,7 +1423,9 @@ impl Native {
         for (i, c) in cases.iter().enumerate() {
             self.asm.bind(labels[i]);
             self.breaks.push(end);
+            self.break_defers.push(self.defers.len());
             let r = self.stmts(&c.body);
+            self.break_defers.pop();
             self.breaks.pop();
             r?;
         }
@@ -1348,7 +1454,11 @@ impl Native {
                 self.jump_if_false(cond, end)?;
                 self.breaks.push(end);
                 self.continues.push(upd);
+                self.break_defers.push(self.defers.len());
+                self.continue_defers.push(self.defers.len());
                 let r = self.stmts(body);
+                self.break_defers.pop();
+                self.continue_defers.pop();
                 self.breaks.pop();
                 self.continues.pop();
                 r?;
@@ -1425,6 +1535,8 @@ impl Native {
                         Ok(lt)
                     } else if is_ptr(&rt) && *op == BinOp::Add {
                         Ok(rt)
+                    } else if *op == BinOp::Add && lt == Type::String && rt == Type::String {
+                        Ok(Type::String)
                     } else if lt == Type::Float || rt == Type::Float {
                         Ok(Type::Float)
                     } else {
@@ -1810,6 +1922,10 @@ impl Native {
                     self.scale(RAX, &rt)?;
                     self.asm.add_rr(RAX, RDX);
                     Ok(rt)
+                } else if matches!(lt, Type::String) && matches!(rt, Type::String) {
+                    self.asm.mov_rr(RCX, RAX);
+                    self.call_rt("bs_str_cat")?;
+                    Ok(Type::String)
                 } else {
                     self.asm.add_rr(RAX, RDX);
                     Ok(Type::Int)
@@ -2411,6 +2527,105 @@ impl Native {
                 }
                 self.asm.mov_rr(RCX, RAX);
                 self.call_rt("bs_file_size")?;
+                Ok(Type::Int)
+            }
+            "exit" | "sleep_ms" => {
+                self.expect_nargs(name, args, 1)?;
+                self.args_to_regs(args, &[RCX])?;
+                let helper = if name == "exit" { "bs_exit" } else { "bs_sleep_ms" };
+                self.call_rt(helper)?;
+                Ok(Type::Void)
+            }
+            "ticks_ms" => {
+                self.expect_nargs(name, args, 0)?;
+                self.call_rt("bs_ticks_ms")?;
+                Ok(Type::Int)
+            }
+            "read_bytes" => {
+                self.expect_nargs(name, args, 2)?;
+                if !matches!(self.type_of(&args[0])?, Type::String) {
+                    return Err("read_bytes() expects string path as 1st argument".into());
+                }
+                if !matches!(self.type_of(&args[1])?, Type::Ptr(_)) {
+                    return Err("read_bytes() expects *int or null as 2nd argument".into());
+                }
+                self.args_to_regs(args, &[RCX, RDX])?;
+                self.call_rt("bs_read_bytes")?;
+                Ok(Type::Ptr(Box::new(Type::Byte)))
+            }
+            "read_file" => {
+                self.expect_nargs(name, args, 1)?;
+                let t = self.expr(&args[0])?;
+                if !matches!(t, Type::String) {
+                    return Err("read_file() expects a string path".into());
+                }
+                self.asm.mov_rr(RCX, RAX);
+                self.call_rt("bs_read_file")?;
+                Ok(Type::String)
+            }
+            "write_bytes" => {
+                self.expect_nargs(name, args, 3)?;
+                if !matches!(self.type_of(&args[0])?, Type::String) {
+                    return Err("write_bytes() expects a string path as 1st argument".into());
+                }
+                self.args_to_regs(args, &[RCX, RDX, R8])?;
+                self.call_rt("bs_write_bytes")?;
+                Ok(Type::Bool)
+            }
+            "file_exists" | "delete_file" => {
+                self.expect_nargs(name, args, 1)?;
+                let t = self.expr(&args[0])?;
+                if !matches!(t, Type::String) {
+                    return Err(format!("{}() expects a string path", name));
+                }
+                self.asm.mov_rr(RCX, RAX);
+                let helper = if name == "file_exists" { "bs_file_exists" } else { "bs_delete_file" };
+                self.call_rt(helper)?;
+                Ok(Type::Bool)
+            }
+            "exec" | "spawn" => {
+                self.expect_nargs(name, args, 1)?;
+                let t = self.expr(&args[0])?;
+                if !matches!(t, Type::String) {
+                    return Err(format!("{}() expects a string command", name));
+                }
+                self.asm.mov_rr(RCX, RAX);
+                if name == "exec" {
+                    self.call_rt("bs_exec")?;
+                    Ok(Type::Int)
+                } else {
+                    self.call_rt("bs_spawn")?;
+                    Ok(Type::Ptr(Box::new(Type::Void)))
+                }
+            }
+            "wait" => {
+                self.expect_nargs(name, args, 1)?;
+                let t = self.expr(&args[0])?;
+                if !matches!(t, Type::Int | Type::UInt | Type::Ptr(_)) {
+                    return Err("wait() expects a process handle (*void or int)".into());
+                }
+                self.asm.mov_rr(RCX, RAX);
+                self.call_rt("bs_wait")?;
+                Ok(Type::Int)
+            }
+            "substr" => {
+                self.expect_nargs(name, args, 3)?;
+                if !matches!(self.type_of(&args[0])?, Type::String) {
+                    return Err("substr() expects a string as 1st argument".into());
+                }
+                self.args_to_regs(args, &[RCX, RDX, R8])?;
+                self.call_rt("bs_substr")?;
+                Ok(Type::String)
+            }
+            "str_find" => {
+                self.expect_nargs(name, args, 2)?;
+                if !matches!(self.type_of(&args[0])?, Type::String)
+                    || !matches!(self.type_of(&args[1])?, Type::String)
+                {
+                    return Err("str_find() expects two strings".into());
+                }
+                self.args_to_regs(args, &[RCX, RDX])?;
+                self.call_rt("bs_str_find")?;
                 Ok(Type::Int)
             }
             _ => self.call_user(name, args),

@@ -21,7 +21,14 @@ enum AbiConst {
     I_CLOSEHANDLE = 8,
     I_GETFILESIZEEX = 9,
     I_GETCOMMANDLINEW = 10,
-    I_WIDECHARTOMULTIBYTE = 11
+    I_WIDECHARTOMULTIBYTE = 11,
+    I_CREATEPROCESSA = 12,
+    I_WAITFORSINGLEOBJECT = 13,
+    I_GETEXITCODEPROCESS = 14,
+    I_DELETEFILEA = 15,
+    I_SLEEP = 16,
+    I_GETTICKCOUNT64 = 17,
+    PE_IMPORT_COUNT = 18
 }
 
 func pe_align_up(v: int, a: int) -> int {
@@ -60,7 +67,7 @@ func pe_emit_section_hdr(out: *ByteBuf, name: string, vsize: int, rva: int, raw_
 }
 
 func pe_import_name(idx: int) -> string {
-    let imports: string[12] = [
+    let imports: string[18] = [
         "GetStdHandle",
         "WriteFile",
         "ExitProcess",
@@ -72,14 +79,20 @@ func pe_import_name(idx: int) -> string {
         "CloseHandle",
         "GetFileSizeEx",
         "GetCommandLineW",
-        "WideCharToMultiByte"
+        "WideCharToMultiByte",
+        "CreateProcessA",
+        "WaitForSingleObject",
+        "GetExitCodeProcess",
+        "DeleteFileA",
+        "Sleep",
+        "GetTickCount64"
     ];
-    if (idx < 0 || idx >= 12) { return ""; }
+    if (idx < 0 || idx >= PE_IMPORT_COUNT) { return ""; }
     return imports[idx];
 }
 
 func pe_build_idata(idata_rva: int, ilt_off_out: *int, iat_off_out: *int) -> ByteBuf {
-    let nimp: int = 12;
+    let nimp: int = PE_IMPORT_COUNT;
     let dll: string = "kernel32.dll";
 
     var off: int = 40;
@@ -87,7 +100,7 @@ func pe_build_idata(idata_rva: int, ilt_off_out: *int, iat_off_out: *int) -> Byt
     off += (nimp + 1) * 8;
     let iat_off: int = off;
     off += (nimp + 1) * 8;
-    var hint_offs: int[12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var hint_offs: int[18] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     for (var i: int = 0; i < nimp; i++) {
         hint_offs[i] = off;
         off += 2 + len(pe_import_name(i)) + 1;

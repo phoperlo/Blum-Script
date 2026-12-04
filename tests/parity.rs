@@ -790,4 +790,267 @@ func main() -> int {
         assert!(out.status.success(), "stdin exe failed");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ping");
     }
+
+    // 5) New stdlib & language features on stage2 (native IR, --no-ir, and stage2 `run` interp)
+    let ext_bin = TempPath::new("sh_ext_child", "exe");
+    let ext_child_src = TempPath::new("sh_ext_child_src", "blm");
+    fs::write(
+        ext_child_src.path(),
+        "func main() -> int { exit(37); return 0; }\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_cmd(
+            s2.path(),
+            &[
+                "build",
+                ext_child_src.path().to_str().unwrap(),
+                "-o",
+                ext_bin.path().to_str().unwrap(),
+            ],
+        ),
+        "stage2 build child exit exe",
+    );
+
+    let f_in = TempPath::new("sh_ext_in", "bin");
+    let f_out = TempPath::new("sh_ext_out", "bin");
+    fs::write(f_in.path(), b"AB\x00CD!").unwrap();
+
+    let ext_src = TempPath::new("sh_ext_feat", "blm");
+    fs::write(
+        ext_src.path(),
+        r#"
+func defer_ret(log: *int) -> int {
+    var x: int = 10;
+    defer *log = *log * 10 + 1;
+    defer *log = *log * 10 + 2;
+    {
+        defer *log = *log * 10 + 3;
+        if (x == 10) {
+            defer *log = *log * 10 + 4;
+            return x + 5;
+        }
+        defer *log = *log * 10 + 9;
+    }
+    return 0;
+}
+
+func defer_loops() -> int {
+    var sum: int = 0;
+    for (var i: int = 0; i < 4; i++) {
+        defer sum = sum + 1;
+        if (i == 1) {
+            defer sum = sum + 10;
+            continue;
+        }
+        if (i == 2) {
+            defer sum = sum + 100;
+            break;
+        }
+        sum = sum + 1000;
+    }
+    var sw: int = 0;
+    switch (2) {
+        case 2:
+            defer sw = sw + 7;
+            break;
+        default:
+            sw = 99;
+            break;
+    }
+    return sum * 100 + sw;
+}
+
+func main() -> int {
+    let in_p: string = argv(1);
+    let out_p: string = argv(2);
+    let child_p: string = argv(3);
+
+    var n: int = 0;
+    let raw: *byte = read_bytes(in_p, &n);
+    var ok_rw: bool = false;
+    if (raw != null && n == 6 && raw[2] == 0 && raw[5] == 33) {
+        ok_rw = write_bytes(out_p, raw, n);
+    }
+    free(raw);
+    let txt: string = read_file(in_p);
+    let ex1: bool = file_exists(out_p);
+    let del_ok: bool = delete_file(out_p);
+    let ex2: bool = file_exists(out_p);
+
+    var s: string = "hi";
+    s += " ";
+    let full: string = s + "blum";
+    let sub: string = substr(full, 3, 4);
+    let pos: int = str_find(full, "lu");
+
+    var log: int = 0;
+    let rval: int = defer_ret(&log);
+    let lval: int = defer_loops();
+
+    let ec1: int = exec(child_p);
+    let h: int = spawn(child_p);
+    let ec2: int = wait(h);
+    let t0: int = ticks_ms();
+    sleep_ms(5);
+    let t1: int = ticks_ms();
+
+    print(ok_rw, ":", n, ":", txt, ":", ex1, ":", del_ok, ":", ex2, "|");
+    print(full, ":", sub, ":", pos, "|");
+    print(rval, ":", log, ":", lval, "|");
+    print(ec1, ":", ec2, ":", t1 >= t0);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let ext_args = [
+        f_in.path().to_str().unwrap(),
+        f_out.path().to_str().unwrap(),
+        ext_bin.path().to_str().unwrap(),
+    ];
+    let ext_s0_bin = TempPath::new("sh_ext_s0", "exe");
+    let ext_s2_bin = TempPath::new("sh_ext_s2", "exe");
+    let ext_s2_noir = TempPath::new("sh_ext_s2_noir", "exe");
+    assert_ok(
+        &run_cmd(
+            Path::new(blumsc()),
+            &["build", ext_src.path().to_str().unwrap(), "-o", ext_s0_bin.path().to_str().unwrap()],
+        ),
+        "stage0 build ext features",
+    );
+    assert_ok(
+        &run_cmd(
+            s2.path(),
+            &["build", ext_src.path().to_str().unwrap(), "-o", ext_s2_bin.path().to_str().unwrap()],
+        ),
+        "stage2 build ext features",
+    );
+    assert_ok(
+        &run_cmd(
+            s2.path(),
+            &[
+                "build",
+                ext_src.path().to_str().unwrap(),
+                "--no-ir",
+                "-o",
+                ext_s2_noir.path().to_str().unwrap(),
+            ],
+        ),
+        "stage2 build ext features --no-ir",
+    );
+
+    let o_s0 = assert_ok(&run_cmd(ext_s0_bin.path(), &ext_args), "run ext s0");
+    assert_eq!(
+        o_s0,
+        "true:6:AB:true:true:false|\nhi blum:blum:4|\n15:4321:111307|\n37:37:true\n"
+    );
+    let _ = fs::remove_file(f_out.path());
+    let o_s2 = assert_ok(&run_cmd(ext_s2_bin.path(), &ext_args), "run ext s2");
+    assert_eq!(o_s2, o_s0);
+    let _ = fs::remove_file(f_out.path());
+    let o_s2_noir = assert_ok(&run_cmd(ext_s2_noir.path(), &ext_args), "run ext s2 --no-ir");
+    assert_eq!(o_s2_noir, o_s0);
+    let _ = fs::remove_file(f_out.path());
+    let o_s2_interp = assert_ok(
+        &run_cmd(
+            s2.path(),
+            &[
+                "run",
+                ext_src.path().to_str().unwrap(),
+                "--",
+                ext_args[0],
+                ext_args[1],
+                ext_args[2],
+            ],
+        ),
+        "stage2 interp ext features",
+    );
+    assert_eq!(o_s2_interp, o_s0);
+
+    // Negative check: `return` inside `defer` rejected cleanly
+    let bad_def = TempPath::new("sh_bad_defer", "blm");
+    fs::write(bad_def.path(), "func main() -> int { defer return 1; return 0; }\n").unwrap();
+    let bad_def_s0 = run_cmd(Path::new(blumsc()), &["check", bad_def.path().to_str().unwrap()]);
+    assert!(!bad_def_s0.status.success(), "stage0 must reject return inside defer");
+    let bad_def_s2 = run_cmd(s2.path(), &["check", bad_def.path().to_str().unwrap()]);
+    assert!(!bad_def_s2.status.success(), "stage2 must reject return inside defer");
+}
+
+#[test]
+fn parity_files_strings_defer_and_subprocesses() {
+    let child_src = TempPath::new("p_child_src", "blm");
+    let child_bin = TempPath::new("p_child", if cfg!(windows) { "exe" } else { "elf" });
+    fs::write(child_src.path(), "func main() -> int { exit(23); return 0; }\n").unwrap();
+    assert_ok(
+        &run_cmd(
+            Path::new(blumsc()),
+            &["build", child_src.path().to_str().unwrap(), "-o", child_bin.path().to_str().unwrap()],
+        ),
+        "build child helper",
+    );
+
+    let bin_in = TempPath::new("p_bin_in", "dat");
+    let bin_out = TempPath::new("p_bin_out", "dat");
+    fs::write(bin_in.path(), b"\x01\x00\x02hello").unwrap();
+
+    let src = TempPath::new("p_feat", "blm");
+    fs::write(
+        src.path(),
+        r#"
+struct Pair { a: int; b: int; c: int; }
+
+func make_pair(out_flag: *int) -> Pair {
+    var p: Pair = Pair { a: 7, b: 8, c: 9 };
+    defer {
+        p.a = 99;
+        *out_flag = 1;
+    }
+    return p;
+}
+
+func main() -> int {
+    let in_p: string = argv(1);
+    let out_p: string = argv(2);
+    let ch_p: string = argv(3);
+
+    var sz: int = 0;
+    let bytes: *byte = read_bytes(in_p, &sz);
+    let w_ok: bool = write_bytes(out_p, bytes, sz);
+    free(bytes);
+    let exists_before: bool = file_exists(out_p);
+    let del_ok: bool = delete_file(out_p);
+    let exists_after: bool = file_exists(out_p);
+
+    var flag: int = 0;
+    let p: Pair = make_pair(&flag);
+
+    var s: string = "bl";
+    s += "um";
+    let t: string = s + "_v1";
+    let sub: string = substr(t, 2, 2);
+    let idx: int = str_find(t, "_v");
+
+    let e1: int = exec(ch_p);
+    let pid: int = spawn(ch_p);
+    let e2: int = wait(pid);
+
+    print(sz, ":", w_ok, ":", exists_before, ":", del_ok, ":", exists_after, "|");
+    print(p.a, ":", p.b, ":", p.c, ":", flag, "|");
+    print(t, ":", sub, ":", idx, "|", e1, ":", e2);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    assert_three_way_parity(
+        src.path(),
+        &[
+            bin_in.path().to_str().unwrap(),
+            bin_out.path().to_str().unwrap(),
+            child_bin.path().to_str().unwrap(),
+        ],
+    );
 }

@@ -107,7 +107,7 @@ printf("%d\n", add(2, 3));   // 5
 
 - `let` / `var`, вывод типов, явные аннотации `name: type`; `let` защищён от переприсваивания на этапе компиляции
 - `func` с типизированными параметрами и `-> тип`
-- `if` / `else` / `else if`, `while`, `do/while`, трёхчастный `for`, `switch` с fallthrough, `break`, `continue`, `return`
+- `if` / `else` / `else if`, `while`, `do/while`, трёхчастный `for`, `switch` с fallthrough, `break`, `continue`, `return`, `defer` (отложенное выполнение в порядке LIFO при выходе из блока, `return`, `break`, `continue`)
 - составное присваивание `+= -= *= /= %= &= |= ^= <<= >>=`, префиксные и постфиксные `++`/`--`
 - `enum` с явными и неявными значениями; константы подставляются в выражения
 - литералы массивов `[1, 2, 3]` и структур `Point { x: 1, y: 2 }`, включая вложенные
@@ -116,9 +116,10 @@ printf("%d\n", add(2, 3));   // 5
 - структуры и массивы по значению: аргументы, возврат, копирование (ABI-классификатор, скрытый указатель возврата)
 - указатели `*T`, `&`, `*`, арифметика указателей, индексация `[]`
 - `malloc` / `free` (через `HeapAlloc` / `HeapFree`), `sizeof`, `cast<T>(...)`
-- встроенные `print`, `len`, `strlen`, `to_int`, `to_float`, а также `memcpy`, `memset`, `memcmp`, `strcmp`, `strcpy`
+- строки и встроенные: `s1 + s2`, `s += s2`, `substr`, `str_find`, `print`, `len`, `strlen`, `to_int`, `to_float`, `memcpy`, `memset`, `memcmp`, `strcmp`, `strcpy`
 - консольный ввод: `read_str()`, `read_int()`, `read_char()`
-- файлы: `open`, `read`, `write`, `file_size`, `close`
+- файлы и байты (включая произвольные существующие файлы с `\0`): `open`, `read`, `write`, `file_size`, `close`, `read_bytes`, `read_file`, `write_bytes`, `file_exists`, `delete_file`
+- подпроцессы и тайминг: `exec(cmd)`, `spawn(cmd)`, `wait(handle)`, `exit(code)`, `sleep_ms(ms)`, `ticks_ms()`
 - вещественные числа `float` (IEEE-754 double) на SSE2: арифметика, сравнения, `XMM0..3` в ABI, печать 6 знаков, `nan`/`inf`
 - `import "file.blm"` с рекурсивным раскрытием
 - `asm { ... }` — текстовый inline-ассемблер (мнемоники, метки, доступ к локальным и глобальным переменным) плюс совместимый режим raw hex-байтов

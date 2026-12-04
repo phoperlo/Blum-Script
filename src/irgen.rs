@@ -182,6 +182,7 @@ fn walk_stmt(s: &Stmt, f: &mut dyn FnMut(&Expr)) {
         }
         Stmt::Return(Some(e)) => walk_expr(e, f),
         Stmt::Block(b) => walk_exprs(b, f),
+        Stmt::Defer(inner) => walk_stmt(inner, f),
         _ => {}
     }
 }
@@ -245,6 +246,7 @@ fn promotable(f: &FuncDecl) -> HashSet<String> {
                     decls(b, count, declared);
                 }
                 Stmt::Block(b) => decls(b, count, declared),
+                Stmt::Defer(inner) => decls(std::slice::from_ref(inner.as_ref()), count, declared),
                 _ => {}
             }
         }
@@ -295,6 +297,7 @@ pub fn has_inline_asm(body: &[Stmt]) -> bool {
                 }
                 Stmt::For(_, _, _, b) => go(b, found),
                 Stmt::Block(b) => go(b, found),
+                Stmt::Defer(inner) => go(std::slice::from_ref(inner.as_ref()), found),
                 _ => {}
             }
         }
@@ -315,6 +318,10 @@ struct Gen<'a, 'b, 'c> {
     promo: HashSet<String>,
     breaks: Vec<BlockId>,
     continues: Vec<BlockId>,
+    defers: Vec<Vec<Stmt>>,
+    break_defers: Vec<usize>,
+    continue_defers: Vec<usize>,
+    defer_depth: usize,
     ret_ty: Type,
     ret_slot: Option<i32>,
     variadic: bool,
@@ -334,6 +341,10 @@ pub fn lower(f: &FuncDecl, ctx: &Ctx, it: &mut Interner) -> Result<Function, Str
         promo: promotable(f),
         breaks: Vec::new(),
         continues: Vec::new(),
+        defers: Vec::new(),
+        break_defers: Vec::new(),
+        continue_defers: Vec::new(),
+        defer_depth: 0,
         ret_ty: f.ret.clone(),
         ret_slot: None,
         variadic: f.variadic,
@@ -576,6 +587,11 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                         Ok(lt)
                     } else if is_ptr(&rt) && *op == BinOp::Add {
                         Ok(rt)
+                    } else if *op == BinOp::Add
+                        && matches!(lt, Type::String)
+                        && matches!(rt, Type::String)
+                    {
+                        Ok(Type::String)
                     } else if matches!(lt, Type::Float) || matches!(rt, Type::Float) {
                         Ok(Type::Float)
                     } else {
@@ -657,9 +673,14 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             "argv" => Ok(Type::String),
             "va_int" => Ok(Type::Int),
             "va_float" => Ok(Type::Float),
-            "open" => Ok(Type::Ptr(Box::new(Type::Void))),
-            "read" | "write" | "file_size" => Ok(Type::Int),
-            "close" => Ok(Type::Void),
+            "open" | "spawn" => Ok(Type::Ptr(Box::new(Type::Void))),
+            "read" | "write" | "file_size" | "exec" | "wait" | "ticks_ms" | "str_find" => {
+                Ok(Type::Int)
+            }
+            "close" | "exit" | "sleep_ms" => Ok(Type::Void),
+            "read_bytes" => Ok(Type::Ptr(Box::new(Type::Byte))),
+            "read_file" | "substr" => Ok(Type::String),
+            "write_bytes" | "file_exists" | "delete_file" => Ok(Type::Bool),
             _ => {
                 let f = self
                     .ctx
@@ -991,6 +1012,7 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
 
     fn stmts(&mut self, list: &[Stmt]) -> Result<(), String> {
         self.scopes.push(Vec::new());
+        self.defers.push(Vec::new());
         let mut err = None;
         for s in list {
             if let Err(e) = self.stmt(s) {
@@ -998,7 +1020,40 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 break;
             }
         }
+        if err.is_none() && self.b.term().is_none() {
+            let from = self.defers.len() - 1;
+            if let Err(e) = self.unwind_defers(from) {
+                err = Some(e);
+            }
+        }
+        self.defers.pop();
         self.scopes.pop();
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn has_defers_from(&self, from_depth: usize) -> bool {
+        from_depth < self.defers.len() && self.defers[from_depth..].iter().any(|l| !l.is_empty())
+    }
+
+    fn unwind_defers(&mut self, from_depth: usize) -> Result<(), String> {
+        if from_depth >= self.defers.len() {
+            return Ok(());
+        }
+        let layers: Vec<Vec<Stmt>> = self.defers[from_depth..].to_vec();
+        self.defer_depth += 1;
+        let mut err = None;
+        'outer: for layer in layers.into_iter().rev() {
+            for d in layer.into_iter().rev() {
+                if let Err(e) = self.stmt(&d) {
+                    err = Some(e);
+                    break 'outer;
+                }
+            }
+        }
+        self.defer_depth -= 1;
         match err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1094,21 +1149,37 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             Stmt::For(init, cond, update, body) => self.lower_for(init, cond, update, body),
             Stmt::Return(v) => self.lower_return(v),
             Stmt::Break => {
+                if self.defer_depth > 0 {
+                    return Err("`break` inside `defer` is not supported".into());
+                }
                 let l = *self
                     .breaks
                     .last()
                     .ok_or_else(|| "`break` outside of a loop".to_string())?;
+                let d = *self.break_defers.last().unwrap_or(&self.defers.len());
+                self.unwind_defers(d)?;
                 self.b.set_term(Term::Goto(l));
                 self.b.block();
                 Ok(())
             }
             Stmt::Continue => {
+                if self.defer_depth > 0 {
+                    return Err("`continue` inside `defer` is not supported".into());
+                }
                 let l = *self
                     .continues
                     .last()
                     .ok_or_else(|| "`continue` outside of a loop".to_string())?;
+                let d = *self.continue_defers.last().unwrap_or(&self.defers.len());
+                self.unwind_defers(d)?;
                 self.b.set_term(Term::Goto(l));
                 self.b.block();
+                Ok(())
+            }
+            Stmt::Defer(inner) => {
+                if let Some(top) = self.defers.last_mut() {
+                    top.push((**inner).clone());
+                }
                 Ok(())
             }
             Stmt::Block(b) => {
@@ -1164,7 +1235,11 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
         self.b.switch(body_b);
         self.breaks.push(exit);
         self.continues.push(head);
+        self.break_defers.push(self.defers.len());
+        self.continue_defers.push(self.defers.len());
         let r = self.stmts(body);
+        self.break_defers.pop();
+        self.continue_defers.pop();
         self.breaks.pop();
         self.continues.pop();
         r?;
@@ -1183,7 +1258,11 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
         self.b.switch(body_b);
         self.breaks.push(exit);
         self.continues.push(head);
+        self.break_defers.push(self.defers.len());
+        self.continue_defers.push(self.defers.len());
         let r = self.stmts(body);
+        self.break_defers.pop();
+        self.continue_defers.pop();
         self.breaks.pop();
         self.continues.pop();
         r?;
@@ -1256,7 +1335,9 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
         for (i, c) in cases.iter().enumerate() {
             self.b.switch(case_blocks[i]);
             self.breaks.push(end);
+            self.break_defers.push(self.defers.len());
             let r = self.stmts(&c.body);
+            self.break_defers.pop();
             self.breaks.pop();
             r?;
             if i + 1 < cases.len() {
@@ -1298,7 +1379,11 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
             self.b.switch(body_b);
             self.breaks.push(exit);
             self.continues.push(upd);
+            self.break_defers.push(self.defers.len());
+            self.continue_defers.push(self.defers.len());
             let inner = self.stmts(body);
+            self.break_defers.pop();
+            self.continue_defers.pop();
             self.breaks.pop();
             self.continues.pop();
             inner?;
@@ -1314,24 +1399,48 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
     }
 
     fn lower_return(&mut self, v: &Option<Expr>) -> Result<(), String> {
+        if self.defer_depth > 0 {
+            return Err("`return` inside `defer` is not supported".into());
+        }
         let rt = self.ret_ty.clone();
-        let by_ref = is_agg(&rt) && self.size_of(&rt)? > 8;
-        match v {
+        let sz = self.size_of(&rt)?;
+        let by_ref = is_agg(&rt) && sz > 8;
+        let has_defers = self.has_defers_from(0);
+        let ret_val = match v {
             Some(e) => {
                 let (val, vt) = self.value(e)?;
                 if by_ref {
-                    self.b.set_term(Term::Ret(Some(val)));
+                    if has_defers {
+                        let tmp = self.b.alloc(sz.max(1));
+                        let p = Place {
+                            base: FRAME,
+                            disp: tmp,
+                            ty: rt.clone(),
+                        };
+                        let dst = self.addr_of(&p)?;
+                        self.b.push(Inst::MemCopy {
+                            dst,
+                            src: val,
+                            bytes: sz as u32,
+                        });
+                        dst
+                    } else {
+                        val
+                    }
                 } else {
-                    let cv = self.coerce(val, &vt, &rt)?;
-                    self.b.set_term(Term::Ret(Some(cv)));
+                    self.coerce(val, &vt, &rt)?
                 }
             }
             None => {
                 let z = self.b.vreg(Kind::I64);
                 self.b.push(Inst::Const(z, 0));
-                self.b.set_term(Term::Ret(Some(z)));
+                z
             }
+        };
+        if has_defers {
+            self.unwind_defers(0)?;
         }
+        self.b.set_term(Term::Ret(Some(ret_val)));
         self.b.block();
         Ok(())
     }
@@ -1796,6 +1905,11 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                         b: rv,
                     });
                     Ok((d, rt))
+                } else if matches!(lt, Type::String) && matches!(rt, Type::String) {
+                    let cat = self
+                        .rt("bs_str_cat", vec![lv, rv], None, Some(Kind::Ptr))
+                        .unwrap();
+                    Ok((cat, Type::String))
                 } else {
                     self.b.push(Inst::Bin {
                         dst: d,
@@ -2283,6 +2397,106 @@ impl<'a, 'b, 'c> Gen<'a, 'b, 'c> {
                 let d = self
                     .rt("bs_file_size", vec![h], None, Some(Kind::I64))
                     .unwrap();
+                Ok((d, Type::Int))
+            }
+            "exit" | "sleep_ms" => {
+                self.expect_nargs(name, args, 1)?;
+                let g = self.rt_args(args)?;
+                let helper = if name == "exit" { "bs_exit" } else { "bs_sleep_ms" };
+                self.rt(helper, g, None, None);
+                let u = self.unit();
+                Ok((u, Type::Void))
+            }
+            "ticks_ms" => {
+                self.expect_nargs(name, args, 0)?;
+                let d = self.rt("bs_ticks_ms", vec![], None, Some(Kind::I64)).unwrap();
+                Ok((d, Type::Int))
+            }
+            "read_bytes" => {
+                self.expect_nargs(name, args, 2)?;
+                let (p, pt) = self.value(&args[0])?;
+                let (o, ot) = self.value(&args[1])?;
+                if !matches!(pt, Type::String) {
+                    return Err("read_bytes() expects string path as 1st argument".into());
+                }
+                if !matches!(ot, Type::Ptr(_)) {
+                    return Err("read_bytes() expects *int or null as 2nd argument".into());
+                }
+                let d = self.rt("bs_read_bytes", vec![p, o], None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::Ptr(Box::new(Type::Byte))))
+            }
+            "read_file" => {
+                self.expect_nargs(name, args, 1)?;
+                let (p, pt) = self.value(&args[0])?;
+                if !matches!(pt, Type::String) {
+                    return Err("read_file() expects a string path".into());
+                }
+                let d = self.rt("bs_read_file", vec![p], None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::String))
+            }
+            "write_bytes" => {
+                self.expect_nargs(name, args, 3)?;
+                let (p, pt) = self.value(&args[0])?;
+                let (buf, _) = self.value(&args[1])?;
+                let (n, _) = self.value(&args[2])?;
+                if !matches!(pt, Type::String) {
+                    return Err("write_bytes() expects a string path as 1st argument".into());
+                }
+                let d = self.rt("bs_write_bytes", vec![p, buf, n], None, Some(Kind::I8)).unwrap();
+                Ok((d, Type::Bool))
+            }
+            "file_exists" | "delete_file" => {
+                self.expect_nargs(name, args, 1)?;
+                let (p, pt) = self.value(&args[0])?;
+                if !matches!(pt, Type::String) {
+                    return Err(format!("{}() expects a string path", name));
+                }
+                let helper = if name == "file_exists" { "bs_file_exists" } else { "bs_delete_file" };
+                let d = self.rt(helper, vec![p], None, Some(Kind::I8)).unwrap();
+                Ok((d, Type::Bool))
+            }
+            "exec" | "spawn" => {
+                self.expect_nargs(name, args, 1)?;
+                let (c, ct) = self.value(&args[0])?;
+                if !matches!(ct, Type::String) {
+                    return Err(format!("{}() expects a string command", name));
+                }
+                if name == "exec" {
+                    let d = self.rt("bs_exec", vec![c], None, Some(Kind::I64)).unwrap();
+                    Ok((d, Type::Int))
+                } else {
+                    let d = self.rt("bs_spawn", vec![c], None, Some(Kind::Ptr)).unwrap();
+                    Ok((d, Type::Ptr(Box::new(Type::Void))))
+                }
+            }
+            "wait" => {
+                self.expect_nargs(name, args, 1)?;
+                let (h, ht) = self.value(&args[0])?;
+                if !matches!(ht, Type::Int | Type::UInt | Type::Ptr(_)) {
+                    return Err("wait() expects a process handle (*void or int)".into());
+                }
+                let d = self.rt("bs_wait", vec![h], None, Some(Kind::I64)).unwrap();
+                Ok((d, Type::Int))
+            }
+            "substr" => {
+                self.expect_nargs(name, args, 3)?;
+                let (s, st) = self.value(&args[0])?;
+                let (a, _) = self.value(&args[1])?;
+                let (b, _) = self.value(&args[2])?;
+                if !matches!(st, Type::String) {
+                    return Err("substr() expects a string as 1st argument".into());
+                }
+                let d = self.rt("bs_substr", vec![s, a, b], None, Some(Kind::Ptr)).unwrap();
+                Ok((d, Type::String))
+            }
+            "str_find" => {
+                self.expect_nargs(name, args, 2)?;
+                let (a, at) = self.value(&args[0])?;
+                let (b, bt) = self.value(&args[1])?;
+                if !matches!(at, Type::String) || !matches!(bt, Type::String) {
+                    return Err("str_find() expects two strings".into());
+                }
+                let d = self.rt("bs_str_find", vec![a, b], None, Some(Kind::I64)).unwrap();
                 Ok((d, Type::Int))
             }
             _ => self.call_user(name, args),

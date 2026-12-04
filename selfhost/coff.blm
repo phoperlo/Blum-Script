@@ -120,7 +120,7 @@ func coff_write_obj(
     }
     let entry_sym: int = coff_push_sym(as_->arena, &syms, &index, "blumsc_start", entry, 1, 0x20, 2);
 
-    for (var i: int = 0; i < 12; i++) {
+    for (var i: int = 0; i < PE_IMPORT_COUNT; i++) {
         let sym: string = str_concat(as_->arena, "__imp_", pe_import_name(i));
         coff_push_sym(as_->arena, &syms, &index, sym, 0, 0, 0, 2);
     }
@@ -154,7 +154,7 @@ func coff_write_obj(
             }
             pe_put_u32(text.data, f->at, target - (f->at + 4));
         } else if (f->kind == FIX_IAT) {
-            if (f->val < 0 || f->val >= 12) {
+            if (f->val < 0 || f->val >= PE_IMPORT_COUNT) {
                 *err = "internal: missing import";
                 buf_free(&text); buf_free(&rdata); buf_free(&data); buf_free(&debug);
                 vec_free(&syms); map_free(&index);

@@ -182,12 +182,15 @@ struct Machine {
     sp: u64,
     heap: u64,
     files: HashMap<u64, File>,
+    procs: HashMap<u64, std::process::Child>,
     args: Vec<String>,
     arg_ptrs: Vec<u64>,
     next_handle: u64,
     stdin: BufReader<std::io::Stdin>,
     out: Stdout,
     depth: usize,
+    start_time: std::time::Instant,
+    exited: Option<i64>,
 }
 
 impl Machine {
@@ -197,12 +200,15 @@ impl Machine {
             sp: STACK_BASE,
             heap: HEAP_BASE,
             files: HashMap::new(),
+            procs: HashMap::new(),
             args,
             arg_ptrs: Vec::new(),
             next_handle: 16,
             stdin: BufReader::new(std::io::stdin()),
             out: std::io::stdout(),
             depth: 0,
+            start_time: std::time::Instant::now(),
+            exited: None,
         };
         // Park the command line in the interpreter heap once, like the native
         // runtime does, so `argv(i)` keeps returning stable pointers.
@@ -345,6 +351,9 @@ impl Machine {
                 .ok_or_else(|| format!("internal: bad block {} in '{}'", b, f.name))?;
             for inst in &block.insts {
                 self.inst(prog, f, inst, &mut v, base)?;
+                if self.exited.is_some() {
+                    return Ok(0);
+                }
             }
             match &block.term {
                 None => return Err(format!("internal: block {} has no terminator", b)),
@@ -809,6 +818,109 @@ impl Machine {
             }
             "bs_malloc" => self.alloc(args[0]),
             "bs_free" => Ok(0),
+            "bs_exit" => {
+                self.exited = Some(args[0] as i64);
+                Ok(0)
+            }
+            "bs_str_cat" => {
+                let a = self.mem.cstr(args[0])?;
+                let b = self.mem.cstr(args[1])?;
+                let mut combined = Vec::with_capacity(a.len() + b.len() + 1);
+                combined.extend_from_slice(a.as_bytes());
+                combined.extend_from_slice(b.as_bytes());
+                combined.push(0);
+                let p = self.alloc(combined.len() as u64)?;
+                self.mem.write(p, &combined)?;
+                Ok(p)
+            }
+            "bs_substr" => {
+                let s = self.mem.cstr(args[0])?;
+                let bytes = s.as_bytes();
+                let n = bytes.len() as i64;
+                let st = (args[1] as i64).clamp(0, n) as usize;
+                let avail = bytes.len() - st;
+                let ln = (args[2] as i64).clamp(0, avail as i64) as usize;
+                let p = self.alloc(ln as u64 + 1)?;
+                if ln > 0 {
+                    self.mem.write(p, &bytes[st..st + ln])?;
+                }
+                self.mem.write(p + ln as u64, &[0])?;
+                Ok(p)
+            }
+            "bs_str_find" => {
+                if args[0] == 0 || args[1] == 0 {
+                    return Ok((-1i64) as u64);
+                }
+                let hay = self.mem.cstr(args[0])?;
+                let needle = self.mem.cstr(args[1])?;
+                let idx = hay.find(&needle).map(|i| i as i64).unwrap_or(-1);
+                Ok(idx as u64)
+            }
+            "bs_read_bytes" | "bs_read_file" => {
+                let path = self.mem.cstr(args[0])?;
+                let out_len_ptr = if name == "bs_read_bytes" { args[1] } else { 0 };
+                let Ok(bytes) = std::fs::read(&path) else {
+                    return Ok(0);
+                };
+                let p = self.alloc(bytes.len() as u64 + 1)?;
+                if !bytes.is_empty() {
+                    self.mem.write(p, &bytes)?;
+                }
+                self.mem.write(p + bytes.len() as u64, &[0])?;
+                if out_len_ptr != 0 {
+                    self.mem.write_u64(out_len_ptr, bytes.len() as u64)?;
+                }
+                Ok(p)
+            }
+            "bs_write_bytes" => {
+                let path = self.mem.cstr(args[0])?;
+                let bytes = self.mem.read(args[1], args[2])?.to_vec();
+                Ok(std::fs::write(&path, &bytes).is_ok() as u64)
+            }
+            "bs_file_exists" => {
+                let path = self.mem.cstr(args[0])?;
+                Ok(std::fs::File::open(&path).is_ok() as u64)
+            }
+            "bs_delete_file" => {
+                let path = self.mem.cstr(args[0])?;
+                Ok(std::fs::remove_file(&path).is_ok() as u64)
+            }
+            "bs_sleep_ms" => {
+                let ms = args[0] as i64;
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                }
+                Ok(0)
+            }
+            "bs_ticks_ms" => Ok(self.start_time.elapsed().as_millis() as u64),
+            "bs_spawn" => {
+                let cmd = self.mem.cstr(args[0])?;
+                match spawn_host_cmd(&cmd) {
+                    Ok(child) => {
+                        let id = self.next_handle;
+                        self.next_handle += 1;
+                        self.procs.insert(id, child);
+                        Ok(id)
+                    }
+                    Err(_) => Ok(0),
+                }
+            }
+            "bs_wait" => {
+                let Some(mut child) = self.procs.remove(&args[0]) else {
+                    return Ok((-1i64) as u64);
+                };
+                match child.wait() {
+                    Ok(st) => Ok(st.code().unwrap_or(-1) as i64 as u64),
+                    Err(_) => Ok((-1i64) as u64),
+                }
+            }
+            "bs_exec" => {
+                let cmd = self.mem.cstr(args[0])?;
+                match spawn_host_cmd(&cmd).and_then(|mut c| c.wait()) {
+                    Ok(st) => Ok(st.code().unwrap_or(-1) as i64 as u64),
+                    Err(_) => Ok((-1i64) as u64),
+                }
+            }
             other => Err(format!("interpreter: unsupported runtime helper '{}'", other)),
         }
     }
@@ -947,6 +1059,45 @@ fn parse_int(bytes: &[u8]) -> i64 {
 // entry point
 // ---------------------------------------------------------------------------
 
+/// Spawn a child process using platform rules matching the native runtime.
+fn spawn_host_cmd(cmd: &str) -> std::io::Result<std::process::Child> {
+    let trimmed = cmd.trim_start();
+    if trimmed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty command",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let (prog, rest) = if let Some(after_q) = trimmed.strip_prefix('"') {
+            if let Some(end) = after_q.find('"') {
+                (&after_q[..end], after_q[end + 1..].trim_start())
+            } else {
+                (trimmed, "")
+            }
+        } else {
+            match trimmed.find(char::is_whitespace) {
+                Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+                None => (trimmed, ""),
+            }
+        };
+        let mut c = std::process::Command::new(prog);
+        if !rest.is_empty() {
+            c.raw_arg(rest);
+        }
+        c.spawn()
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(trimmed)
+            .spawn()
+    }
+}
+
 /// Execute a lowered program.  Returns `main`'s exit code.
 pub fn run(module: IrModule, dump: bool, args: Vec<String>) -> Result<i32, String> {
     let mut prog = HashMap::with_capacity(module.fns.len());
@@ -959,7 +1110,7 @@ pub fn run(module: IrModule, dump: bool, args: Vec<String>) -> Result<i32, Strin
     let mut m = Machine::new(&module.rdata, &module.data, args)?;
     let code = m.call(&prog, ENTRY, &[], &[], false, None)?;
     m.out.flush().ok();
-    Ok(code as i32)
+    Ok(m.exited.unwrap_or(code as i64) as i32)
 }
 
 #[cfg(test)]

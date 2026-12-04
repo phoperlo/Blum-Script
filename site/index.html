@@ -531,6 +531,7 @@ while (cond) { }
 do { } while (cond);
 for (init; cond; update) { }
 switch (x) { case 1: break; default: break; }
+defer expr;               // отложенное выполнение (LIFO при выходе из блока/функции/цикла)
 break; continue; return expr;</code></pre></div>
   <h3>Структуры, enum и указатели</h3>
   <div class="code-wrap"><pre><code>struct Name { field: type; }
@@ -545,11 +546,16 @@ free(p);</code></pre></div>
     <tr><th>Функция</th><th>Назначение</th></tr>
     <tr><td><code>print(...)</code></td><td>печать без разделителей + перевод строки</td></tr>
     <tr><td><code>len(s)</code>, <code>strlen(s)</code></td><td>длина строки</td></tr>
+    <tr><td><code>s1 + s2</code>, <code>s += s2</code>, <code>substr(s, start, len)</code>, <code>str_find(h, n)</code></td><td>конкатенация, подстрока и поиск подстроки (heap)</td></tr>
     <tr><td><code>malloc(n)</code>, <code>free(p)</code></td><td>ручное выделение и освобождение памяти</td></tr>
     <tr><td><code>memcpy</code>, <code>memset</code>, <code>memcmp</code>, <code>strcpy</code>, <code>strcmp</code></td><td>операции с памятью и C-строками</td></tr>
     <tr><td><code>open(path, mode)</code>, <code>close(fd)</code></td><td>открытие/закрытие файла (<code>mode</code>: 0=R, 1=W, 2=RW &rarr; <code>*void</code>)</td></tr>
     <tr><td><code>read(fd, buf, len)</code>, <code>write(fd, buf, len)</code></td><td>ввод-вывод по дескриптору <code>fd</code> (включая <code>0</code>/<code>1</code>/<code>2</code> — stdin/stdout/stderr, или <code>open("CONIN$", 0)</code>)</td></tr>
     <tr><td><code>file_size(fd)</code></td><td>размер открытого файла по дескриптору <code>fd: *void | int</code> от <code>open</code></td></tr>
+    <tr><td><code>read_bytes(path, &amp;n)</code>, <code>read_file(path)</code>, <code>write_bytes(path, p, n)</code></td><td>чтение любых файлов/байтов с диска (включая <code>\0</code>) и запись буферов</td></tr>
+    <tr><td><code>file_exists(path)</code>, <code>delete_file(path)</code></td><td>проверка существования и удаление файла на диске</td></tr>
+    <tr><td><code>exec(cmd)</code>, <code>spawn(cmd)</code>, <code>wait(h)</code>, <code>exit(code)</code></td><td>запуск подпроцессов (синхронно/асинхронно), ожидание и выход с кодом</td></tr>
+    <tr><td><code>sleep_ms(ms)</code>, <code>ticks_ms()</code></td><td>пауза потока и монотонный таймер в миллисекундах</td></tr>
     <tr><td><code>argc()</code>, <code>argv(i)</code></td><td>аргументы командной строки</td></tr>
     <tr><td><code>to_int(x)</code>, <code>to_float(x)</code></td><td>приведение</td></tr>
     <tr><td><code>sizeof(T)</code>, <code>cast&lt;T&gt;(x)</code></td><td>размер и приведение типа</td></tr>

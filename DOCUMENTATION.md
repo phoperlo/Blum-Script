@@ -189,7 +189,7 @@ blumsc hex    <file.blm>
 Начинаются с латинской буквы или `_`, далее буквы, цифры, `_`. Регистрозависимы.
 
 ### Ключевые слова
-`let`, `var`, `func`, `if`, `else`, `while`, `for`, `do`, `switch`, `case`, `default`, `return`, `break`, `continue`, `true`, `false`, `null`, `struct`, `enum`, `import`, `asm`, `sizeof`, `cast`, `and`, `or`, `not`.
+`let`, `var`, `func`, `if`, `else`, `while`, `for`, `do`, `switch`, `case`, `default`, `return`, `break`, `continue`, `defer`, `true`, `false`, `null`, `struct`, `enum`, `import`, `asm`, `sizeof`, `cast`, `and`, `or`, `not`.
 
 ### Операторы
 `+  -  *  /  %` — арифметика
@@ -422,6 +422,22 @@ return 0;
 return x + 1;
 ```
 
+### defer
+```blumscript
+func load(path: string) -> int {
+    let f: *void = open(path, 0);
+    if (f == null) { return -1; }
+    defer close(f);
+
+    let buf: *byte = cast<*byte>(malloc(4096));
+    defer free(buf);
+
+    let n: int = read(f, buf, 4096);
+    return n; // сначала вычислится n, затем выполнятся free(buf) и close(f) в порядке LIFO
+}
+```
+Оператор `defer stmt;` (или `defer { ... }`) откладывает выполнение до выхода из текущего блока `{ ... }`, цикла (при `break`/`continue`), `switch` (`break`) или функции (`return`). Выражение внутри `return expr;` вычисляется **до** выполнения отложенных операторов. Использовать `return`/`break`/`continue` внутри самого `defer` запрещено.
+
 ### Блок
 ```blumscript
 {
@@ -645,7 +661,7 @@ free(buf);
 
 ## 14. Встроенные функции и рантайм
 
-Рантайм написан машинным кодом тем же эмиттером (`src/runtime.rs`) и линкуется в `.text` каждой программы. Внешние зависимости — только `kernel32.dll`: `GetStdHandle`, `WriteFile`, `ReadFile`, `ExitProcess`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`, `CreateFileA`, `CloseHandle`, `GetFileSizeEx`.
+Рантайм написан машинным кодом тем же эмиттером (`src/runtime.rs` / `selfhost/runtime.blm`) и линкуется в `.text` каждой программы. Внешние зависимости — только `kernel32.dll`: `GetStdHandle`, `WriteFile`, `ReadFile`, `ExitProcess`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`, `CreateFileA`, `CloseHandle`, `GetFileSizeEx`, `GetCommandLineA`, `GetLastError`, `CreateProcessA`, `WaitForSingleObject`, `GetExitCodeProcess`, `DeleteFileA`, `Sleep`, `GetTickCount64`.
 
 | Функция | Сигнатура | Описание |
 |---------|-----------|----------|
@@ -653,6 +669,9 @@ free(buf);
 | `println(...)` | то же | Синоним `print` |
 | `len(s)` | `(string) -> int` | Длина строки |
 | `strlen(s)` | `(string) -> int` | Длина строки |
+| `s1 + s2`, `s += s2` | `(string, string) -> string` | Конкатенация строк в heap |
+| `substr(s, start, len)` | `(string, int, int) -> string` | Подстрока в heap (с защитой границ) |
+| `str_find(haystack, needle)` | `(string, string) -> int` | Индекс первого вхождения `needle` в `haystack` или `-1` |
 | `malloc(size)` | `(int) -> *void` | `HeapAlloc(GetProcessHeap(), 0, size)` |
 | `free(ptr)` | `(ptr) -> void` | `HeapFree(GetProcessHeap(), 0, ptr)` — безопасен для `null` |
 | `to_int(x)` | `(любое) -> int` | Для `float` — `cvttsd2si` (усечение к нулю, как в C); для остальных значение уже 64-битное |
@@ -665,6 +684,17 @@ free(buf);
 | `write(fd, buf, len)` | `(*void \| int, *byte \| string, int) -> int` | Пишет `len` байт; `1`/`2` поддерживаются как stdout/stderr, возвращает число записанных байт |
 | `file_size(fd)` | `(*void \| int) -> int` | Размер файла по открытому дескриптору от `open` (`GetFileSizeEx`); передача строки запрещена компилятором |
 | `close(fd)` | `(*void \| int) -> void` | `CloseHandle` |
+| `read_bytes(path, out_len)` | `(string, *int) -> *byte` | Читает весь файл целиком с диска (любые бинарные байты, вкл. `\0`), пишет размер в `*out_len` и возвращает heap-буфер (`free`) или `null` |
+| `read_file(path)` | `(string) -> string` | Читает существующий файл в нуль-терминированную heap-строку (`free`) или `""` при ошибке |
+| `write_bytes(path, ptr, len)` | `(string, *byte \| string, int) -> bool` | Создаёт/перезаписывает файл `path` ровно `len` байтами из `ptr` |
+| `file_exists(path)` | `(string) -> bool` | Проверяет существование файла на диске |
+| `delete_file(path)` | `(string) -> bool` | Удаляет файл с диска (`DeleteFileA` / `unlink`) |
+| `exec(cmd)` | `(string) -> int` | Запускает дочерний процесс, ждёт завершения и возвращает его exit-код (или `-1`) |
+| `spawn(cmd)` | `(string) -> int` | Запускает дочерний процесс асинхронно и возвращает дескриптор/PID (`0`/`-1` при ошибке) |
+| `wait(handle)` | `(int) -> int` | Ожидает завершения процесса от `spawn` и возвращает его exit-код |
+| `exit(code)` | `(int) -> void` | Немедленно завершает текущий процесс с кодом `code` |
+| `sleep_ms(ms)` | `(int) -> void` | Приостанавливает поток на `ms` миллисекунд (`Sleep` / `nanosleep`) |
+| `ticks_ms()` | `() -> int` | Монотонный счётчик времени в миллисекундах (`GetTickCount64` / `clock_gettime`) |
 | `va_int(i)` | `(int) -> int` | Позиционный слот `i` вариативной функции: `[rbp + 16 + 8*i]` (см. §11.1) |
 | `va_float(i)` | `(int) -> float` | То же, но читает слот как `double` |
 | `memcpy(dst, src, n)` | `(ptr, ptr, int) -> ptr` | Копирует `n` байт, возвращает `dst` |

@@ -1061,6 +1061,14 @@ func parse_stmt(p: *Parser) -> *StmtNode {
         p_expect(p, TOK_SEMI);
         return mk_stmt(p->arena, ST_BREAK);
     }
+    if (k == TOK_DEFER) {
+        p_advance(p);
+        let inner: *StmtNode = parse_stmt(p);
+        if (p->has_error) { return null; }
+        let s: *StmtNode = mk_stmt(p->arena, ST_DEFER);
+        s->init_stmt = inner;
+        return s;
+    }
     if (k == TOK_CONTINUE) {
         p_advance(p);
         p_expect(p, TOK_SEMI);

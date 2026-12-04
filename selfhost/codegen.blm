@@ -33,6 +33,10 @@ struct Codegen {
     depth: int;
     breaks: PtrVec;
     continues: PtrVec;
+    defers: PtrVec;
+    break_defers: PtrVec;
+    continue_defers: PtrVec;
+    defer_depth: int;
     cur_ret: *TypeInfo;
     cur_ret_ptr: int;
     cur_variadic: bool;
@@ -69,6 +73,10 @@ func cg_new(a: *Arena) -> Codegen {
         depth: 0,
         breaks: vec_new(16),
         continues: vec_new(16),
+        defers: vec_new(16),
+        break_defers: vec_new(16),
+        continue_defers: vec_new(16),
+        defer_depth: 0,
         cur_ret: ty_prim(a, TY_VOID),
         cur_ret_ptr: 0,
         cur_variadic: false,
@@ -361,13 +369,15 @@ func cg_collect_fns(cg: *Codegen, prog: *PtrVec) -> bool {
 }
 
 func cg_type_of_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
-    if (str_eq(name, "print") || str_eq(name, "println") || str_eq(name, "free") || str_eq(name, "close")) {
+    if (str_eq(name, "print") || str_eq(name, "println") || str_eq(name, "free") ||
+        str_eq(name, "close") || str_eq(name, "exit") || str_eq(name, "sleep_ms")) {
         return ty_prim(cg->arena, TY_VOID);
     }
     if (str_eq(name, "len") || str_eq(name, "strlen") || str_eq(name, "memcmp") ||
         str_eq(name, "strcmp") || str_eq(name, "to_int") || str_eq(name, "read_int") ||
         str_eq(name, "argc") || str_eq(name, "read") || str_eq(name, "write") ||
-        str_eq(name, "file_size") || str_eq(name, "va_int")) {
+        str_eq(name, "file_size") || str_eq(name, "va_int") || str_eq(name, "exec") ||
+        str_eq(name, "wait") || str_eq(name, "ticks_ms") || str_eq(name, "str_find")) {
         return ty_prim(cg->arena, TY_INT);
     }
     if (str_eq(name, "to_float") || str_eq(name, "va_float")) {
@@ -376,10 +386,18 @@ func cg_type_of_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
     if (str_eq(name, "read_char")) {
         return ty_prim(cg->arena, TY_CHAR);
     }
-    if (str_eq(name, "strcpy") || str_eq(name, "read_str") || str_eq(name, "argv")) {
+    if (str_eq(name, "write_bytes") || str_eq(name, "file_exists") || str_eq(name, "delete_file")) {
+        return ty_prim(cg->arena, TY_BOOL);
+    }
+    if (str_eq(name, "strcpy") || str_eq(name, "read_str") || str_eq(name, "argv") ||
+        str_eq(name, "read_file") || str_eq(name, "substr")) {
         return ty_prim(cg->arena, TY_STRING);
     }
-    if (str_eq(name, "malloc") || str_eq(name, "memcpy") || str_eq(name, "memset") || str_eq(name, "open")) {
+    if (str_eq(name, "read_bytes")) {
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_BYTE));
+    }
+    if (str_eq(name, "malloc") || str_eq(name, "memcpy") || str_eq(name, "memset") ||
+        str_eq(name, "open") || str_eq(name, "spawn")) {
         return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
     }
     var ptr: int = 0;
@@ -424,6 +442,7 @@ func cg_type_of(cg: *Codegen, e: *ExprNode) -> *TypeInfo {
             if (cg->has_error) { return lt; }
             if (ty_is_pointer(lt)) { return lt; }
             if (ty_is_pointer(rt) && op == OP_ADD) { return rt; }
+            if (op == OP_ADD && lt->kind == TY_STRING && rt->kind == TY_STRING) { return ty_prim(cg->arena, TY_STRING); }
             if (ty_is_float(lt) || ty_is_float(rt)) { return ty_prim(cg->arena, TY_FLOAT); }
             return ty_prim(cg->arena, TY_INT);
         }
@@ -794,6 +813,10 @@ func cg_binary_int_regs(cg: *Codegen, op: int, lt: *TypeInfo, rt: *TypeInfo) -> 
                 cg_scale(cg, RAX, rt);
                 asm_add_rr(&cg->as_, RAX, RDX);
                 return rt;
+            } else if (lt->kind == TY_STRING && rt->kind == TY_STRING) {
+                asm_mov_rr(&cg->as_, RCX, RAX);
+                cg_call_rt(cg, "bs_str_cat");
+                return ty_prim(cg->arena, TY_STRING);
             }
             asm_add_rr(&cg->as_, RAX, RDX);
             return ty_prim(cg->arena, TY_INT);
@@ -1324,6 +1347,107 @@ func cg_call(cg: *Codegen, name: string, args: *PtrVec) -> *TypeInfo {
         cg_call_rt(cg, "bs_file_size");
         return ty_prim(cg->arena, TY_INT);
     }
+    if (str_eq(name, "exit") || str_eq(name, "sleep_ms")) {
+        if (args->len != 1) { return cg_fail(cg, "exit/sleep_ms expects 1 argument"); }
+        let r1: int[1] = [RCX];
+        cg_args_to_regs(cg, args, &r1[0], 1);
+        var hn: string = "bs_sleep_ms";
+        if (str_eq(name, "exit")) { hn = "bs_exit"; }
+        cg_call_rt(cg, hn);
+        return ty_prim(cg->arena, TY_VOID);
+    }
+    if (str_eq(name, "ticks_ms")) {
+        if (args->len != 0) { return cg_fail(cg, "ticks_ms takes no arguments"); }
+        cg_call_rt(cg, "bs_ticks_ms");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "read_bytes")) {
+        if (args->len != 2) { return cg_fail(cg, "read_bytes expects 2 arguments"); }
+        let pt: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, 0)));
+        let ot: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, 1)));
+        if (cg->has_error) { return ty_ptr(cg->arena, ty_prim(cg->arena, TY_BYTE)); }
+        if (pt->kind != TY_STRING) { return cg_fail(cg, "read_bytes() expects string path as 1st argument"); }
+        if (ot->kind != TY_PTR) { return cg_fail(cg, "read_bytes() expects *int or null as 2nd argument"); }
+        let r2: int[2] = [RCX, RDX];
+        cg_args_to_regs(cg, args, &r2[0], 2);
+        cg_call_rt(cg, "bs_read_bytes");
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_BYTE));
+    }
+    if (str_eq(name, "read_file")) {
+        if (args->len != 1) { return cg_fail(cg, "read_file expects 1 argument"); }
+        let pt: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_STRING); }
+        if (pt->kind != TY_STRING) { return cg_fail(cg, "read_file() expects a string path"); }
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_read_file");
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "write_bytes")) {
+        if (args->len != 3) { return cg_fail(cg, "write_bytes expects 3 arguments"); }
+        let pt: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_BOOL); }
+        if (pt->kind != TY_STRING) { return cg_fail(cg, "write_bytes() expects a string path as 1st argument"); }
+        let r3: int[3] = [RCX, RDX, R8];
+        cg_args_to_regs(cg, args, &r3[0], 3);
+        cg_call_rt(cg, "bs_write_bytes");
+        return ty_prim(cg->arena, TY_BOOL);
+    }
+    if (str_eq(name, "file_exists") || str_eq(name, "delete_file")) {
+        if (args->len != 1) { return cg_fail(cg, "file_exists/delete_file expects 1 argument"); }
+        let pt: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_BOOL); }
+        if (pt->kind != TY_STRING) { return cg_fail(cg, "expected a string path"); }
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        var hn: string = "bs_delete_file";
+        if (str_eq(name, "file_exists")) { hn = "bs_file_exists"; }
+        cg_call_rt(cg, hn);
+        return ty_prim(cg->arena, TY_BOOL);
+    }
+    if (str_eq(name, "exec") || str_eq(name, "spawn")) {
+        if (args->len != 1) { return cg_fail(cg, "exec/spawn expects 1 argument"); }
+        let ct: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_INT); }
+        if (ct->kind != TY_STRING) { return cg_fail(cg, "exec/spawn expects a string command"); }
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        if (str_eq(name, "exec")) {
+            cg_call_rt(cg, "bs_exec");
+            return ty_prim(cg->arena, TY_INT);
+        }
+        cg_call_rt(cg, "bs_spawn");
+        return ty_ptr(cg->arena, ty_prim(cg->arena, TY_VOID));
+    }
+    if (str_eq(name, "wait")) {
+        if (args->len != 1) { return cg_fail(cg, "wait expects 1 argument"); }
+        let ht: *TypeInfo = cg_expr(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_INT); }
+        if (ht->kind != TY_INT && ht->kind != TY_UINT && ht->kind != TY_PTR) {
+            return cg_fail(cg, "wait() expects a process handle (*void or int)");
+        }
+        asm_mov_rr(&cg->as_, RCX, RAX);
+        cg_call_rt(cg, "bs_wait");
+        return ty_prim(cg->arena, TY_INT);
+    }
+    if (str_eq(name, "substr")) {
+        if (args->len != 3) { return cg_fail(cg, "substr expects 3 arguments"); }
+        let st: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, 0)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_STRING); }
+        if (st->kind != TY_STRING) { return cg_fail(cg, "substr() expects a string as 1st argument"); }
+        let r3: int[3] = [RCX, RDX, R8];
+        cg_args_to_regs(cg, args, &r3[0], 3);
+        cg_call_rt(cg, "bs_substr");
+        return ty_prim(cg->arena, TY_STRING);
+    }
+    if (str_eq(name, "str_find")) {
+        if (args->len != 2) { return cg_fail(cg, "str_find expects 2 arguments"); }
+        let at: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, 0)));
+        let bt: *TypeInfo = cg_type_of(cg, cast<*ExprNode>(vec_get(args, 1)));
+        if (cg->has_error) { return ty_prim(cg->arena, TY_INT); }
+        if (at->kind != TY_STRING || bt->kind != TY_STRING) { return cg_fail(cg, "str_find() expects two strings"); }
+        let r2: int[2] = [RCX, RDX];
+        cg_args_to_regs(cg, args, &r2[0], 2);
+        cg_call_rt(cg, "bs_str_find");
+        return ty_prim(cg->arena, TY_INT);
+    }
     return cg_call_user(cg, name, args);
 }
 
@@ -1675,13 +1799,52 @@ func cg_jump_if_false(cg: *Codegen, cond: *ExprNode, target: int) {
 
 // ---------------- statements & functions ----------------
 
+func cg_has_defers_from(cg: *Codegen, from_depth: int) -> bool {
+    for (var i: int = from_depth; i < cg->defers.len; i++) {
+        let layer: *PtrVec = cast<*PtrVec>(vec_get(&cg->defers, i));
+        if (layer->len > 0) { return true; }
+    }
+    return false;
+}
+
+func cg_unwind_defers(cg: *Codegen, from_depth: int) {
+    if (from_depth >= cg->defers.len) { return; }
+    cg->defer_depth++;
+    var li: int = cg->defers.len - 1;
+    while (li >= from_depth && !cg->has_error) {
+        let layer: *PtrVec = cast<*PtrVec>(vec_get(&cg->defers, li));
+        if (layer->len > 0) {
+            var copy: PtrVec = vec_new(layer->len);
+            for (var k: int = 0; k < layer->len; k++) {
+                vec_push(&copy, vec_get(layer, k));
+            }
+            var j: int = copy.len - 1;
+            while (j >= 0 && !cg->has_error) {
+                cg_stmt(cg, cast<*StmtNode>(vec_get(&copy, j)));
+                j--;
+            }
+            vec_free(&copy);
+        }
+        li--;
+    }
+    cg->defer_depth--;
+}
+
 func cg_stmts(cg: *Codegen, list: *PtrVec) {
     cg_push_scope(cg);
+    let layer: *PtrVec = cast<*PtrVec>(arena_alloc(cg->arena, sizeof(PtrVec)));
+    *layer = vec_new(4);
+    vec_push(&cg->defers, cast<int>(layer));
     for (var i: int = 0; i < list->len; i++) {
         let s: *StmtNode = cast<*StmtNode>(vec_get(list, i));
         cg_stmt(cg, s);
         if (cg->has_error) { break; }
     }
+    if (!cg->has_error) {
+        cg_unwind_defers(cg, cg->defers.len - 1);
+    }
+    let popped: *PtrVec = cast<*PtrVec>(vec_pop(&cg->defers));
+    vec_free(popped);
     cg_pop_scope(cg);
 }
 
@@ -1755,7 +1918,11 @@ func cg_stmt(cg: *Codegen, s: *StmtNode) {
             cg_jump_if_false(cg, s->expr, end);
             vec_push(&cg->breaks, end);
             vec_push(&cg->continues, top);
+            vec_push(&cg->break_defers, cg->defers.len);
+            vec_push(&cg->continue_defers, cg->defers.len);
             cg_stmts(cg, &s->body);
+            vec_pop(&cg->break_defers);
+            vec_pop(&cg->continue_defers);
             vec_pop(&cg->breaks);
             vec_pop(&cg->continues);
             asm_jmp(&cg->as_, top);
@@ -1769,7 +1936,11 @@ func cg_stmt(cg: *Codegen, s: *StmtNode) {
             asm_bind(&cg->as_, top);
             vec_push(&cg->breaks, end);
             vec_push(&cg->continues, cont);
+            vec_push(&cg->break_defers, cg->defers.len);
+            vec_push(&cg->continue_defers, cg->defers.len);
             cg_stmts(cg, &s->body);
+            vec_pop(&cg->break_defers);
+            vec_pop(&cg->continue_defers);
             vec_pop(&cg->breaks);
             vec_pop(&cg->continues);
             asm_bind(&cg->as_, cont);
@@ -1789,7 +1960,11 @@ func cg_stmt(cg: *Codegen, s: *StmtNode) {
                 cg_jump_if_false(cg, s->expr, end);
                 vec_push(&cg->breaks, end);
                 vec_push(&cg->continues, upd);
+                vec_push(&cg->break_defers, cg->defers.len);
+                vec_push(&cg->continue_defers, cg->defers.len);
                 cg_stmts(cg, &s->body);
+                vec_pop(&cg->break_defers);
+                vec_pop(&cg->continue_defers);
                 vec_pop(&cg->breaks);
                 vec_pop(&cg->continues);
                 asm_bind(&cg->as_, upd);
@@ -1835,7 +2010,9 @@ func cg_stmt(cg: *Codegen, s: *StmtNode) {
                 let sc: *SwitchCaseNode = cast<*SwitchCaseNode>(vec_get(&s->cases, i));
                 asm_bind(&cg->as_, vec_get(&labels, i));
                 vec_push(&cg->breaks, end);
+                vec_push(&cg->break_defers, cg->defers.len);
                 cg_stmts(cg, &sc->body);
+                vec_pop(&cg->break_defers);
                 vec_pop(&cg->breaks);
             }
             asm_bind(&cg->as_, end);
@@ -1843,9 +2020,11 @@ func cg_stmt(cg: *Codegen, s: *StmtNode) {
             break;
         }
         case ST_RETURN: {
+            if (cg->defer_depth > 0) { cg_fail(cg, "`return` inside `defer` is not supported"); return; }
             let rt: *TypeInfo = cg->cur_ret;
             let rsz: int = cg_size_of(cg, rt);
             let by_ref: bool = ty_is_aggregate(rt) && rsz > 8;
+            let has_defers: bool = cg_has_defers_from(cg, 0);
             if (s->expr != null) {
                 let vt: *TypeInfo = cg_expr(cg, s->expr);
                 if (cg->has_error) { return; }
@@ -1854,24 +2033,54 @@ func cg_stmt(cg: *Codegen, s: *StmtNode) {
                     asm_load(&cg->as_, RDI, RBP, -cg->cur_ret_ptr);
                     asm_mov_imm64(&cg->as_, RCX, rsz);
                     asm_rep_movsb(&cg->as_);
+                    if (has_defers) { cg_unwind_defers(cg, 0); }
                     asm_load(&cg->as_, RAX, RBP, -cg->cur_ret_ptr);
                 } else {
                     cg_coerce_to(cg, vt, rt);
+                    if (has_defers) {
+                        let tmp: int = cg_alloc(cg, 8);
+                        if (ty_is_float(rt)) {
+                            asm_movsd_mem_xmm(&cg->as_, RBP, -tmp, XMM0);
+                            cg_unwind_defers(cg, 0);
+                            asm_movsd_xmm_mem(&cg->as_, XMM0, RBP, -tmp);
+                        } else {
+                            asm_store(&cg->as_, RBP, -tmp, RAX);
+                            cg_unwind_defers(cg, 0);
+                            asm_load(&cg->as_, RAX, RBP, -tmp);
+                        }
+                    }
                 }
             } else {
+                if (has_defers) { cg_unwind_defers(cg, 0); }
                 asm_mov_imm64(&cg->as_, RAX, 0);
             }
             asm_leave(&cg->as_);
             asm_ret(&cg->as_);
             break;
         }
-        case ST_BREAK:
+        case ST_BREAK: {
+            if (cg->defer_depth > 0) { cg_fail(cg, "`break` inside `defer` is not supported"); return; }
             if (cg->breaks.len == 0) { cg_fail(cg, "break outside of a loop"); return; }
+            var bd: int = cg->defers.len;
+            if (cg->break_defers.len > 0) { bd = vec_get(&cg->break_defers, cg->break_defers.len - 1); }
+            cg_unwind_defers(cg, bd);
             asm_jmp(&cg->as_, vec_get(&cg->breaks, cg->breaks.len - 1));
             break;
-        case ST_CONTINUE:
+        }
+        case ST_CONTINUE: {
+            if (cg->defer_depth > 0) { cg_fail(cg, "`continue` inside `defer` is not supported"); return; }
             if (cg->continues.len == 0) { cg_fail(cg, "continue outside of a loop"); return; }
+            var cd: int = cg->defers.len;
+            if (cg->continue_defers.len > 0) { cd = vec_get(&cg->continue_defers, cg->continue_defers.len - 1); }
+            cg_unwind_defers(cg, cd);
             asm_jmp(&cg->as_, vec_get(&cg->continues, cg->continues.len - 1));
+            break;
+        }
+        case ST_DEFER:
+            if (cg->defers.len > 0 && s->init_stmt != null) {
+                let top: *PtrVec = cast<*PtrVec>(vec_get(&cg->defers, cg->defers.len - 1));
+                vec_push(top, cast<int>(s->init_stmt));
+            }
             break;
         case ST_EXPR:
             cg_expr(cg, s->expr);
@@ -2040,6 +2249,10 @@ func cg_emit_fn(cg: *Codegen, f: *StmtNode) {
     cg->cur_variadic = f->variadic;
     cg->breaks.len = 0;
     cg->continues.len = 0;
+    cg->defers.len = 0;
+    cg->break_defers.len = 0;
+    cg->continue_defers.len = 0;
+    cg->defer_depth = 0;
     cg_push_scope(cg);
 
     let rsz: int = cg_size_of(cg, f->ty);

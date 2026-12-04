@@ -138,6 +138,7 @@ pub enum Stmt {
     Return(Option<Expr>),
     Break,
     Continue,
+    Defer(Box<Stmt>),
     Expr(Expr),
     Block(Vec<Stmt>),
     Asm(String),

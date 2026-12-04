@@ -83,6 +83,7 @@ enum StmtKind {
     ST_RETURN,
     ST_BREAK,
     ST_CONTINUE,
+    ST_DEFER,
     ST_EXPR,
     ST_BLOCK,
     ST_ASM,
@@ -176,6 +177,9 @@ func dump_stmts(stmts: *PtrVec, indent: int) {
                 break;
             case ST_CONTINUE:
                 print("  Continue");
+                break;
+            case ST_DEFER:
+                print("  Defer");
                 break;
             case ST_ASM:
                 print("  Asm(...)");

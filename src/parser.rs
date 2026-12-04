@@ -184,6 +184,11 @@ impl Parser {
                 self.expect(&Tok::Semi)?;
                 Ok(Stmt::Continue)
             }
+            Tok::Defer => {
+                self.advance();
+                let inner = self.parse_stmt()?;
+                Ok(Stmt::Defer(Box::new(inner)))
+            }
             Tok::AsmRaw(raw) => {
                 self.advance();
                 Ok(Stmt::Asm(raw))

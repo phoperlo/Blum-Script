@@ -28,6 +28,12 @@ pub const I_CLOSEHANDLE: u32 = 8;
 pub const I_GETFILESIZEEX: u32 = 9;
 pub const I_GETCOMMANDLINEW: u32 = 10;
 pub const I_WIDECHARTOMULTIBYTE: u32 = 11;
+pub const I_CREATEPROCESSA: u32 = 12;
+pub const I_WAITFORSINGLEOBJECT: u32 = 13;
+pub const I_GETEXITCODEPROCESS: u32 = 14;
+pub const I_DELETEFILEA: u32 = 15;
+pub const I_SLEEP: u32 = 16;
+pub const I_GETTICKCOUNT64: u32 = 17;
 
 pub const IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "GetStdHandle"),
@@ -42,6 +48,12 @@ pub const IMPORTS: &[(&str, &str)] = &[
     ("kernel32.dll", "GetFileSizeEx"),
     ("kernel32.dll", "GetCommandLineW"),
     ("kernel32.dll", "WideCharToMultiByte"),
+    ("kernel32.dll", "CreateProcessA"),
+    ("kernel32.dll", "WaitForSingleObject"),
+    ("kernel32.dll", "GetExitCodeProcess"),
+    ("kernel32.dll", "DeleteFileA"),
+    ("kernel32.dll", "Sleep"),
+    ("kernel32.dll", "GetTickCount64"),
 ];
 
 /// Size of the runtime-managed prefix in `.data`.
