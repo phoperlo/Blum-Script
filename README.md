@@ -1,16 +1,16 @@
 ﻿# BlumScript
 
-Компилируемый язык с английскими ключевыми словами и возможностями C: от высокоуровневых функций и структур до указателей, `malloc/free`, `sizeof`, `cast<T>` и сырых вставок машинного кода. Написан на Rust и **сам генерирует x86-64 машинный код и PE32+ / ELF64 образы** — без C, без ассемблера, без LLVM, без внешнего линковщика. На Windows это `.exe`, на Linux — статический ELF, который общается с ядром напрямую через `syscall`.
+Самодостаточный компилируемый язык с английскими ключевыми словами и возможностями C: от высокоуровневых функций, структур и `defer` до указателей, `malloc/free`, `sizeof`, `cast<T>`, подпроцессов и вставок машинного кода `asm { ... }`. Компилятор полностью **написан на самом BlumScript (`selfhost/`)** и сам генерирует x86-64 машинный код и образы `PE32+` / `ELF64` / `COFF` — без C, без ассемблера, без LLVM и без Rust при обычной разработке. На Windows это `.exe`/`.dll`, на Linux — статический ELF, общающийся с ядром напрямую через `syscall`.
 
-## Сборка компилятора
+## Сборка компилятора (Self-Hosted, без Rust)
 
 ```powershell
-cargo build --release
+.\bootstrap.ps1
 ```
 
-Бинарник: `target\release\blumsc.exe`.
+Собирает `target\release\blumsc_self.exe` из `selfhost\main.blm`, проверяет трёхэтапный fixpoint (`stage2 == stage3` по SHA-256) и прогоняет self-hosted тесты.
 
-Нужен только Rust. C-компилятор и линковщик не требуются: бэкенд пишет байты инструкций и собирает образ сам.
+> Реализация в `src/` на Rust переведена в статус **Legacy Stage0 (deprecated, выводится из проекта)** и используется только как крайний fallback при холодном старте без установленного `blumsc` (`.\bootstrap.ps1 -SeedRust`).
 
 ## Быстрый старт
 
@@ -172,20 +172,18 @@ site/index.html
 
 Откройте файл в браузере. Разделы: введение, установка, первая программа, переменные и типы, операторы, условия и циклы, функции, структуры, указатели и память, импорты и `asm`, песочница, шпаргалка.
 
-## Установщик (две раздельные редакции)
+## Установщик
 
-Компилятор поставляется в двух независимых графических установщиках (в каждом устанавливается **только один** бинарник `bin\blumsc.exe`):
+Основной установщик поставляет чистый **Self-Hosted** компилятор без зависимости от Rust (`bin\blumsc.exe` + `selfhost/*.blm`, документация, примеры, обучающий сайт):
 
-- **`BlumScript-1.1.0-SelfHosted-Setup.exe`** *(рекомендуется)* — полностью self-hosted компилятор (написан на BlumScript, не зависит от Rust) + исходники `selfhost/*.blm`, документация, примеры и сайт;
-- **`BlumScript-1.1.0-Rust-Setup.exe`** — начальная реализация `Stage0` на Rust (для разработки, сравнения и первичного bootstrap).
+- **`BlumScript-1.1.0-SelfHosted-Setup.exe`** — рекомендуемый установщик (не требует прав администратора и Rust, добавляет `bin` в `PATH`, создаёт ярлыки и запись в «Приложения и возможности»).
 
-Оба мастера не требуют прав администратора, добавляют `bin` в пользовательский `PATH` (`WM_SETTINGCHANGE`), создают ярлыки в меню «Пуск» и регистрируются в «Приложения и возможности».
-
-Сборка обоих пакетов:
+Устаревший `BlumScript-1.1.0-Rust-Setup.exe` (**Legacy Stage0**, deprecated) собирается только при явном флаге `.\installer\package.ps1 -IncludeRust`.
 
 ```
+bootstrap.ps1                # основная сборка и проверка selfhost (stage2 == stage3) без Rust
 installer/BlumScriptSetup.cs # исходник Windows GUI-мастера (.NET 4.x WinForms)
-installer/package.ps1        # собирает dist/selfhosted, dist/rust, оба Setup.exe и zip
+installer/package.ps1        # по умолчанию пакует только SelfHosted; -IncludeRust для legacy Stage0
 installer/install.bat        # запускает BlumScriptSetup.exe (или install.ps1)
 installer/install.ps1        # консольный режим: -Edition SelfHosted|Rust, -NoPath, -Build, -Open
 installer/uninstall.ps1      # удаление через PowerShell
@@ -197,40 +195,19 @@ installer/uninstall.ps1      # удаление через PowerShell
 
 ```
 blumscript_rust/
-├── Cargo.toml
+├── VERSION           # единый файл версии (1.1.0)
+├── bootstrap.ps1     # self-hosted сборка stage1->stage2==stage3 и проверки без Rust
 ├── DOCUMENTATION.md
 ├── LINUX_HANDOFF.md
 ├── README.md
 ├── ROADMAP.md
-├── src/
-│   ├── main.rs       # CLI (run, build, check, tokens, ast, hex)
-│   ├── lexer.rs      # токенизация и номера строк
-│   ├── ast.rs        # AST
-│   ├── parser.rs     # рекурсивный спуск, проверка mutability (`let`)
-│   ├── types.rs      # система типов
-│   ├── x64.rs        # кодировщик инструкций x86-64, метки, фиксапы
-│   ├── inline_asm.rs # двухпроходный текстовый и raw-hex inline-ассемблер
-│   ├── ir.rs         # трёхадресное IR: инструкции, терминаторы, блоки, Builder
-│   ├── irgen.rs      # AST → IR: типы, места, агрегаты, вызовы, builtins
-│   ├── opt.rs        # оптимизации IR
-│   ├── regalloc.rs   # линейный скан, клоббер-маски, спиллы
-│   ├── ircg.rs       # IR → x86-64: пролог/эпилог, вызовы, терминаторы
-│   ├── interp.rs     # интерпретатор IR (`blumsc run` без артефактов)
-│   ├── native.rs     # драйвер проходов + legacy-кодоген (AST → машинный код)
-│   ├── runtime.rs    # рантайм на машинном коде (Windows WinAPI + Linux syscall)
-│   ├── abi.rs        # смещения, индексы IAT, импорты kernel32
-│   ├── pe.rs         # PE32+ writer (.exe и .dll с таблицей экспорта)
-│   ├── coff.rs       # COFF .obj writer
-│   ├── codeview.rs   # CodeView .debug$S для COFF
-│   ├── elf.rs        # ELF64 writer (ET_EXEC и ET_DYN .so)
-│   ├── elfobj.rs     # ELF64 ET_REL .o writer
-│   ├── dwarf.rs      # DWARF v4 (.debug_info/.debug_line/.debug_str)
-│   └── imports.rs    # раскрытие import + запуск образа
-├── tests/            # интеграционные тесты паритета, CLI, I/O, DLL/SO и self-hosting
-├── selfhost/         # полный компилятор BlumScript на самом BlumScript (IR-пайплайн, интерпретатор `run`, `hex`, exe/dll/obj/elf/so/o, inline asm; stage1 -> stage2 == stage3)
+├── selfhost/         # ОСНОВНОЙ компилятор BlumScript на самом BlumScript (23 модуля .blm)
 ├── examples/         # примеры .blm
 ├── site/             # обучающий HTML-сайт с песочницей
-└── installer/        # установщик, деинсталлятор, упаковка
+├── installer/        # установщик, деинсталлятор, упаковка
+├── src/              # [LEGACY / DEPRECATED] старая реализация Stage0 на Rust (на выводе)
+├── Cargo.toml        # [LEGACY / DEPRECATED] манифест Stage0 на Rust
+└── tests/            # [LEGACY parity] интеграционные тесты паритета Stage0 vs selfhost
 ```
 
 ## Лицензия

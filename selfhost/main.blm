@@ -74,6 +74,25 @@ func default_out_for_fmt(a: *Arena, input: string, fmt: int) -> string {
     return path_with_ext(a, input, "exe");
 }
 
+func fmt_u64_str(a: *Arena, val: int) -> string {
+    var v: int = val;
+    if (v < 0) { v = -v; }
+    if (v == 0) { return "0"; }
+    var rev: byte[32] = 0;
+    var n: int = 0;
+    while (v > 0 && n < 31) {
+        rev[n] = cast<byte>('0' + (v % 10));
+        v = v / 10;
+        n++;
+    }
+    let out: *byte = arena_alloc(a, n + 1);
+    for (var i: int = 0; i < n; i++) {
+        *(out + i) = rev[n - 1 - i];
+    }
+    *(out + n) = 0;
+    return cast<string>(out);
+}
+
 func print_usage() {
     print("BlumScript self-hosted compiler (blumsc 1.1.0)");
     print("usage:");
@@ -271,11 +290,46 @@ func main() -> int {
     }
 
     if (str_eq(cmd, "run")) {
-        if (!use_ir) {
-            print("error: `run --no-ir` is not supported in selfhost; use `build`");
+        if (!use_ir || ig_has_inline_asm_stmts(&prog)) {
+            var cg: Codegen = cg_new(&arena);
+            cg.target_linux = false;
+            cg.library = false;
+            cg.use_ir = use_ir;
+            cg.dump_ir = dump_ir;
+            if (!cg_compile(&cg, &prog)) {
+                print("error: ", path, ":", cg.cur_line, ": ", cg.error_msg);
+                vec_free(&prog_args);
+                ts_free(&ts);
+                return 1;
+            }
+            let tmp_name: string = str_concat3(&arena, ".blumsc_run_", fmt_u64_str(&arena, ticks_ms()), ".exe");
+            if (!pe_write_exe(tmp_name, &cg.as_, &cg.rdata, &cg.data, cg.entry, &err)) {
+                print("error: ", tmp_name, ": ", err);
+                vec_free(&prog_args);
+                ts_free(&ts);
+                return 1;
+            }
+            var cmdline: ByteBuf = buf_new(128);
+            buf_push(&cmdline, '"');
+            buf_push_str(&cmdline, tmp_name);
+            buf_push(&cmdline, '"');
+            for (var ai: int = 0; ai < prog_args.len; ai++) {
+                let pa: string = cast<string>(vec_get(&prog_args, ai));
+                buf_push_str(&cmdline, " \"");
+                buf_push_str(&cmdline, pa);
+                buf_push(&cmdline, '"');
+            }
+            buf_push(&cmdline, 0);
+            let code: int = exec(cast<string>(cmdline.data));
+            buf_free(&cmdline);
+            delete_file(tmp_name);
             vec_free(&prog_args);
             ts_free(&ts);
-            return 1;
+            if (code < 0) {
+                print("error: failed to execute temporary binary");
+                return 1;
+            }
+            return code;
         }
         var cg: Codegen = cg_new(&arena);
         var ir_mod: IrModule = IrModule {

@@ -1,11 +1,11 @@
 # Установщик BlumScript
 
-Выпускаются две полностью разделённые версии (в каждой — один компилятор `bin\blumsc.exe`):
+Основной поставкой является чистый **Self-Hosted** компилятор (написан на самом BlumScript, без зависимости от Rust):
 
 | Редакция | Установщик | Архив | Что внутри |
 |---|---|---|---|
 | **Self-Hosted** *(основная)* | **`BlumScript-1.1.0-SelfHosted-Setup.exe`** | `blumscript-1.1.0-selfhosted-windows.zip` | `blumsc.exe` (self-hosted, без Rust), `selfhost/*.blm`, docs, examples, site |
-| **Rust Stage0** | `BlumScript-1.1.0-Rust-Setup.exe` | `blumscript-1.1.0-rust-windows.zip` | `blumsc.exe` (собран на Rust), docs, examples, site |
+| **Rust Stage0** *(legacy, deprecated)* | `BlumScript-1.1.0-Rust-Setup.exe` *(только по `-IncludeRust`)* | `blumscript-1.1.0-rust-windows.zip` | устаревшая затравка `Stage0` на Rust, docs, examples, site |
 
 ## 1. Удобный GUI-установщик
 
@@ -41,13 +41,15 @@
 | `-Build` | принудительно пересобрать компилятор |
 | `-Open` | открыть обучающий сайт после установки |
 
-## 3. Упаковка обоих дистрибутивов
+## 3. Упаковка дистрибутива
 
 ```powershell
+# По умолчанию собирает ТОЛЬКО SelfHosted через bootstrap.ps1 (без Rust):
 powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
-```
 
-Соберёт раздельно `..\dist\selfhosted\` и `..\dist\rust\`, оба GUI-установщика (`..\BlumScript-1.1.0-SelfHosted-Setup.exe`, `..\BlumScript-1.1.0-Rust-Setup.exe`) и два zip-архива.
+# Добавить устаревший пакет Rust Stage0 (deprecated):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1 -IncludeRust
+```
 
 ## 4. Удаление
 

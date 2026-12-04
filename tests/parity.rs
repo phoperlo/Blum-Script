@@ -976,6 +976,23 @@ func main() -> int {
     assert!(!bad_def_s0.status.success(), "stage0 must reject return inside defer");
     let bad_def_s2 = run_cmd(s2.path(), &["check", bad_def.path().to_str().unwrap()]);
     assert!(!bad_def_s2.status.success(), "stage2 must reject return inside defer");
+
+    // 6) Verify stage2 `run --no-ir` and `run` on inline `asm {}` work directly without Rust
+    let s2_run_noir = assert_ok(
+        &run_cmd(s2.path(), &["run", hello_str, "--no-ir"]),
+        "stage2 run --no-ir hello",
+    );
+    assert_eq!(s2_run_noir, ref_hello);
+    let asm_ex = repo_root().join("examples").join("asm.blm");
+    let s2_run_asm = assert_ok(
+        &run_cmd(s2.path(), &["run", asm_ex.to_str().unwrap()]),
+        "stage2 run asm.blm",
+    );
+    let s0_run_asm = assert_ok(
+        &run_cmd(Path::new(blumsc()), &["run", asm_ex.to_str().unwrap()]),
+        "stage0 run asm.blm",
+    );
+    assert_eq!(s2_run_asm, s0_run_asm);
 }
 
 #[test]

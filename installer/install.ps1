@@ -59,7 +59,9 @@ if ($Source -ne "") {
     $project = (Resolve-Path $Source).Path
 } else {
     $candidate = Split-Path $scriptDir -Parent
-    if (Test-Path (Join-Path $candidate "Cargo.toml")) { $project = $candidate }
+    if ((Test-Path (Join-Path $candidate "selfhost\main.blm")) -or (Test-Path (Join-Path $candidate "Cargo.toml"))) {
+        $project = $candidate
+    }
 }
 
 $exe = $null
@@ -73,24 +75,31 @@ if (Test-Path $prebuilt) {
     if (-not $project) {
         Fail "cannot find the BlumScript project. Pass -Source <path to blumscript_rust>."
     }
-    if (-not (Test-Path (Join-Path $project "Cargo.toml"))) {
-        Fail "invalid project path (Cargo.toml not found): $project"
-    }
     $assetRoot = $project
-    $exe = Join-Path $project "target\release\blumsc.exe"
-
-    if (-not (Test-Path $exe) -or $Build) {
-        $cargo = Get-Command cargo -ErrorAction SilentlyContinue
-        if (-not $cargo) {
-            Fail "cargo not found in PATH. Install Rust (https://rustup.rs) or use a packaged build."
+    if ($Edition -eq "SelfHosted") {
+        $selfExeSrc = Join-Path $project "target\release\blumsc_self.exe"
+        $bootstrapPs1 = Join-Path $project "bootstrap.ps1"
+        if ((-not (Test-Path $selfExeSrc)) -or $Build) {
+            if (-not (Test-Path $bootstrapPs1)) { Fail "bootstrap.ps1 not found in $project" }
+            Write-Step "building self-hosted compiler (bootstrap.ps1 -SkipTests)..."
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $bootstrapPs1 -SkipTests
+            if ($LASTEXITCODE -ne 0) { Fail "self-hosted bootstrap failed" }
         }
-        Write-Step "building BlumScript compiler (cargo build --release)..."
-        Push-Location $project
-        try {
-            & cargo build --release
-            if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
-        } finally {
-            Pop-Location
+        $exe = $selfExeSrc
+    } else {
+        Write-Host "  WARN -Edition Rust selects deprecated legacy Stage0 compiler." -ForegroundColor Yellow
+        $exe = Join-Path $project "target\release\blumsc.exe"
+        if (-not (Test-Path $exe) -or $Build) {
+            $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+            if (-not $cargo) {
+                Fail "cargo not found in PATH. Use default -Edition SelfHosted or packaged installer."
+            }
+            Write-Step "building legacy Rust Stage0 compiler (cargo build --release)..."
+            Push-Location $project
+            try {
+                & cargo build --release
+                if ($LASTEXITCODE -ne 0) { Fail "cargo build failed" }
+            } finally { Pop-Location }
         }
     }
     if (-not (Test-Path $exe)) {
@@ -127,29 +136,7 @@ if (-not $isSelfHosted -and (Test-Path $selfDir)) {
 }
 
 # ---- choose and copy single blumsc.exe for the selected edition ----
-if (Test-Path $prebuilt) {
-    Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
-} elseif ($isSelfHosted) {
-    $selfMain = Join-Path $project "selfhost\main.blm"
-    $selfExeSrc = Join-Path $project "target\release\blumsc_self.exe"
-    if ((-not (Test-Path $selfExeSrc)) -or $Build) {
-        $s1Exe = Join-Path $project "target\release\blumsc_s1.exe"
-        Write-Step "building self-hosted compiler (stage1 -> blumsc_self.exe)..."
-        Push-Location $project
-        try {
-            & $exe build $selfMain -o $s1Exe
-            if ($LASTEXITCODE -ne 0) { Fail "stage1 selfhost build failed" }
-            & $s1Exe build $selfMain -o $selfExeSrc
-            if ($LASTEXITCODE -ne 0) { Fail "stage2 selfhost build failed" }
-        } finally {
-            Pop-Location
-        }
-        Remove-Item -Force -ErrorAction SilentlyContinue $s1Exe
-    }
-    Copy-Item -Force $selfExeSrc (Join-Path $binDir "blumsc.exe")
-} else {
-    Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
-}
+Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
 Write-Ok "compiler ($editionLabel): $binDir\blumsc.exe"
 
 if ($isSelfHosted) {
@@ -192,8 +179,11 @@ if (Test-Path $uninstallSrc) {
 
 # ---- version file ----
 $version = "1.1.0"
+$versionPath   = if ($project) { Join-Path $project "VERSION" } else { "" }
 $cargoTomlPath = if ($project) { Join-Path $project "Cargo.toml" } else { "" }
-if ($cargoTomlPath -and (Test-Path $cargoTomlPath)) {
+if ($versionPath -and (Test-Path $versionPath)) {
+    $version = (Get-Content -Raw $versionPath).Trim()
+} elseif ($cargoTomlPath -and (Test-Path $cargoTomlPath)) {
     $rawToml = Get-Content -Raw $cargoTomlPath
     if ($rawToml -match '(?m)^version\s*=\s*"([^"]+)"') { $version = $Matches[1] }
 }

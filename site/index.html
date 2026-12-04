@@ -232,22 +232,20 @@
 
 <section id="install">
   <h2>Установка</h2>
-  <p>Компилятор самодостаточен (<code>selfhost/main.blm</code>), а начальная затравка (<code>stage0</code>) собирается на Rust:</p>
+  <p>Компилятор полностью переписан на самом BlumScript (<code>selfhost/main.blm</code>) и больше не требует Rust при наличии установленного <code>blumsc</code>:</p>
   <ul>
-    <li>Rust и <code>cargo</code> (для первичной сборки <code>stage0</code>);</li>
-    <li>Windows x64 (или Linux x64 / кросс-компиляция под <code>elf</code>/<code>so</code>/<code>elfobj</code>).</li>
+    <li>Windows x64 (или Linux x64 / кросс-компиляция под <code>elf</code>/<code>so</code>/<code>elfobj</code>);</li>
+    <li>Rust и <code>cargo</code> нужны только как устаревший (<em>deprecated</em>) fallback для самого первого холодного старта (<code>-SeedRust</code>).</li>
   </ul>
-  <h3>Сборка из исходников и self-hosting</h3>
+  <h3>Сборка из исходников (Self-Hosted, без Rust)</h3>
   <div class="code-wrap"><pre><code>cd blumscript_rust
-cargo build --release
-.\target\release\blumsc.exe build .\selfhost\main.blm -o blumsc_self.exe
-.\blumsc_self.exe build .\selfhost\main.blm -o blumsc_stage2.exe</code></pre></div>
-  <p>Начальный бинарник появится в <code>target\release\blumsc.exe</code>, а <code>blumsc_self.exe</code> компилирует сам себя уже без Rust.</p>
-  <h3>Установщик Windows (две раздельные версии)</h3>
-  <p>Выбирайте нужную редакцию (в обеих команда в терминале — <code>blumsc</code>):</p>
+.\bootstrap.ps1</code></pre></div>
+  <p>Скрипт соберёт <code>target\release\blumsc_self.exe</code>, проверит трёхэтапный fixpoint (<code>stage2 == stage3</code>) и запустит self-hosted проверки без единого вызова Rust.</p>
+  <h3>Установщик Windows</h3>
+  <p>Основная и рекомендуемая поставка — чистый <strong>Self-Hosted</strong> без зависимости от Rust:</p>
   <ul>
-    <li><strong><code>BlumScript-1.1.0-SelfHosted-Setup.exe</code></strong> <em>(рекомендуется)</em> — независимый self-hosted компилятор без Rust + исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
-    <li><strong><code>BlumScript-1.1.0-Rust-Setup.exe</code></strong> — начальная версия Stage0 на Rust.</li>
+    <li><strong><code>BlumScript-1.1.0-SelfHosted-Setup.exe</code></strong> — основной self-hosted компилятор + исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
+    <li><strong><code>BlumScript-1.1.0-Rust-Setup.exe</code></strong> — <em>Legacy Stage0 (deprecated, на выводе)</em>, собирается только флагом <code>-IncludeRust</code>.</li>
   </ul>
   <p>Мастер без прав администратора обновит пользовательский <code>PATH</code>, создаст ярлыки в меню «Пуск» и запись в «Приложения и возможности».</p>
   <div class="code-wrap"><pre><code>.\BlumScript-1.1.0-SelfHosted-Setup.exe
