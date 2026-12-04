@@ -171,20 +171,22 @@ site/index.html
 
 Откройте файл в браузере. Разделы: введение, установка, первая программа, переменные и типы, операторы, условия и циклы, функции, структуры, указатели и память, импорты и `asm`, песочница, шпаргалка.
 
-## Установщик
+## Установщик (две раздельные редакции)
 
-Для Windows есть полноценный графический мастер установки **`BlumScript-1.1.0-Setup.exe`** (единый `.exe` со встроенным архивом: не требует Rust, админ-прав и консоли):
-- устанавливает `blumsc.exe`, self-hosted `blumsc_self.exe`, исходники `selfhost/*.blm`, документацию, примеры и локальный сайт;
-- даёт выбрать каталог установки (по умолчанию `%LOCALAPPDATA%\BlumScript`), настраивает пользовательский `PATH` (`WM_SETTINGCHANGE`);
-- создаёт ярлыки в меню «Пуск» и регистрирует приложение в «Приложения и возможности» для удаления в один клик.
+Компилятор поставляется в двух независимых графических установщиках (в каждом устанавливается **только один** бинарник `bin\blumsc.exe`):
 
-Сборка установщика и архива:
+- **`BlumScript-1.1.0-SelfHosted-Setup.exe`** *(рекомендуется)* — полностью self-hosted компилятор (написан на BlumScript, не зависит от Rust) + исходники `selfhost/*.blm`, документация, примеры и сайт;
+- **`BlumScript-1.1.0-Rust-Setup.exe`** — начальная реализация `Stage0` на Rust (для разработки, сравнения и первичного bootstrap).
+
+Оба мастера не требуют прав администратора, добавляют `bin` в пользовательский `PATH` (`WM_SETTINGCHANGE`), создают ярлыки в меню «Пуск» и регистрируются в «Приложения и возможности».
+
+Сборка обоих пакетов:
 
 ```
 installer/BlumScriptSetup.cs # исходник Windows GUI-мастера (.NET 4.x WinForms)
-installer/package.ps1        # собирает dist/, BlumScript-1.1.0-Setup.exe и zip
+installer/package.ps1        # собирает dist/selfhosted, dist/rust, оба Setup.exe и zip
 installer/install.bat        # запускает BlumScriptSetup.exe (или install.ps1)
-installer/install.ps1        # консольный режим: -Source, -NoPath, -Build, -Open
+installer/install.ps1        # консольный режим: -Edition SelfHosted|Rust, -NoPath, -Build, -Open
 installer/uninstall.ps1      # удаление через PowerShell
 ```
 

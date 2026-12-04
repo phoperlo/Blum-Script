@@ -243,16 +243,16 @@ cargo build --release
 .\target\release\blumsc.exe build .\selfhost\main.blm -o blumsc_self.exe
 .\blumsc_self.exe build .\selfhost\main.blm -o blumsc_stage2.exe</code></pre></div>
   <p>Начальный бинарник появится в <code>target\release\blumsc.exe</code>, а <code>blumsc_self.exe</code> компилирует сам себя уже без Rust.</p>
-  <h3>Установщик Windows (GUI-мастер)</h3>
-  <p>Скачайте и запустите <code>BlumScript-1.1.0-Setup.exe</code> (либо соберите из исходников через <code>installer\package.ps1</code>). Мастер установки без прав администратора и без Rust:</p>
+  <h3>Установщик Windows (две раздельные версии)</h3>
+  <p>Выбирайте нужную редакцию (в обеих команда в терминале — <code>blumsc</code>):</p>
   <ul>
-    <li>установит <code>blumsc.exe</code>, self-hosted <code>blumsc_self.exe</code>, <code>selfhost\*.blm</code>, документацию, примеры и этот сайт в выбранную папку (по умолчанию <code>%LOCALAPPDATA%\BlumScript</code>);</li>
-    <li>добавит <code>bin</code> в пользовательский <code>PATH</code>;</li>
-    <li>создаст ярлыки в меню «Пуск» и запись в «Приложения и возможности» для удобного удаления.</li>
+    <li><strong><code>BlumScript-1.1.0-SelfHosted-Setup.exe</code></strong> <em>(рекомендуется)</em> — независимый self-hosted компилятор без Rust + исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
+    <li><strong><code>BlumScript-1.1.0-Rust-Setup.exe</code></strong> — начальная версия Stage0 на Rust.</li>
   </ul>
-  <div class="code-wrap"><pre><code>.\BlumScript-1.1.0-Setup.exe
+  <p>Мастер без прав администратора обновит пользовательский <code>PATH</code>, создаст ярлыки в меню «Пуск» и запись в «Приложения и возможности».</p>
+  <div class="code-wrap"><pre><code>.\BlumScript-1.1.0-SelfHosted-Setup.exe
 :: тихая установка:
-.\BlumScript-1.1.0-Setup.exe --silent
+.\BlumScript-1.1.0-SelfHosted-Setup.exe --silent
 :: после установки откройте новый терминал:
 blumsc run hello.blm</code></pre></div>
 </section>

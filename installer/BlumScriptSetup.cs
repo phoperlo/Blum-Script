@@ -46,6 +46,62 @@ namespace BlumScriptInstaller
         public const string Version = "1.1.0";
         public const string RegUninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\BlumScript";
 
+        private static string cachedEdition;
+        private static bool? cachedIsSelfHost;
+
+        private static void DetectEdition()
+        {
+            if (cachedEdition != null) return;
+            string ed = null;
+            bool hasSelfSources = false;
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (Stream s = asm.GetManifestResourceStream("payload.zip"))
+                {
+                    if (s != null)
+                    {
+                        using (ZipArchive zip = new ZipArchive(s, ZipArchiveMode.Read))
+                        {
+                            foreach (ZipArchiveEntry e in zip.Entries)
+                            {
+                                string norm = e.FullName.Replace('\\', '/');
+                                if (norm.Equals("edition.txt", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    using (Stream es = e.Open())
+                                    using (StreamReader sr = new StreamReader(es, Encoding.UTF8))
+                                    {
+                                        ed = sr.ReadToEnd().Trim();
+                                    }
+                                }
+                                else if (norm.StartsWith("selfhost/", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(e.Name))
+                                {
+                                    hasSelfSources = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(ed))
+                ed = hasSelfSources ? "Self-Hosted" : "Rust Stage0";
+
+            cachedEdition = ed;
+            cachedIsSelfHost = ed.IndexOf("Self", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static string EditionLabel
+        {
+            get { DetectEdition(); return cachedEdition; }
+        }
+
+        public static bool IsSelfHosted
+        {
+            get { DetectEdition(); return cachedIsSelfHost == true; }
+        }
+
         public static string DefaultInstallDir
         {
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlumScript"); }
@@ -60,7 +116,7 @@ namespace BlumScriptInstaller
         {
             public string InstallDir = DefaultInstallDir;
             public bool AddToPath = true;
-            public bool InstallSelfHost = true;
+            public bool InstallSelfHostSources = true;
             public bool CreateShortcutsAndReg = true;
             public bool OpenSite = true;
         }
@@ -74,15 +130,32 @@ namespace BlumScriptInstaller
             string siteDir = Path.Combine(root, "site");
             string selfDir = Path.Combine(root, "selfhost");
 
-            report(5, "Подготовка каталогов установки...");
+            report(5, "Подготовка каталогов установки (" + EditionLabel + ")...");
             Directory.CreateDirectory(root);
             Directory.CreateDirectory(binDir);
             Directory.CreateDirectory(docsDir);
             Directory.CreateDirectory(exDir);
             Directory.CreateDirectory(siteDir);
-            if (opt.InstallSelfHost) Directory.CreateDirectory(selfDir);
 
-            report(15, "Распаковка файлов компилятора...");
+            // Clean up legacy dual-binary or mismatched-edition remnants so only one clean version remains.
+            string legacySelf = Path.Combine(binDir, "blumsc_self.exe");
+            if (File.Exists(legacySelf))
+            {
+                try { File.Delete(legacySelf); } catch { }
+            }
+            if (!IsSelfHosted || !opt.InstallSelfHostSources)
+            {
+                if (Directory.Exists(selfDir))
+                {
+                    try { Directory.Delete(selfDir, true); } catch { }
+                }
+            }
+            if (IsSelfHosted && opt.InstallSelfHostSources)
+            {
+                Directory.CreateDirectory(selfDir);
+            }
+
+            report(15, "Распаковка файлов (" + EditionLabel + ")...");
             long totalBytes = 0;
             Assembly asm = Assembly.GetExecutingAssembly();
             using (Stream resStream = asm.GetManifestResourceStream("payload.zip"))
@@ -106,14 +179,9 @@ namespace BlumScriptInstaller
                         {
                             destPath = Path.Combine(binDir, "blumsc.exe");
                         }
-                        else if (norm.Equals("blumsc_self.exe", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!opt.InstallSelfHost) continue;
-                            destPath = Path.Combine(binDir, "blumsc_self.exe");
-                        }
                         else if (norm.StartsWith("selfhost/", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (!opt.InstallSelfHost) continue;
+                            if (!opt.InstallSelfHostSources) continue;
                             string rel = norm.Substring("selfhost/".Length).Replace('/', Path.DirectorySeparatorChar);
                             destPath = Path.Combine(selfDir, rel);
                         }
@@ -137,7 +205,8 @@ namespace BlumScriptInstaller
                             destPath = Path.Combine(root, "uninstall.ps1");
                         }
                         else if (norm.Equals("install.ps1", StringComparison.OrdinalIgnoreCase) ||
-                                 norm.Equals("install.bat", StringComparison.OrdinalIgnoreCase))
+                                 norm.Equals("install.bat", StringComparison.OrdinalIgnoreCase) ||
+                                 norm.Equals("edition.txt", StringComparison.OrdinalIgnoreCase))
                         {
                             continue;
                         }
@@ -168,11 +237,11 @@ namespace BlumScriptInstaller
             }
 
             string versionText = string.Format(
-                "BlumScript\r\nversion: {0}\r\ninstalled: {1}\r\ncompiler: {2}\r\nselfhost: {3}\r\nsite: {4}\r\ndocs: {5}\r\n",
+                "BlumScript\r\nversion: {0}\r\nedition: {1}\r\ninstalled: {2}\r\ncompiler: {3}\r\nsite: {4}\r\ndocs: {5}\r\n",
                 Version,
+                EditionLabel,
                 DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                 Path.Combine(binDir, "blumsc.exe"),
-                opt.InstallSelfHost ? Path.Combine(binDir, "blumsc_self.exe") : "(not installed)",
                 Path.Combine(siteDir, "index.html"),
                 docsDir);
             File.WriteAllText(Path.Combine(root, "version.txt"), versionText, new UTF8Encoding(false));
@@ -191,7 +260,7 @@ namespace BlumScriptInstaller
                 RegisterUninstall(root, selfExeDst, totalBytes);
             }
 
-            report(100, "Установка BlumScript " + Version + " завершена.");
+            report(100, "Установка BlumScript " + Version + " (" + EditionLabel + ") завершена.");
         }
 
         public static string RunUninstall(string hintDir, bool scheduleDeferred)
@@ -364,7 +433,7 @@ namespace BlumScriptInstaller
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegUninstallKey))
             {
                 if (key == null) return;
-                key.SetValue("DisplayName", "BlumScript Compiler " + Version);
+                key.SetValue("DisplayName", "BlumScript " + Version + " (" + EditionLabel + ")");
                 key.SetValue("DisplayVersion", Version);
                 key.SetValue("Publisher", "BlumScript");
                 key.SetValue("InstallLocation", root);
@@ -408,7 +477,7 @@ namespace BlumScriptInstaller
 
         public SetupForm()
         {
-            Text = "Установка BlumScript " + InstallCore.Version;
+            Text = "Установка BlumScript " + InstallCore.Version + " (" + InstallCore.EditionLabel + ")";
             ClientSize = new Size(640, 470);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -447,15 +516,17 @@ namespace BlumScriptInstaller
 
             Label lblTitle = new Label
             {
-                Text = "BlumScript " + InstallCore.Version,
-                Font = new Font("Segoe UI", 16f, FontStyle.Bold),
+                Text = "BlumScript " + InstallCore.Version + " — " + InstallCore.EditionLabel,
+                Font = new Font("Segoe UI", 15.5f, FontStyle.Bold),
                 ForeColor = textCol,
                 Location = new Point(24, 15),
                 AutoSize = true
             };
             Label lblSub = new Label
             {
-                Text = "Self-Hosted компилятор x86-64 (PE32+ / COFF / ELF64) и IR-интерпретатор",
+                Text = InstallCore.IsSelfHosted
+                    ? "Независимый self-hosted компилятор x86-64 (без Rust) и IR-интерпретатор"
+                    : "Rust Stage0 компилятор x86-64 (PE32+ / COFF / ELF64) для сборки и bootstrap",
                 Font = new Font("Segoe UI", 9.5f),
                 ForeColor = mutedCol,
                 Location = new Point(26, 48),
@@ -526,7 +597,7 @@ namespace BlumScriptInstaller
 
             chkPath = new CheckBox
             {
-                Text = "Добавить в PATH пользователя (команды blumsc и blumsc_self в терминале)",
+                Text = "Добавить в PATH пользователя (команда blumsc в терминале)",
                 Checked = true,
                 Location = new Point(16, 46),
                 Size = new Size(548, 26),
@@ -534,17 +605,19 @@ namespace BlumScriptInstaller
             };
             chkSelfHost = new CheckBox
             {
-                Text = "Установить self-hosted компилятор (blumsc_self.exe и исходники selfhost/*.blm)",
-                Checked = true,
+                Text = "Установить исходники self-hosted компилятора (selfhost/*.blm)",
+                Checked = InstallCore.IsSelfHosted,
+                Visible = InstallCore.IsSelfHosted,
                 Location = new Point(16, 80),
                 Size = new Size(548, 26),
                 ForeColor = textCol
             };
+            int yNext = InstallCore.IsSelfHosted ? 114 : 80;
             chkStartMenu = new CheckBox
             {
                 Text = "Создать ярлыки в меню «Пуск» и запись в «Приложения и возможности»",
                 Checked = true,
-                Location = new Point(16, 114),
+                Location = new Point(16, yNext),
                 Size = new Size(548, 26),
                 ForeColor = textCol
             };
@@ -552,7 +625,7 @@ namespace BlumScriptInstaller
             {
                 Text = "Открыть локальный обучающий сайт после завершения",
                 Checked = true,
-                Location = new Point(16, 148),
+                Location = new Point(16, yNext + 34),
                 Size = new Size(548, 26),
                 ForeColor = textCol
             };
@@ -622,8 +695,8 @@ namespace BlumScriptInstaller
 
             Label lblDoneTitle = new Label
             {
-                Text = "BlumScript " + InstallCore.Version + " успешно установлен!",
-                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                Text = "BlumScript " + InstallCore.Version + " (" + InstallCore.EditionLabel + ") установлен!",
+                Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
                 ForeColor = accentCol,
                 Location = new Point(28, 24),
                 AutoSize = true
@@ -713,7 +786,7 @@ namespace BlumScriptInstaller
             {
                 InstallDir = txtPath.Text.Trim(),
                 AddToPath = chkPath.Checked,
-                InstallSelfHost = chkSelfHost.Checked,
+                InstallSelfHostSources = InstallCore.IsSelfHosted && chkSelfHost.Checked,
                 CreateShortcutsAndReg = chkStartMenu.Checked,
                 OpenSite = chkOpenSite.Checked
             };
@@ -741,9 +814,9 @@ namespace BlumScriptInstaller
                 string binDir = Path.Combine(installedDir, "bin");
                 string exHello = Path.Combine(installedDir, "examples", "hello.blm");
                 lblDoneInfo.Text =
+                    "Версия:\r\n  BlumScript " + InstallCore.Version + " (" + InstallCore.EditionLabel + ")\r\n\r\n" +
                     "Каталог установки:\r\n  " + installedDir + "\r\n\r\n" +
-                    "Бинарники:\r\n  " + Path.Combine(binDir, "blumsc.exe") +
-                    (opt.InstallSelfHost ? "\r\n  " + Path.Combine(binDir, "blumsc_self.exe") : "") + "\r\n\r\n" +
+                    "Компилятор:\r\n  " + Path.Combine(binDir, "blumsc.exe") + "\r\n\r\n" +
                     "Откройте новый терминал и проверьте:\r\n  blumsc --version\r\n  blumsc run \"" + exHello + "\"";
 
                 ShowPage(pageDone);
@@ -820,7 +893,7 @@ namespace BlumScriptInstaller
                 {
                     InstallDir = string.IsNullOrEmpty(customDir) ? InstallCore.DefaultInstallDir : customDir,
                     AddToPath = !noPath,
-                    InstallSelfHost = !noSelfHost,
+                    InstallSelfHostSources = InstallCore.IsSelfHosted && !noSelfHost,
                     CreateShortcutsAndReg = true,
                     OpenSite = false
                 };

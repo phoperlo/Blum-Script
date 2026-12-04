@@ -31,6 +31,8 @@
 #>
 param(
     [string]$Source = "",
+    [ValidateSet("SelfHosted", "Rust")]
+    [string]$Edition = "SelfHosted",
     [switch]$NoPath,
     [switch]$Build,
     [switch]$Open
@@ -104,23 +106,33 @@ $docsDir    = Join-Path $installDir "docs"
 $exampDir   = Join-Path $installDir "examples"
 $siteDir    = Join-Path $installDir "site"
 
-Write-Step "installing to $installDir"
-New-Item -ItemType Directory -Force -Path $binDir, $selfDir, $docsDir, $exampDir, $siteDir | Out-Null
+$editionFile = Join-Path $scriptDir "edition.txt"
+$editionLabel = if (Test-Path $prebuilt) {
+    if (Test-Path $editionFile) { (Get-Content -Raw $editionFile).Trim() }
+    elseif (Test-Path (Join-Path $scriptDir "selfhost")) { "Self-Hosted" }
+    else { "Rust Stage0" }
+} else {
+    if ($Edition -eq "SelfHosted") { "Self-Hosted" } else { "Rust Stage0" }
+}
+$isSelfHosted = $editionLabel -match "Self"
 
-# ---- copy compiler ----
-Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
-Write-Ok "compiler: $binDir\blumsc.exe"
+Write-Step "installing BlumScript ($editionLabel) to $installDir"
+New-Item -ItemType Directory -Force -Path $binDir, $docsDir, $exampDir, $siteDir | Out-Null
 
-# ---- copy or build self-hosted compiler + sources ----
-$selfExeSrc = if (Test-Path $prebuilt) {
-    Join-Path $scriptDir "blumsc_self.exe"
-} elseif ($project) {
-    Join-Path $project "target\release\blumsc_self.exe"
-} else { "" }
+# Remove legacy dual-binary or mismatched edition files
+$legacySelf = Join-Path $binDir "blumsc_self.exe"
+if (Test-Path $legacySelf) { Remove-Item -Force $legacySelf }
+if (-not $isSelfHosted -and (Test-Path $selfDir)) {
+    Remove-Item -Recurse -Force $selfDir
+}
 
-if ($project -and ((-not (Test-Path $selfExeSrc)) -or $Build)) {
+# ---- choose and copy single blumsc.exe for the selected edition ----
+if (Test-Path $prebuilt) {
+    Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
+} elseif ($isSelfHosted) {
     $selfMain = Join-Path $project "selfhost\main.blm"
-    if (Test-Path $selfMain) {
+    $selfExeSrc = Join-Path $project "target\release\blumsc_self.exe"
+    if ((-not (Test-Path $selfExeSrc)) -or $Build) {
         $s1Exe = Join-Path $project "target\release\blumsc_s1.exe"
         Write-Step "building self-hosted compiler (stage1 -> blumsc_self.exe)..."
         Push-Location $project
@@ -132,19 +144,22 @@ if ($project -and ((-not (Test-Path $selfExeSrc)) -or $Build)) {
         } finally {
             Pop-Location
         }
+        Remove-Item -Force -ErrorAction SilentlyContinue $s1Exe
     }
+    Copy-Item -Force $selfExeSrc (Join-Path $binDir "blumsc.exe")
+} else {
+    Copy-Item -Force $exe (Join-Path $binDir "blumsc.exe")
 }
+Write-Ok "compiler ($editionLabel): $binDir\blumsc.exe"
 
-if ($selfExeSrc -and (Test-Path $selfExeSrc)) {
-    Copy-Item -Force $selfExeSrc (Join-Path $binDir "blumsc_self.exe")
-    Write-Ok "selfhost compiler: $binDir\blumsc_self.exe"
-}
-
-$srcSelfhost = Join-Path $assetRoot "selfhost"
-if (Test-Path $srcSelfhost) {
-    Get-ChildItem -Path $srcSelfhost -Filter "*.blm" -File -ErrorAction SilentlyContinue |
-        ForEach-Object { Copy-Item -Force $_.FullName $selfDir }
-    Write-Ok "selfhost sources -> $selfDir"
+if ($isSelfHosted) {
+    New-Item -ItemType Directory -Force -Path $selfDir | Out-Null
+    $srcSelfhost = Join-Path $assetRoot "selfhost"
+    if (Test-Path $srcSelfhost) {
+        Get-ChildItem -Path $srcSelfhost -Filter "*.blm" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item -Force $_.FullName $selfDir }
+        Write-Ok "selfhost sources -> $selfDir"
+    }
 }
 
 # ---- copy docs ----
@@ -185,6 +200,7 @@ if ($cargoTomlPath -and (Test-Path $cargoTomlPath)) {
 @"
 BlumScript
 version: $version
+edition: $editionLabel
 installed: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
 compiler: $binDir\blumsc.exe
 site: $siteDir\index.html

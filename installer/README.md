@@ -1,66 +1,57 @@
 # Установщик BlumScript
 
-## 1. Удобный GUI-установщик (рекомендуется)
+Выпускаются две полностью разделённые версии (в каждой — один компилятор `bin\blumsc.exe`):
 
-Запустите **`BlumScript-1.1.0-Setup.exe`** двойным кликом (или `BlumScriptSetup.exe` внутри дистрибутива):
+| Редакция | Установщик | Архив | Что внутри |
+|---|---|---|---|
+| **Self-Hosted** *(основная)* | **`BlumScript-1.1.0-SelfHosted-Setup.exe`** | `blumscript-1.1.0-selfhosted-windows.zip` | `blumsc.exe` (self-hosted, без Rust), `selfhost/*.blm`, docs, examples, site |
+| **Rust Stage0** | `BlumScript-1.1.0-Rust-Setup.exe` | `blumscript-1.1.0-rust-windows.zip` | `blumsc.exe` (собран на Rust), docs, examples, site |
 
-- единый `.exe`-мастер со встроенными бинарниками и материалами (не требует Rust/Cargo и прав администратора);
-- выбор папки установки (по умолчанию `%LOCALAPPDATA%\BlumScript`), чекбоксы для `PATH`, self-hosted компилятора (`blumsc_self.exe` + `selfhost/*.blm`), ярлыков в меню «Пуск» и открытия обучающего сайта;
-- автоматическое обновление пользовательского `PATH` с уведомлением `WM_SETTINGCHANGE`;
-- регистрация в «Приложения и возможности» (Settings → Apps) для удаления в один клик.
+## 1. Удобный GUI-установщик
 
-Что устанавливается:
+Запустите нужный `.exe`-мастер двойным кликом (права администратора и Rust не требуются):
 
-```
-BlumScript\
-├── bin\
-│   ├── blumsc.exe
-│   └── blumsc_self.exe
-├── selfhost\*.blm
-├── docs\README.md
-├── docs\DOCUMENTATION.md
-├── examples\*.blm
-├── site\index.html
-├── BlumScriptSetup.exe
-├── uninstall.ps1
-└── version.txt
-```
+- выбор папки установки (по умолчанию `%LOCALAPPDATA%\BlumScript`), автоочистка старой версии;
+- добавление `bin` в пользовательский `PATH` (`WM_SETTINGCHANGE`);
+- ярлыки в меню «Пуск» и регистрация в «Приложения и возможности» (`BlumScript 1.1.0 (Self-Hosted)` / `BlumScript 1.1.0 (Rust Stage0)`).
 
-Тихий режим (для CI / скриптов):
+Тихий режим:
 
 ```powershell
-.\BlumScript-1.1.0-Setup.exe --silent
-.\BlumScript-1.1.0-Setup.exe --silent --dir "C:\Tools\BlumScript" --no-path
-.\BlumScript-1.1.0-Setup.exe --uninstall --silent
+.\BlumScript-1.1.0-SelfHosted-Setup.exe --silent
+.\BlumScript-1.1.0-SelfHosted-Setup.exe --silent --dir "C:\Tools\BlumScript" --no-path
+.\BlumScript-1.1.0-SelfHosted-Setup.exe --uninstall --silent
 ```
 
 ## 2. Альтернатива: `install.bat` / `install.ps1`
 
-1. Если `BlumScriptSetup.exe` лежит рядом, `install.bat` автоматически открывает графический мастер.
-   Иначе запускает консольный скрипт:
+1. Если `BlumScriptSetup.exe` лежит рядом, `install.bat` открывает графический мастер.
+   Иначе запускает консольный скрипт (из корня проекта по умолчанию ставит **Self-Hosted**):
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Edition Rust
    ```
 
 | Параметр `install.ps1` | Описание |
-|------------------------|----------|
-| `-Source <path>` | путь к проекту `blumscript_rust` (по умолчанию — родитель каталога `installer`) |
+|---|---|
+| `-Edition SelfHosted \| Rust` | какую редакцию поставить при установке из исходников (по умолчанию `SelfHosted`) |
+| `-Source <path>` | путь к проекту `blumscript_rust` |
 | `-NoPath` | не менять пользовательский `PATH` |
-| `-Build` | принудительно пересобрать `blumsc.exe` и `blumsc_self.exe` |
+| `-Build` | принудительно пересобрать компилятор |
 | `-Open` | открыть обучающий сайт после установки |
 
-## 3. Упаковка дистрибутива
+## 3. Упаковка обоих дистрибутивов
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\package.ps1
 ```
 
-Соберёт `blumsc.exe` + self-hosted `blumsc_self.exe`, подготовит `..\dist\`, скомпилирует GUI-мастер `..\BlumScript-1.1.0-Setup.exe` (via `.NET 4.x csc.exe`) и упакует `..\blumscript-1.1.0-windows.zip`.
+Соберёт раздельно `..\dist\selfhosted\` и `..\dist\rust\`, оба GUI-установщика (`..\BlumScript-1.1.0-SelfHosted-Setup.exe`, `..\BlumScript-1.1.0-Rust-Setup.exe`) и два zip-архива.
 
 ## 4. Удаление
 
-- Через **Параметры Windows → Приложения и возможности → BlumScript Compiler**;
+- Через **Параметры Windows → Приложения и возможности → BlumScript 1.1.0 ...**;
 - Либо через ярлык **«Удалить BlumScript»** в меню «Пуск»;
 - Либо вручную:
 

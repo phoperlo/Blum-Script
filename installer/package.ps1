@@ -52,82 +52,98 @@ Remove-Item -Force -ErrorAction SilentlyContinue $s1Exe
 if (-not (Test-Path $selfExe)) { Fail "self-hosted binary not found: $selfExe" }
 Ok "blumsc_self.exe"
 
-$dist = Join-Path $project "dist"
-Step "preparing $dist"
-if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
-New-Item -ItemType Directory -Force -Path $dist, (Join-Path $dist "examples"), (Join-Path $dist "site"), (Join-Path $dist "selfhost") | Out-Null
-
-Copy-Item -Force $exe (Join-Path $dist "blumsc.exe")
-Copy-Item -Force $selfExe (Join-Path $dist "blumsc_self.exe")
-Ok "blumsc.exe & blumsc_self.exe"
-
-Get-ChildItem -Path (Join-Path $project "selfhost") -Filter "*.blm" -File |
-    ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $dist "selfhost") }
-Ok "selfhost sources"
-
-foreach ($doc in @("README.md", "DOCUMENTATION.md")) {
-    $p = Join-Path $project $doc
-    if (Test-Path $p) { Copy-Item -Force $p $dist; }
-}
-Ok "documentation"
-
-Get-ChildItem -Path (Join-Path $project "examples") -Filter "*.blm" -File |
-    ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $dist "examples") }
-Ok "examples"
-
-$site = Join-Path $project "site\index.html"
-if (Test-Path $site) { Copy-Item -Force $site (Join-Path $dist "site") }
-Ok "site"
-
-foreach ($f in @("install.ps1", "install.bat", "uninstall.ps1")) {
-    $p = Join-Path $installerDir $f
-    if (Test-Path $p) { Copy-Item -Force $p $dist }
-}
-Ok "installer scripts"
-
 $cargoToml = Get-Content -Raw (Join-Path $project "Cargo.toml")
 $version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.1.0" }
 
-# ---- build standalone GUI setup.exe with embedded payload ----
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $setupCs = Join-Path $installerDir "BlumScriptSetup.cs"
 if (-not (Test-Path $csc)) { Fail "C# compiler not found: $csc" }
 if (-not (Test-Path $setupCs)) { Fail "GUI installer source not found: $setupCs" }
 
-$payloadZip = Join-Path $project "target\payload.zip"
-if (Test-Path $payloadZip) { Remove-Item -Force $payloadZip }
-Step "packing embedded GUI payload ($payloadZip)"
-Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $payloadZip
+# Clean old combined artifacts if present
+Remove-Item -Force -ErrorAction SilentlyContinue `
+    (Join-Path $project "BlumScript-$version-Setup.exe"),
+    (Join-Path $project "blumscript-$version-windows.zip")
 
-$setupRootExe = Join-Path $project "BlumScript-$version-Setup.exe"
-$setupDistExe = Join-Path $dist "BlumScriptSetup.exe"
-Step "compiling GUI installer ($setupRootExe)"
-& $csc /nologo /target:winexe /optimize+ /codepage:65001 `
-    /r:System.Windows.Forms.dll `
-    /r:System.Drawing.dll `
-    /r:System.IO.Compression.dll `
-    /r:System.IO.Compression.FileSystem.dll `
-    "/resource:$payloadZip,payload.zip" `
-    "/out:$setupRootExe" `
-    $setupCs
-$cscExit = $LASTEXITCODE
-Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
-if ($cscExit -ne 0 -or -not (Test-Path $setupRootExe)) {
-    Fail "GUI installer compilation failed (exit $cscExit)"
-}
-Copy-Item -Force $setupRootExe $setupDistExe
-Ok "GUI installer: $setupRootExe"
+$distRoot = Join-Path $project "dist"
+if (Test-Path $distRoot) { Remove-Item -Recurse -Force $distRoot }
+New-Item -ItemType Directory -Force -Path $distRoot | Out-Null
 
-if (-not $NoZip) {
-    $zip = Join-Path $project "blumscript-$version-windows.zip"
-    if (Test-Path $zip) { Remove-Item -Force $zip }
-    Step "compressing $zip"
-    Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $zip
-    Ok "zip: $zip"
+function Build-EditionPackage {
+    param(
+        [string]$Slug,
+        [string]$SetupTag,
+        [string]$EditionLabel,
+        [string]$CompilerSrc,
+        [bool]$IncludeSelfHost
+    )
+
+    $edDir = Join-Path $distRoot $Slug
+    Step "preparing $edDir ($EditionLabel)"
+    New-Item -ItemType Directory -Force -Path $edDir, (Join-Path $edDir "examples"), (Join-Path $edDir "site") | Out-Null
+
+    Copy-Item -Force $CompilerSrc (Join-Path $edDir "blumsc.exe")
+    Set-Content -Encoding UTF8 -Path (Join-Path $edDir "edition.txt") -Value $EditionLabel
+
+    if ($IncludeSelfHost) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $edDir "selfhost") | Out-Null
+        Get-ChildItem -Path (Join-Path $project "selfhost") -Filter "*.blm" -File |
+            ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $edDir "selfhost") }
+    }
+
+    foreach ($doc in @("README.md", "DOCUMENTATION.md")) {
+        $p = Join-Path $project $doc
+        if (Test-Path $p) { Copy-Item -Force $p $edDir }
+    }
+    Get-ChildItem -Path (Join-Path $project "examples") -Filter "*.blm" -File |
+        ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $edDir "examples") }
+
+    $site = Join-Path $project "site\index.html"
+    if (Test-Path $site) { Copy-Item -Force $site (Join-Path $edDir "site") }
+
+    foreach ($f in @("install.ps1", "install.bat", "uninstall.ps1")) {
+        $p = Join-Path $installerDir $f
+        if (Test-Path $p) { Copy-Item -Force $p $edDir }
+    }
+
+    $payloadZip = Join-Path $project "target\payload_$Slug.zip"
+    if (Test-Path $payloadZip) { Remove-Item -Force $payloadZip }
+    Step "packing embedded GUI payload ($Slug)"
+    Compress-Archive -Path (Join-Path $edDir "*") -DestinationPath $payloadZip
+
+    $setupRootExe = Join-Path $project "BlumScript-$version-$SetupTag-Setup.exe"
+    $setupDistExe = Join-Path $edDir "BlumScriptSetup.exe"
+    Step "compiling GUI installer ($setupRootExe)"
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 `
+        /r:System.Windows.Forms.dll `
+        /r:System.Drawing.dll `
+        /r:System.IO.Compression.dll `
+        /r:System.IO.Compression.FileSystem.dll `
+        "/resource:$payloadZip,payload.zip" `
+        "/out:$setupRootExe" `
+        $setupCs
+    $cscExit = $LASTEXITCODE
+    Remove-Item -Force -ErrorAction SilentlyContinue $payloadZip
+    if ($cscExit -ne 0 -or -not (Test-Path $setupRootExe)) {
+        Fail "GUI installer compilation failed for $EditionLabel (exit $cscExit)"
+    }
+    Copy-Item -Force $setupRootExe $setupDistExe
+    Ok "GUI installer: $setupRootExe"
+
+    if (-not $NoZip) {
+        $zip = Join-Path $project "blumscript-$version-$Slug-windows.zip"
+        if (Test-Path $zip) { Remove-Item -Force $zip }
+        Step "compressing $zip"
+        Compress-Archive -Path (Join-Path $edDir "*") -DestinationPath $zip
+        Ok "zip: $zip"
+    }
 }
+
+Build-EditionPackage -Slug "selfhosted" -SetupTag "SelfHosted" -EditionLabel "Self-Hosted" -CompilerSrc $selfExe -IncludeSelfHost $true
+Build-EditionPackage -Slug "rust"       -SetupTag "Rust"       -EditionLabel "Rust Stage0" -CompilerSrc $exe     -IncludeSelfHost $false
 
 Write-Host ""
-Write-Host "Package ready: $dist" -ForegroundColor Green
-Write-Host "GUI Setup: $setupRootExe" -ForegroundColor Yellow
-Write-Host "Archive  : $project\blumscript-$version-windows.zip" -ForegroundColor Yellow
+Write-Host "Packages ready under: $distRoot" -ForegroundColor Green
+Write-Host "  Self-Hosted : $project\BlumScript-$version-SelfHosted-Setup.exe" -ForegroundColor Yellow
+Write-Host "  Rust Stage0 : $project\BlumScript-$version-Rust-Setup.exe" -ForegroundColor Yellow
 Write-Host ""
