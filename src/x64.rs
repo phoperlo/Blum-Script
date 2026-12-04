@@ -164,7 +164,7 @@ impl Asm {
     }
 
     /// `op reg, [rip + disp32]` with a relocation.
-    fn rip(&mut self, op: &[u8], w: bool, reg: u8, fix: Fixup) {
+    pub(crate) fn rip(&mut self, op: &[u8], w: bool, reg: u8, fix: Fixup) {
         self.rex(w, reg, 0);
         self.code.extend_from_slice(op);
         self.code.push(((reg & 7) << 3) | 0x05);

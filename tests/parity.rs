@@ -680,6 +680,18 @@ func main() -> int {
 var g_asm_val: int = 10;
 struct QaVec { data: *int; }
 
+func cb_add1(x: int) -> int { return x + 1; }
+func apply_fn(fp: int, x: int) -> int {
+    var r: int = 0;
+    asm {
+        mov rcx, [x]
+        mov rax, [fp]
+        call rax
+        mov [r], rax
+    }
+    return r;
+}
+
 func main() -> int {
     var loc: int = 5;
     var res: int = 0;
@@ -689,13 +701,19 @@ func main() -> int {
         sub rax, [loc]
         mov [res], rax
     }
+    var fp: int = 0;
+    asm {
+        lea rax, [cb_add1]
+        mov [fp], rax
+    }
+    let cb_out: int = apply_fn(fp, 41);
     var v: *QaVec = cast<*QaVec>(malloc(sizeof(QaVec)));
     v->data = cast<*int>(malloc(16));
     v->data[0] = 42;
     var a: int = 0;
     var b: int = 0;
     a = b = 7;
-    print(res, " ", g_asm_val, " ", v->data[0], " ", a, " ", b);
+    print(res, " ", g_asm_val, " ", v->data[0], " ", a, " ", b, " ", cb_out);
     free(v->data);
     free(v);
     return 0;
@@ -719,7 +737,7 @@ func main() -> int {
     );
     let qa_out_s0 = assert_ok(&run_cmd(qa_bin_s0.path(), &[]), "run qa_s0");
     let qa_out_s2 = assert_ok(&run_cmd(qa_bin_s2.path(), &[]), "run qa_s2");
-    assert_eq!(qa_out_s0.trim(), "36 10 42 7 7");
+    assert_eq!(qa_out_s0.trim(), "36 10 42 7 7 42");
     assert_eq!(qa_out_s2, qa_out_s0);
 
     // 3) BUG-03: stage2 rejects string passed to file_size()

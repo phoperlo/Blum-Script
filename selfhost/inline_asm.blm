@@ -13,7 +13,8 @@ enum AsmOpKind {
     AOP_IMM = 3,
     AOP_MEM_DATA = 4,
     AOP_MEM_BASE = 5,
-    AOP_LABEL = 6
+    AOP_LABEL = 6,
+    AOP_MEM_CODE = 7
 }
 
 struct AsmOp {
@@ -352,6 +353,11 @@ func ia_parse_mem(ctx: *AsmCtx, inner: string, op: *AsmOp) {
                     op->kind = AOP_MEM_DATA;
                     op->imm = off_v;
                     return;
+                } else if (map_get(&ctx->labels, term, &off_v) || map_get(ctx->fns, term, &off_v)) {
+                    if (have_reg || disp != 0) { ia_fail(ctx, "asm: symbol cannot combine with other terms"); return; }
+                    op->kind = AOP_MEM_CODE;
+                    op->imm = off_v;
+                    return;
                 } else {
                     ia_fail(ctx, str_concat(ctx->arena, "asm: unknown symbol ", term));
                     return;
@@ -529,6 +535,11 @@ func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
     var op1: *AsmOp = null;
     if (ops->len >= 1) { op0 = cast<*AsmOp>(vec_get(ops, 0)); }
     if (ops->len >= 2) { op1 = cast<*AsmOp>(vec_get(ops, 1)); }
+
+    if (!str_eq(mn, "lea") && ((op0 != null && op0->kind == AOP_MEM_CODE) || (op1 != null && op1->kind == AOP_MEM_CODE))) {
+        ia_fail(ctx, "asm: function/label operand is only supported with lea");
+        return;
+    }
 
     if (str_eq(mn, "jmp")) {
         if (op0 != null && op0->kind == AOP_LABEL) {
@@ -715,6 +726,10 @@ func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
         }
         if (op0->kind == AOP_REG && op1->kind == AOP_MEM_DATA) {
             asm_rip1(as_, 0x8D, op0->sz == SZ_8, op0->reg, FIX_DATA, op1->imm);
+            return;
+        }
+        if (op0->kind == AOP_REG && op1->kind == AOP_MEM_CODE) {
+            asm_rip1(as_, 0x8D, op0->sz == SZ_8, op0->reg, FIX_LOCAL, op1->imm);
             return;
         }
         ia_fail(ctx, "asm: lea needs reg, [mem]");

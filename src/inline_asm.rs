@@ -130,6 +130,8 @@ fn cc_of(name: &str) -> Option<u8> {
 enum Mem {
     /// `[rip + disp]` where `disp` is a `.data` offset.
     Data(u32),
+    /// `[rip + disp]` to a code label (function or local asm label).
+    Code(u32),
     Base {
         base: u8,
         index: Option<(u8, u8)>,
@@ -193,7 +195,11 @@ fn parse_imm(s: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
-fn parse_mem(inner: &str, ctx: &Ctx<'_>) -> Result<Mem, String> {
+fn parse_mem(
+    inner: &str,
+    labels: &HashMap<String, u32>,
+    ctx: &Ctx<'_>,
+) -> Result<Mem, String> {
     let inner = inner.trim();
     if inner.is_empty() {
         return Err("asm: empty memory operand".into());
@@ -286,6 +292,15 @@ fn parse_mem(inner: &str, ctx: &Ctx<'_>) -> Result<Mem, String> {
             }
             return Ok(Mem::Data(*off));
         }
+        if let Some(lbl) = labels.get(t).or_else(|| ctx.fns.get(t)) {
+            if have_reg || disp != 0 {
+                return Err(format!(
+                    "asm: symbol '{}' cannot be combined with other address terms",
+                    t
+                ));
+            }
+            return Ok(Mem::Code(*lbl));
+        }
         return Err(format!("asm: unknown symbol '{}'", t));
     }
 
@@ -319,7 +334,7 @@ fn strip_size(s: &str) -> Result<(&str, Option<Sz>), String> {
     Ok((low, None))
 }
 
-fn parse_op(s: &str, ctx: &Ctx<'_>) -> Result<Op, String> {
+fn parse_op(s: &str, labels: &HashMap<String, u32>, ctx: &Ctx<'_>) -> Result<Op, String> {
     let (s, hint) = strip_size(s)?;
     let s = s.trim();
     if s.is_empty() {
@@ -329,7 +344,7 @@ fn parse_op(s: &str, ctx: &Ctx<'_>) -> Result<Op, String> {
         let inner = inner
             .strip_suffix(']')
             .ok_or_else(|| format!("asm: missing ']' in '{}'", s))?;
-        return Ok(Op::M(parse_mem(inner, ctx)?, hint.unwrap_or(Sz::B8)));
+        return Ok(Op::M(parse_mem(inner, labels, ctx)?, hint.unwrap_or(Sz::B8)));
     }
     if is_16bit_reg(s) {
         return Err(format!("asm: 16-bit register '{}' is not supported", s));
@@ -396,13 +411,16 @@ fn emit_mov_reg_imm(asm: &mut Asm, d: u8, v: i64, sz: Sz) {
     }
 }
 
-fn emit_load(asm: &mut Asm, d: u8, m: &Mem, sz: Sz) {
+fn emit_load(asm: &mut Asm, d: u8, m: &Mem, sz: Sz) -> Result<(), String> {
     match m {
         Mem::Data(off) => match sz {
             Sz::B8 => asm.load_rip(d, Fixup::Data(*off)),
             Sz::B4 => asm.emit_rip(&[0x8B], false, d, *off),
             Sz::B1 => asm.load8zx_rip(d, Fixup::Data(*off)),
         },
+        Mem::Code(_) => {
+            return Err("asm: function/label operand is only supported with lea".into());
+        }
         Mem::Base { base, index, disp } => {
             let w = sz == Sz::B8;
             match (sz, index) {
@@ -415,15 +433,19 @@ fn emit_load(asm: &mut Asm, d: u8, m: &Mem, sz: Sz) {
             }
         }
     }
+    Ok(())
 }
 
-fn emit_store(asm: &mut Asm, m: &Mem, s: u8, sz: Sz) {
+fn emit_store(asm: &mut Asm, m: &Mem, s: u8, sz: Sz) -> Result<(), String> {
     match m {
         Mem::Data(off) => match sz {
             Sz::B8 => asm.store_rip(s, Fixup::Data(*off)),
             Sz::B4 => asm.emit_rip(&[0x89], false, s, *off),
             Sz::B1 => asm.store_rip8(s, Fixup::Data(*off)),
         },
+        Mem::Code(_) => {
+            return Err("asm: function/label operand is only supported with lea".into());
+        }
         Mem::Base { base, index, disp } => {
             let w = sz == Sz::B8;
             match (sz, index) {
@@ -434,9 +456,10 @@ fn emit_store(asm: &mut Asm, m: &Mem, s: u8, sz: Sz) {
             }
         }
     }
+    Ok(())
 }
 
-fn emit_imm_to_mem(asm: &mut Asm, m: &Mem, sz: Sz, v: i64) {
+fn emit_imm_to_mem(asm: &mut Asm, m: &Mem, sz: Sz, v: i64) -> Result<(), String> {
     match m {
         Mem::Data(off) => match sz {
             Sz::B8 => {
@@ -452,6 +475,9 @@ fn emit_imm_to_mem(asm: &mut Asm, m: &Mem, sz: Sz, v: i64) {
                 asm.raw(&[v as u8]);
             }
         },
+        Mem::Code(_) => {
+            return Err("asm: function/label operand is only supported with lea".into());
+        }
         Mem::Base { base, index, disp } => match sz {
             Sz::B1 => {
                 match index {
@@ -470,9 +496,10 @@ fn emit_imm_to_mem(asm: &mut Asm, m: &Mem, sz: Sz, v: i64) {
             }
         },
     }
+    Ok(())
 }
 
-fn emit_alu_mem_imm(asm: &mut Asm, sz: Sz, digit: u8, m: &Mem, v: i64) {
+fn emit_alu_mem_imm(asm: &mut Asm, sz: Sz, digit: u8, m: &Mem, v: i64) -> Result<(), String> {
     match m {
         Mem::Base { base, index, disp } => match sz {
             Sz::B1 => {
@@ -508,7 +535,11 @@ fn emit_alu_mem_imm(asm: &mut Asm, sz: Sz, digit: u8, m: &Mem, v: i64) {
                 }
             }
         }
+        Mem::Code(_) => {
+            return Err("asm: function/label operand is only supported with lea".into());
+        }
     }
+    Ok(())
 }
 
 pub fn assemble(text: &str, asm: &mut Asm, ctx: &Ctx<'_>) -> Result<(), String> {
@@ -571,7 +602,7 @@ pub fn assemble(text: &str, asm: &mut Asm, ctx: &Ctx<'_>) -> Result<(), String> 
         };
         let ops: Vec<Op> = args
             .iter()
-            .map(|a| parse_op(a, ctx))
+            .map(|a| parse_op(a, &labels, ctx))
             .collect::<Result<_, String>>()?;
         emit(asm, &mn, &ops, &labels, ctx)?;
     }
@@ -830,9 +861,9 @@ fn emit(
             match (&a, &b) {
                 (Op::R(d, sz), Op::R(s, _)) => emit_mov_reg_reg(asm, *d, *s, *sz),
                 (Op::R(d, sz), Op::I(v)) => emit_mov_reg_imm(asm, *d, *v, *sz),
-                (Op::R(d, sz), Op::M(m, _)) => emit_load(asm, *d, m, *sz),
-                (Op::M(m, sz), Op::R(s, _)) => emit_store(asm, m, *s, *sz),
-                (Op::M(m, sz), Op::I(v)) => emit_imm_to_mem(asm, m, *sz, *v),
+                (Op::R(d, sz), Op::M(m, _)) => emit_load(asm, *d, m, *sz)?,
+                (Op::M(m, sz), Op::R(s, _)) => emit_store(asm, m, *s, *sz)?,
+                (Op::M(m, sz), Op::I(v)) => emit_imm_to_mem(asm, m, *sz, *v)?,
                 _ => return Err("asm: unsupported mov operands".into()),
             }
             return Ok(());
@@ -840,7 +871,7 @@ fn emit(
         "movzx" => {
             match (&a, &b) {
                 (Op::R(d, _), Op::R(s, Sz::B1)) => asm.movzx_rr8(*d, *s),
-                (Op::R(d, _), Op::M(m, _)) => emit_load(asm, *d, m, Sz::B1),
+                (Op::R(d, _), Op::M(m, _)) => emit_load(asm, *d, m, Sz::B1)?,
                 _ => return Err("asm: movzx needs reg, reg8/mem8".into()),
             }
             return Ok(());
@@ -855,6 +886,9 @@ fn emit(
                 },
                 (Op::R(d, sz), Op::M(Mem::Data(off), _)) => {
                     asm.emit_rip(&[0x8D], *sz == Sz::B8, *d, *off)
+                }
+                (Op::R(d, sz), Op::M(Mem::Code(lbl), _)) => {
+                    asm.rip(&[0x8D], *sz == Sz::B8, *d, crate::x64::Fixup::Local(*lbl))
                 }
                 _ => return Err("asm: lea needs reg, [mem]".into()),
             }
@@ -888,6 +922,11 @@ fn emit(
                         Mem::Data(off) => {
                             asm.emit_rip(&[op], *sz == Sz::B8, *d, *off);
                         }
+                        Mem::Code(_) => {
+                            return Err(
+                                "asm: function/label operand is only supported with lea".into(),
+                            );
+                        }
                         Mem::Base { base, index, disp } => match index {
                             Some((i, sc)) => asm.emit_mem_sib(
                                 &[op],
@@ -908,6 +947,11 @@ fn emit(
                         Mem::Data(off) => {
                             asm.emit_rip(&[op], *sz == Sz::B8, *s, *off);
                         }
+                        Mem::Code(_) => {
+                            return Err(
+                                "asm: function/label operand is only supported with lea".into(),
+                            );
+                        }
                         Mem::Base { base, index, disp } => match index {
                             Some((i, sc)) => {
                                 asm.emit_mem_sib(&[op], *sz == Sz::B8, *s, *base, *i, *sc, *disp)
@@ -916,7 +960,7 @@ fn emit(
                         },
                     }
                 }
-                (Op::M(m, sz), Op::I(v)) => emit_alu_mem_imm(asm, *sz, digit, m, *v),
+                (Op::M(m, sz), Op::I(v)) => emit_alu_mem_imm(asm, *sz, digit, m, *v)?,
                 _ => return Err(format!("asm: unsupported {} operands", mn)),
             }
             return Ok(());
