@@ -76,9 +76,11 @@ BlumScript — универсальный компилируемый язык, �
 - Фронтенд и драйвер: `std.blm`, `imports.blm`, `lexer.blm`, `types.blm`, `ast.blm`, `parser.blm`, `mono.blm` (мономорфизация generics `<T>`), `updater.blm`, `main.blm`.
 - IR и бэкенды: `ir.blm`, `irgen.blm`, `opt.blm`, `regalloc.blm`, `ircg.blm`, `interp.blm`, `inline_asm.blm`, `codegen.blm`, `x64.blm`, `runtime.blm`.
 - Форматы и отладочная информация: `pe.blm` (`.exe`/`.dll` + динамический multi-DLL `.idata`), `coff.blm`, `codeview.blm`, `elf.blm` (`.elf`/`.so` + динамический `.dynsym`/`.rela.dyn`/`.dynamic`/`.got`), `elfobj.blm`, `dwarf.blm`.
-- Стандартная библиотека (`std/`): `std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`.
+- Стандартная библиотека (`std/`): `std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`, `std/linux.blm`.
 
-Сборка `selfhost` через `.\bootstrap.ps1` пересобирает компилятор из `selfhost/main.blm` без Rust и проходит трёхэтапный bootstrap fixpoint (`stage1 -> stage2 == stage3` побайтово по SHA-256) вместе с проверкой всех фич v1.2.0 (`tests/v1_2_features.blm`, `tests/v1_2_asm_ro.blm`, `examples/v1_2_showcase.blm`) в режимах `run`, `run --no-ir` и `build`.
+Сборка `selfhost` через `.\bootstrap.ps1` пересобирает компилятор из `selfhost/main.blm` без Rust, проходит трёхэтапный bootstrap fixpoint (`stage1 -> stage2 == stage3` побайтово по SHA-256) и проверяет как Windows PE (`tests/v1_2_features.blm`, `tests/v1_2_asm_ro.blm`, `examples/v1_2_showcase.blm`), так и кросс-компиляцию Linux ELF64 (`selfhost/main.blm`, `tests/v1_2_linux.blm`, `.so`/`.o`).
+
+На Linux компилятор `blumsc` (`blumscript-1.2.0-linux-x86_64.tar.gz`, устанавливается через `installer/install.sh`) автоматически определяет хост по `/proc/self/exe`: `blumsc build` по умолчанию выдаёт ELF64 (`.elf`/`.so`/`.o`) и выставляет права `+x`, `blumsc run` запускает временный ELF через `/tmp`, а `blumsc update` обновляется с GitHub Releases по `*linux-x86_64.tar.gz`.
 
 ### Новые возможности v1.2.0
 

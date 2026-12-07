@@ -1,0 +1,56 @@
+// Test target for cross-compiling BlumScript v1.2.0 to Linux x86-64 ELF64
+import "std/linux.blm";
+import "std/vec.blm";
+import "std/string.blm";
+
+struct Pair<A, B> {
+    first: A;
+    second: B;
+}
+
+impl Pair<A, B> {
+    func sum(self: *Pair<A, B>) -> int {
+        return self->first + self->second;
+    }
+}
+
+func apply_twice(f: func(int) -> int, x: int) -> int {
+    return f(f(x));
+}
+
+func add_five(n: int) -> int {
+    return n + 5;
+}
+
+func main() -> int {
+    var p: Pair<int, int> = Pair<int, int> { first: 12, second: 30 };
+    if (p.sum() != 42) { return 1; }
+
+    let r: int = apply_twice(&add_five, 10);
+    if (r != 20) { return 2; }
+
+    var arr: int[3];
+    arr[0] = 1;
+    arr[1] = 2;
+    arr[2] = 3;
+    let sl: []int = arr[0..3];
+    if (sl.len != 3 || sl[1] != 2) { return 3; }
+
+    var v: Vec<int> = Vec<int>.with_cap(2);
+    v.push(7);
+    v.push(8);
+    let vs: int = v.get(0) + v.get(1);
+    v.destroy();
+    if (vs != 15) { return 4; }
+
+    if (linux_pid() < 0) { return 5; }
+    if (linux_page_size() <= 0) { return 6; }
+
+    var sb: StringBuilder = StringBuilder.new();
+    sb.push_str("linux-ok");
+    let ok: int = sb.len;
+    sb.destroy();
+    if (ok != 8) { return 7; }
+
+    return 0;
+}

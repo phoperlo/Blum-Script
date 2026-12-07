@@ -46,6 +46,10 @@ func parse_fmt_name(a: *Arena, s: string) -> int {
     return FMT_NONE;
 }
 
+func host_is_linux() -> bool {
+    return file_exists("/proc/self/exe");
+}
+
 func fmt_from_path(a: *Arena, p: string) -> int {
     let ext: string = path_ext(a, p);
     if (str_eq(ext, "exe") || str_eq(ext, "pe") || str_eq(ext, "pe32")) { return FMT_EXE; }
@@ -54,6 +58,7 @@ func fmt_from_path(a: *Arena, p: string) -> int {
     if (str_eq(ext, "o") || str_eq(ext, "elfobj")) { return FMT_ELFOBJ; }
     if (str_eq(ext, "elf") || str_eq(ext, "elf64")) { return FMT_ELF; }
     if (str_eq(ext, "so") || str_eq(ext, "dylib")) { return FMT_SO; }
+    if (host_is_linux()) { return FMT_ELF; }
     return FMT_EXE;
 }
 
@@ -320,9 +325,10 @@ func main() -> int {
     }
 
     if (str_eq(cmd, "run")) {
+        let is_linux: bool = host_is_linux();
         if (!use_ir || ig_has_inline_asm_stmts(&prog) || cg_has_extern_stmts(&prog)) {
             var cg: Codegen = cg_new(&arena);
-            cg.target_linux = false;
+            cg.target_linux = is_linux;
             cg.library = false;
             cg.use_ir = use_ir;
             cg.dump_ir = dump_ir;
@@ -332,12 +338,29 @@ func main() -> int {
                 ts_free(&ts);
                 return 1;
             }
-            let tmp_name: string = str_concat3(&arena, ".blumsc_run_", fmt_u64_str(&arena, ticks_ms()), ".exe");
-            if (!pe_write_exe(tmp_name, &cg.as_, &cg.rdata, &cg.data, cg.entry, &err)) {
-                print("error: ", tmp_name, ": ", err);
-                vec_free(&prog_args);
-                ts_free(&ts);
-                return 1;
+            var tmp_name: string = "";
+            if (is_linux) {
+                tmp_name = str_concat3(&arena, "/tmp/.blumsc_run_", fmt_u64_str(&arena, ticks_ms()), "");
+                var exports: PtrVec = vec_new(32);
+                cg_collect_exports(&cg, &exports, true);
+                let ok_run_elf: bool = elf_write_exe(tmp_name, &cg.as_, &cg.rdata, &cg.data, cg.entry, &exports, path, &err);
+                vec_free(&exports);
+                if (!ok_run_elf) {
+                    print("error: ", tmp_name, ": ", err);
+                    vec_free(&prog_args);
+                    ts_free(&ts);
+                    return 1;
+                }
+                let ch_cmd: string = str_concat3(&arena, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin chmod +x \"", tmp_name, "\"");
+                exec(ch_cmd);
+            } else {
+                tmp_name = str_concat3(&arena, ".blumsc_run_", fmt_u64_str(&arena, ticks_ms()), ".exe");
+                if (!pe_write_exe(tmp_name, &cg.as_, &cg.rdata, &cg.data, cg.entry, &err)) {
+                    print("error: ", tmp_name, ": ", err);
+                    vec_free(&prog_args);
+                    ts_free(&ts);
+                    return 1;
+                }
             }
             var cmdline: ByteBuf = buf_new(128);
             buf_push(&cmdline, '"');
@@ -392,17 +415,20 @@ func main() -> int {
     }
 
     if (str_eq(cmd, "check") || str_eq(cmd, "build") || str_eq(cmd, "obj") || str_eq(cmd, "hex")) {
+        let is_linux: bool = host_is_linux();
         if (fmt == FMT_NONE) {
             if (len(out_path) > 0) {
                 fmt = fmt_from_path(&arena, out_path);
             } else if (str_eq(cmd, "obj")) {
-                fmt = FMT_OBJ;
+                if (is_linux) { fmt = FMT_ELFOBJ; } else { fmt = FMT_OBJ; }
+            } else if (library) {
+                if (is_linux) { fmt = FMT_SO; } else { fmt = FMT_DLL; }
             } else {
-                fmt = FMT_EXE;
+                if (is_linux) { fmt = FMT_ELF; } else { fmt = FMT_EXE; }
             }
         }
         if (emit_obj && !fmt_is_object(fmt)) {
-            fmt = FMT_OBJ;
+            if (is_linux) { fmt = FMT_ELFOBJ; } else { fmt = FMT_OBJ; }
         }
         var cg: Codegen = cg_new(&arena);
         cg.target_linux = fmt_is_linux(fmt);
@@ -493,6 +519,10 @@ func main() -> int {
         }
         if (emit_bytes) {
             print_hexdump(&cg.as_.code, cg.entry, cg.rdata.len, cg.data.len);
+        }
+        if (is_linux && (fmt == FMT_ELF || fmt == FMT_SO)) {
+            let ch_out: string = str_concat3(&arena, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin chmod +x \"", out_path, "\"");
+            exec(ch_out);
         }
         print("built: ", out_path);
         vec_free(&prog_args);

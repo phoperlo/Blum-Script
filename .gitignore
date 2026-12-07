@@ -5,6 +5,7 @@
 # Packaged distributions
 /dist/
 /*.zip
+/*.tar.gz
 /BlumScript-*-Setup.exe
 
 # Generated C, objects and binaries from examples

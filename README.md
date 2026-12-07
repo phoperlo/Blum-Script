@@ -135,7 +135,7 @@ printf("%d\n", add(2, 3));   // 5
 - **Дженерики `<T>`:** обобщённые структуры `struct Vec<T>` и функции `func swap<T>(...)` с мономорфизацией на этапе компиляции
 - **Срезы `[]T`:** жирный указатель `{ ptr: *T, len: int }`, `arr[start..end]` (`..end`, `start..`, `..`), поля `s.len`/`s.ptr` и индексация `s[i]`
 - **Низкоуровневые улучшения:** `@packed struct`, секция `.rdata` только для чтения для строк и констант, `[func_name]` в `asm { ... }` (`lea`/`mov`/`call`/`jmp`)
-- **Стандартная библиотека `std/`:** `std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm` (резолвятся автоматически рядом с бинарником)
+- **Стандартная библиотека `std/`:** `std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`, `std/linux.blm` (резолвятся автоматически рядом с бинарником)
 - **разделяемые библиотеки:** PE32+ `.dll` с таблицей экспорта и ELF64 `.so` с `.dynsym`/`.hash`/`DT_INIT`; `main` не обязателен
 
 ## Примеры
@@ -155,6 +155,7 @@ printf("%d\n", add(2, 3));   // 5
 - `modern.blm` — enum, `switch`, `do/while`, `+=`/`++`, `sizeof(expr)`, литералы, memory-stdlib;
 - `lib.blm` — разделяемая библиотека без `main`: экспорт функций и глобалов, `DllMain`/`DT_INIT`;
 - `v1_2_showcase.blm` — возможности v1.2.0 (`Vec<T>`, срезы `[]T`, методы, коллбэки, `@packed`, `extern` / `std/`);
+- `linux_ffi.blm` — нативный пример под Linux x86-64 (`std/linux.blm`, C-FFI `libc.so.6`, `Vec<T>`, `Str`);
 - `utils.blm` — модуль с функциями.
 
 ```powershell
@@ -182,16 +183,27 @@ site/index.html
 
 Откройте файл в браузере. Разделы: введение, установка, первая программа, переменные и типы, операторы, условия и циклы, функции, структуры, указатели и память, импорты и `asm`, песочница, шпаргалка.
 
-## Установщик
+## Установка (Windows и Linux)
 
-Основной установщик поставляет чистый **Self-Hosted** компилятор без зависимости от Rust (`bin\blumsc.exe` + `selfhost/*.blm`, документация, примеры, обучающий сайт):
+Основная поставка не зависит от Rust (`bin/blumsc` или `bin\blumsc.exe`, `std/*.blm`, `selfhost/*.blm`, документация, примеры, обучающий сайт):
 
-- **`BlumScript-1.1.0-SelfHosted-Setup.exe`** — рекомендуемый установщик (не требует прав администратора и Rust, добавляет `bin` в `PATH`, создаёт ярлыки и запись в «Приложения и возможности»).
+- **Windows x64 — `BlumScript-1.2.0-SelfHosted-Setup.exe`** (плюс portable `blumscript-1.2.0-selfhosted-windows.zip`): не требует прав администратора, добавляет `bin` в `PATH`, создаёт ярлыки и запись в «Приложения и возможности».
+- **Linux x86-64 — `blumscript-1.2.0-linux-x86_64.tar.gz`**: нативный ELF64-компилятор (`bin/blumsc`), `std/*.blm` (включая `std/linux.blm`), `selfhost/*.blm`, `install.sh` и `uninstall.sh`. На Linux `blumsc` по умолчанию собирает ELF64, сам ставит `+x` и поддерживает автообновление (`blumsc update`):
+
+```sh
+tar -xzf blumscript-1.2.0-linux-x86_64.tar.gz
+sh blumscript/install.sh
+# или установка в один шаг:
+curl -fsSL https://raw.githubusercontent.com/phoperlo/Blum-Script/main/installer/install.sh | sh
+```
 
 Устаревший `BlumScript-1.1.0-Rust-Setup.exe` (**Legacy Stage0**, deprecated) собирается только при явном флаге `.\installer\package.ps1 -IncludeRust`.
 
 ```
-bootstrap.ps1                # основная сборка и проверка selfhost (stage2 == stage3) без Rust
+bootstrap.ps1                # сборка и проверка selfhost (stage2 == stage3) + кросс-компиляция ELF64
+installer/install.sh         # установщик для Linux x86-64 (~/.local/share/blumscript + ~/.local/bin/blumsc)
+installer/uninstall.sh       # удаление для Linux
+installer/package-linux.ps1  # сборка архива blumscript-1.2.0-linux-x86_64.tar.gz
 installer/BlumScriptSetup.cs # исходник Windows GUI-мастера (.NET 4.x WinForms)
 installer/package.ps1        # по умолчанию пакует только SelfHosted; -IncludeRust для legacy Stage0
 installer/install.bat        # запускает BlumScriptSetup.exe (или install.ps1)
@@ -205,19 +217,20 @@ installer/uninstall.ps1      # удаление через PowerShell
 
 ```
 blumscript_rust/
-├── VERSION           # единый файл версии (1.1.0)
-├── bootstrap.ps1     # self-hosted сборка stage1->stage2==stage3 и проверки без Rust
+├── VERSION           # единый файл версии (1.2.0)
+├── bootstrap.ps1     # self-hosted сборка stage1->stage2==stage3 и проверки PE + ELF64 без Rust
 ├── DOCUMENTATION.md
 ├── LINUX_HANDOFF.md
 ├── README.md
 ├── ROADMAP.md
-├── selfhost/         # ОСНОВНОЙ компилятор BlumScript на самом BlumScript (23 модуля .blm)
-├── examples/         # примеры .blm
+├── std/              # стандартная библиотека v1.2.0 (vec, string, io, win32, linux)
+├── selfhost/         # ОСНОВНОЙ компилятор BlumScript на самом BlumScript (24 модуля .blm)
+├── examples/         # примеры .blm (включая v1_2_showcase.blm и linux_ffi.blm)
 ├── site/             # обучающий HTML-сайт с песочницей
-├── installer/        # установщик, деинсталлятор, упаковка
-├── src/              # [LEGACY / DEPRECATED] старая реализация Stage0 на Rust (на выводе)
+├── installer/        # установщики и упаковщики для Windows (.exe/.zip) и Linux (.tar.gz/install.sh)
+├── src/              # [LEGACY / DEPRECATED] старая реализация Stage0 на Rust (заморожена на 1.1.0)
 ├── Cargo.toml        # [LEGACY / DEPRECATED] манифест Stage0 на Rust
-└── tests/            # [LEGACY parity] интеграционные тесты паритета Stage0 vs selfhost
+└── tests/            # интеграционные тесты v1.2.0 (Windows + Linux ELF64) и legacy-паритета
 ```
 
 ## Лицензия

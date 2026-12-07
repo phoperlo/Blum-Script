@@ -179,7 +179,47 @@ try {
             if ($aRun -ne $aNoIr) { Fail "IR vs --no-ir mismatch on tests/v1_2_asm_ro.blm" }
         }
 
-        Ok "all self-hosted verification checks passed (zero Rust used)"
+        Step "verifying Linux x86-64 ELF64 cross-compilation"
+        $elfCompiler = Join-Path $relDir "blumsc-linux-test"
+        $null = & $outSelf build $selfMain --format elf -o $elfCompiler
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $elfCompiler)) { Fail "cross-compile selfhost to ELF64 failed" }
+        $hdr = [System.IO.File]::ReadAllBytes($elfCompiler)
+        if ($hdr.Length -lt 64 -or $hdr[0] -ne 0x7F -or $hdr[1] -ne 0x45 -or $hdr[2] -ne 0x4C -or $hdr[3] -ne 0x46 -or $hdr[4] -ne 2 -or [BitConverter]::ToUInt16($hdr, 18) -ne 62) {
+            Fail "invalid ELF64 x86-64 header for cross-compiled blumsc"
+        }
+        Remove-Item -Force -ErrorAction SilentlyContinue $elfCompiler
+
+        $v12Linux = Join-Path $testDir "v1_2_linux.blm"
+        if (Test-Path $v12Linux) {
+            $linIr = Join-Path $relDir "v1_2_linux_ir.elf"
+            $linNoIr = Join-Path $relDir "v1_2_linux_noir.elf"
+            $null = & $outSelf build $v12Linux --format elf -o $linIr
+            if ($LASTEXITCODE -ne 0) { Fail "ELF64 build failed for tests/v1_2_linux.blm" }
+            $null = & $outSelf build $v12Linux --format elf --no-ir -o $linNoIr
+            if ($LASTEXITCODE -ne 0) { Fail "ELF64 --no-ir build failed for tests/v1_2_linux.blm" }
+            Remove-Item -Force -ErrorAction SilentlyContinue $linIr, $linNoIr
+        }
+
+        $libEx = Join-Path $exDir "lib.blm"
+        if (Test-Path $libEx) {
+            $soOut = Join-Path $relDir "libtest.so"
+            $oOut = Join-Path $relDir "libtest.o"
+            $null = & $outSelf build $libEx --format so -o $soOut
+            if ($LASTEXITCODE -ne 0) { Fail "ELF .so build failed for examples/lib.blm" }
+            $null = & $outSelf obj $helloPath --format elfobj -o $oOut
+            if ($LASTEXITCODE -ne 0) { Fail "ELF .o build failed for examples/hello.blm" }
+            Remove-Item -Force -ErrorAction SilentlyContinue $soOut, $oOut
+        }
+
+        $linuxEx = Join-Path $exDir "linux_ffi.blm"
+        if (Test-Path $linuxEx) {
+            $linExOut = Join-Path $relDir "linux_ffi.elf"
+            $null = & $outSelf build $linuxEx --format elf -o $linExOut
+            if ($LASTEXITCODE -ne 0) { Fail "ELF64 build failed for examples/linux_ffi.blm" }
+            Remove-Item -Force -ErrorAction SilentlyContinue $linExOut
+        }
+
+        Ok "all self-hosted verification checks passed (Windows PE + Linux ELF64, zero Rust used)"
     }
 } finally {
     Pop-Location

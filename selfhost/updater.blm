@@ -49,10 +49,19 @@ func upd_cleanup_old(a: *Arena) {
     free(cast<*byte>(me));
 }
 
+func upd_is_linux() -> bool {
+    return file_exists("/proc/self/exe");
+}
+
 func upd_is_installed(a: *Arena, me: string) -> bool {
     let exe_dir: string = path_dirname(a, me);
     let root_dir: string = path_dirname(a, exe_dir);
     if (file_exists(path_join(a, root_dir, "version.txt"))) { return true; }
+    if (upd_is_linux()) {
+        if (file_exists(path_join(a, root_dir, "uninstall.sh"))) { return true; }
+        if (file_exists(path_join(a, exe_dir, "uninstall.sh"))) { return true; }
+        return false;
+    }
     if (file_exists(path_join(a, root_dir, "BlumScriptSetup.exe"))) { return true; }
     if (file_exists(path_join(a, exe_dir, "BlumScriptSetup.exe"))) { return true; }
     return false;
@@ -178,6 +187,131 @@ func upd_run_ps(a: *Arena, cur_ver: string, me: string, explicit: bool, stamp_pa
     return updated;
 }
 
+func upd_run_linux(a: *Arena, cur_ver: string, me: string, explicit: bool, stamp_path: string) -> bool {
+    let exe_dir: string = path_dirname(a, me);
+    let root_dir: string = path_dirname(a, exe_dir);
+    var install_root: string = exe_dir;
+    if (file_exists(path_join(a, root_dir, "version.txt")) || file_exists(path_join(a, root_dir, "uninstall.sh"))) {
+        install_root = root_dir;
+    }
+
+    let base_dir: string = "/tmp";
+    let stamp_str: string = upd_fmt_i64(a, ticks_ms());
+    let sh_path: string = path_join(a, base_dir, str_concat3(a, "blumsc_upd_", stamp_str, ".sh"));
+    let res_path: string = path_join(a, base_dir, str_concat3(a, "blumsc_upd_", stamp_str, ".res"));
+
+    var sh: ByteBuf = buf_new(2048);
+    buf_push_str(&sh, "#!/bin/sh\n");
+    buf_push_str(&sh, "export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH\"\n");
+    buf_push_str(&sh, "CUR_VER=\"$1\"; INSTALL_ROOT=\"$2\"; ME_BIN=\"$3\"; STATUS_OUT=\"$4\"; IS_EXP=\"$5\"\n");
+    buf_push_str(&sh, "if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then\n");
+    buf_push_str(&sh, "  [ \"$IS_EXP\" = \"1\" ] && echo \"[blumsc] curl and tar are required for Linux self-update.\"\n");
+    buf_push_str(&sh, "  exit 0\n");
+    buf_push_str(&sh, "fi\n");
+    buf_push_str(&sh, "JSON=$(curl -fsSL --max-time 5 -H \"User-Agent: BlumScript-Updater\" -H \"Accept: application/vnd.github+json\" \"https://api.github.com/repos/phoperlo/Blum-Script/releases?per_page=10\" 2>/dev/null) || {\n");
+    buf_push_str(&sh, "  [ \"$IS_EXP\" = \"1\" ] && echo \"[blumsc] Failed to check GitHub releases.\"\n");
+    buf_push_str(&sh, "  exit 0\n");
+    buf_push_str(&sh, "}\n");
+    buf_push_str(&sh, "PICK=\"\"\n");
+    buf_push_str(&sh, "if command -v python3 >/dev/null 2>&1; then\n");
+    buf_push_str(&sh, "  PICK=$(BLUM_JSON=\"$JSON\" BLUM_CUR=\"$CUR_VER\" python3 - <<'PY' 2>/dev/null\n");
+    buf_push_str(&sh, "import json, os, re\n");
+    buf_push_str(&sh, "def pver(s):\n");
+    buf_push_str(&sh, "    s = s.lstrip('vV').split('-')[0]\n");
+    buf_push_str(&sh, "    return tuple(int(x) for x in s.split('.')) if re.match(r'^\\d+(\\.\\d+)*$', s) else None\n");
+    buf_push_str(&sh, "cur = pver(os.environ.get('BLUM_CUR', '0'))\n");
+    buf_push_str(&sh, "rels = json.loads(os.environ.get('BLUM_JSON', '[]'))\n");
+    buf_push_str(&sh, "best_v, best_t, best_url = cur, '', ''\n");
+    buf_push_str(&sh, "for r in rels:\n");
+    buf_push_str(&sh, "    if r.get('draft') or r.get('prerelease'): continue\n");
+    buf_push_str(&sh, "    t = r.get('tag_name', '')\n");
+    buf_push_str(&sh, "    if t.endswith('-rust'): continue\n");
+    buf_push_str(&sh, "    v = pver(t)\n");
+    buf_push_str(&sh, "    if not v or (best_v and v <= best_v): continue\n");
+    buf_push_str(&sh, "    for a in r.get('assets', []):\n");
+    buf_push_str(&sh, "        if a.get('name', '').endswith('linux-x86_64.tar.gz'):\n");
+    buf_push_str(&sh, "            best_v, best_t, best_url = v, t.lstrip('vV'), a.get('browser_download_url', '')\n");
+    buf_push_str(&sh, "            break\n");
+    buf_push_str(&sh, "if best_url: print(best_t + '|' + best_url)\n");
+    buf_push_str(&sh, "PY\n");
+    buf_push_str(&sh, "  )\n");
+    buf_push_str(&sh, "fi\n");
+    buf_push_str(&sh, "if [ -z \"$PICK\" ]; then\n");
+    buf_push_str(&sh, "  [ \"$IS_EXP\" = \"1\" ] && echo \"[blumsc] Latest version ($CUR_VER) is already installed.\"\n");
+    buf_push_str(&sh, "  exit 0\n");
+    buf_push_str(&sh, "fi\n");
+    buf_push_str(&sh, "BEST_VER=\"${PICK%%|*}\" ; ASSET_URL=\"${PICK#*|}\"\n");
+    buf_push_str(&sh, "echo \"[blumsc] New version $BEST_VER available (current $CUR_VER). Updating...\"\n");
+    buf_push_str(&sh, "DL_FILE=\"/tmp/blumsc_dl_${BEST_VER}.tar.gz\" ; EXT_DIR=\"/tmp/blumsc_ext_${BEST_VER}\"\n");
+    buf_push_str(&sh, "rm -rf \"$DL_FILE\" \"$EXT_DIR\"\n");
+    buf_push_str(&sh, "curl -fsSL --max-time 60 -o \"$DL_FILE\" \"$ASSET_URL\" || { rm -f \"$DL_FILE\"; exit 0; }\n");
+    buf_push_str(&sh, "mkdir -p \"$EXT_DIR\"\n");
+    buf_push_str(&sh, "tar -xzf \"$DL_FILE\" -C \"$EXT_DIR\" || { rm -rf \"$DL_FILE\" \"$EXT_DIR\"; exit 0; }\n");
+    buf_push_str(&sh, "SRC_ROOT=\"$EXT_DIR\" ; [ -f \"$EXT_DIR/blumscript/bin/blumsc\" ] && SRC_ROOT=\"$EXT_DIR/blumscript\"\n");
+    buf_push_str(&sh, "ME_DIR=$(dirname \"$ME_BIN\") ; OLD_BIN=\"${ME_BIN}.old\"\n");
+    buf_push_str(&sh, "rm -f \"$OLD_BIN\" ; [ -f \"$ME_BIN\" ] && mv -f \"$ME_BIN\" \"$OLD_BIN\"\n");
+    buf_push_str(&sh, "if [ -f \"$SRC_ROOT/bin/blumsc\" ] && [ \"$(basename \"$ME_DIR\")\" = \"bin\" ]; then\n");
+    buf_push_str(&sh, "  mkdir -p \"$INSTALL_ROOT/bin\" \"$INSTALL_ROOT/std\" \"$INSTALL_ROOT/selfhost\" \"$INSTALL_ROOT/examples\"\n");
+    buf_push_str(&sh, "  cp -f \"$SRC_ROOT/bin/blumsc\" \"$ME_BIN\" && cp -rf \"$SRC_ROOT/std/.\" \"$INSTALL_ROOT/std/\"\n");
+    buf_push_str(&sh, "  [ -d \"$SRC_ROOT/selfhost\" ] && cp -rf \"$SRC_ROOT/selfhost/.\" \"$INSTALL_ROOT/selfhost/\"\n");
+    buf_push_str(&sh, "  [ -d \"$SRC_ROOT/examples\" ] && cp -rf \"$SRC_ROOT/examples/.\" \"$INSTALL_ROOT/examples/\"\n");
+    buf_push_str(&sh, "  [ -f \"$SRC_ROOT/version.txt\" ] && cp -f \"$SRC_ROOT/version.txt\" \"$INSTALL_ROOT/version.txt\"\n");
+    buf_push_str(&sh, "  [ -f \"$SRC_ROOT/edition.txt\" ] && cp -f \"$SRC_ROOT/edition.txt\" \"$INSTALL_ROOT/edition.txt\"\n");
+    buf_push_str(&sh, "elif [ -f \"$SRC_ROOT/bin/blumsc\" ]; then\n");
+    buf_push_str(&sh, "  cp -f \"$SRC_ROOT/bin/blumsc\" \"$ME_BIN\"\n");
+    buf_push_str(&sh, "  [ -d \"$SRC_ROOT/std\" ] && mkdir -p \"$ME_DIR/std\" && cp -rf \"$SRC_ROOT/std/.\" \"$ME_DIR/std/\"\n");
+    buf_push_str(&sh, "else\n");
+    buf_push_str(&sh, "  [ -f \"$OLD_BIN\" ] && mv -f \"$OLD_BIN\" \"$ME_BIN\"\n");
+    buf_push_str(&sh, "  rm -rf \"$DL_FILE\" \"$EXT_DIR\"; exit 0\n");
+    buf_push_str(&sh, "fi\n");
+    buf_push_str(&sh, "chmod +x \"$ME_BIN\" ; rm -f \"$OLD_BIN\" \"$DL_FILE\" ; rm -rf \"$EXT_DIR\"\n");
+    buf_push_str(&sh, "printf 'UPDATED:%s' \"$BEST_VER\" > \"$STATUS_OUT\"\n");
+    buf_push_str(&sh, "echo \"[blumsc] Updated to $BEST_VER.\"\n");
+
+    let wrote: bool = write_bytes(sh_path, sh.data, sh.len);
+    buf_free(&sh);
+    if (!wrote) { return false; }
+
+    var exp_flag: string = "0";
+    if (explicit) { exp_flag = "1"; }
+
+    var cmd: ByteBuf = buf_new(256);
+    buf_push_str(&cmd, "/bin/sh \"");
+    buf_push_str(&cmd, sh_path);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, cur_ver);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, install_root);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, me);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, res_path);
+    buf_push_str(&cmd, "\" \"");
+    buf_push_str(&cmd, exp_flag);
+    buf_push(&cmd, '"');
+    buf_push(&cmd, 0);
+    exec(cast<string>(cmd.data));
+    buf_free(&cmd);
+
+    delete_file(sh_path);
+
+    let now_s: string = upd_fmt_i64(a, ticks_ms());
+    write_bytes(stamp_path, cast<*byte>(now_s), len(now_s));
+
+    var updated: bool = false;
+    if (file_exists(res_path)) {
+        let status: string = read_file(res_path);
+        if (status != null) {
+            if (str_starts_with(status, "UPDATED:")) {
+                updated = true;
+            }
+            free(cast<*byte>(status));
+        }
+        delete_file(res_path);
+    }
+    return updated;
+}
+
 func upd_reexec_self(me: string) -> int {
     var cmd: ByteBuf = buf_new(256);
     buf_push(&cmd, '"');
@@ -232,9 +366,16 @@ func upd_check_before_cmd(a: *Arena, cur_ver: string, cmd: string, no_update: bo
         return false;
     }
 
+    let is_linux: bool = upd_is_linux();
     var tmp_dir: string = getenv("TEMP");
+    if (is_linux && len(tmp_dir) == 0) {
+        free(cast<*byte>(tmp_dir));
+        tmp_dir = getenv("TMPDIR");
+    }
     var stamp_dir: string = tmp_dir;
-    if (len(stamp_dir) == 0) { stamp_dir = path_dirname(a, me); }
+    if (len(stamp_dir) == 0) {
+        if (is_linux) { stamp_dir = "/tmp"; } else { stamp_dir = path_dirname(a, me); }
+    }
     let stamp_path: string = path_join(a, stamp_dir, "blumsc_update_stamp.txt");
 
     if (!is_exp && file_exists(stamp_path)) {
@@ -253,7 +394,12 @@ func upd_check_before_cmd(a: *Arena, cur_ver: string, cmd: string, no_update: bo
         }
     }
 
-    let did_update: bool = upd_run_ps(a, cur_ver, me, is_exp, stamp_path);
+    var did_update: bool = false;
+    if (is_linux) {
+        did_update = upd_run_linux(a, cur_ver, me, is_exp, stamp_path);
+    } else {
+        did_update = upd_run_ps(a, cur_ver, me, is_exp, stamp_path);
+    }
     free(cast<*byte>(tmp_dir));
 
     if (is_exp) {

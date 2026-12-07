@@ -81,7 +81,8 @@ diff -q a b && diff -q a c && diff -q a d
 - [x] **v1.2.0 P.5:** Срезы `[]T` (`arr[start..end]`, `s.len`, `s.ptr`, `s[i]`).
 - [x] **v1.2.0 P.4:** Дженерики `<T>` (`struct Vec<T>`, `func name<T>(...)`) с AST-мономорфизацией (`selfhost/mono.blm`).
 - [x] **v1.2.0 P.1:** C-FFI `extern "lib.dll" func ...` / `.so` (многобиблиотечный `.idata`, динамический ELF `.dynsym`/`.rela.dyn`/`.dynamic`/`.got`, Win64 + System V AMD64 ABI).
-- [x] **v1.2.0 P.7:** Стандартная библиотека `std/` (`std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`) + 3-ступенчатый self-hosted bootstrap fixpoint + тесты `tests/v1_2_features.blm` & `tests/v1_2_asm_ro.blm`.
+- [x] **v1.2.0 P.7:** Стандартная библиотека `std/` (`std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`, `std/linux.blm`) + 3-ступенчатый self-hosted bootstrap fixpoint + тесты `tests/v1_2_features.blm`, `tests/v1_2_asm_ro.blm` и `tests/v1_2_linux.blm`.
+- [x] **v1.2.0 Linux x86-64 Port:** нативный ELF64-компилятор `blumsc`, хост-режимы `run`/`build`/`update` под Linux, `std/linux.blm`, `installer/install.sh` + `installer/package-linux.ps1` (`blumscript-1.2.0-linux-x86_64.tar.gz`).
 - [x] **Post-1.2.0 статус Rust (`src/`):** Rust Stage0 помечен как deprecated legacy; удаление `src/`/`Cargo.toml` возможно в следующем цикле после стабилизации 1.2.0.
 
 ---

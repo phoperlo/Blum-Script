@@ -241,17 +241,22 @@
   <div class="code-wrap"><pre><code>cd blumscript_rust
 .\bootstrap.ps1</code></pre></div>
   <p>Скрипт соберёт <code>target\release\blumsc_self.exe</code>, проверит трёхэтапный fixpoint (<code>stage2 == stage3</code>) и запустит self-hosted проверки без единого вызова Rust.</p>
-  <h3>Установщик Windows</h3>
-  <p>Основная и рекомендуемая поставка — чистый <strong>Self-Hosted</strong> без зависимости от Rust:</p>
+  <h3>Установщик Windows и поставка Linux x86-64</h3>
+  <p>Основная и рекомендуемая поставка для обеих ОС — чистый <strong>Self-Hosted</strong> без зависимости от Rust:</p>
   <ul>
-    <li><strong><code>BlumScript-1.2.0-SelfHosted-Setup.exe</code></strong> — основной self-hosted компилятор, <code>std/*.blm</code>, исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
+    <li><strong><code>BlumScript-1.2.0-SelfHosted-Setup.exe</code></strong> (Windows x64) — основной self-hosted компилятор, <code>std/*.blm</code>, исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
+    <li><strong><code>blumscript-1.2.0-linux-x86_64.tar.gz</code></strong> (Linux x86-64) — нативный ELF64-компилятор <code>bin/blumsc</code>, стандартная библиотека <code>std/*.blm</code> (включая <code>std/linux.blm</code>), <code>selfhost/*.blm</code>, <code>install.sh</code> и <code>uninstall.sh</code>;</li>
     <li><strong><code>BlumScript-1.1.0-Rust-Setup.exe</code></strong> — <em>Legacy Stage0 (устаревший архив времён 1.1.0, больше не развивается)</em>.</li>
   </ul>
-  <p>Мастер без прав администратора обновит пользовательский <code>PATH</code>, создаст ярлыки в меню «Пуск» и запись в «Приложения и возможности».</p>
-  <div class="code-wrap"><pre><code>.\BlumScript-1.2.0-SelfHosted-Setup.exe
-:: тихая установка:
+  <p>На Windows мастер без прав администратора обновит пользовательский <code>PATH</code> и создаст ярлыки; на Linux <code>install.sh</code> ставит в <code>~/.local/share/blumscript</code> и создаёт симлинк <code>~/.local/bin/blumsc</code>:</p>
+  <div class="code-wrap"><pre><code># Windows (интерактивно или тихо):
 .\BlumScript-1.2.0-SelfHosted-Setup.exe --silent
-:: после установки откройте новый терминал:
+
+# Linux x86-64:
+tar -xzf blumscript-1.2.0-linux-x86_64.tar.gz &amp;&amp; sh blumscript/install.sh
+# или напрямую:
+curl -fsSL https://raw.githubusercontent.com/phoperlo/Blum-Script/main/installer/install.sh | sh
+
 blumsc run hello.blm</code></pre></div>
 </section>
 

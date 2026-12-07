@@ -1,0 +1,29 @@
+// Example: Linux x86-64 C-FFI + std/vec + std/string
+// Build on Windows or Linux: blumsc build examples/linux_ffi.blm --format elf -o linux_ffi
+// Run directly on Linux:      ./linux_ffi
+
+import "std/linux.blm";
+import "std/vec.blm";
+import "std/string.blm";
+
+func main() -> int {
+    print("PID: ", linux_pid());
+    print("UID: ", linux_uid());
+    print("Page size: ", linux_page_size());
+    print("CPU cores: ", linux_cpu_count());
+    print("/bin/sh exists: ", linux_path_exists("/bin/sh"));
+
+    var v: Vec<int> = Vec<int>.with_cap(4);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    print("Vec sum: ", v.get(0) + v.get(1) + v.get(2));
+    v.destroy();
+
+    var sb: StringBuilder = StringBuilder.new();
+    sb.push_str("Hello Linux");
+    sb.push_str(" from BlumScript!");
+    print(sb.as_str(), " (len=", sb.len, ")");
+    sb.destroy();
+    return 0;
+}

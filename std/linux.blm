@@ -1,0 +1,66 @@
+// BlumScript Standard Library: Linux / POSIX bindings via C-FFI (extern "libc.so.6")
+
+let R_OK: int = 4;
+let W_OK: int = 2;
+let X_OK: int = 1;
+let F_OK: int = 0;
+
+let STDIN_FD: int = 0;
+let STDOUT_FD: int = 1;
+let STDERR_FD: int = 2;
+
+let _SC_PAGESIZE: int = 30;
+let _SC_NPROCESSORS_ONLN: int = 84;
+
+extern "libc.so.6" func getpid() -> int;
+extern "libc.so.6" func getppid() -> int;
+extern "libc.so.6" func getuid() -> uint;
+extern "libc.so.6" func geteuid() -> uint;
+extern "libc.so.6" func usleep(usec: uint) -> int;
+extern "libc.so.6" func sleep(seconds: uint) -> uint;
+extern "libc.so.6" func isatty(fd: int) -> int;
+extern "libc.so.6" func access(pathname: string, mode: int) -> int;
+extern "libc.so.6" func chdir(path: string) -> int;
+extern "libc.so.6" func mkdir(pathname: string, mode: uint) -> int;
+extern "libc.so.6" func rmdir(pathname: string) -> int;
+extern "libc.so.6" func unlink(pathname: string) -> int;
+extern "libc.so.6" func getcwd(buf: *byte, size: int) -> string;
+extern "libc.so.6" func sysconf(name: int) -> int;
+extern "libc.so.6" func puts(s: string) -> int;
+extern "libc.so.6" func strlen(s: string) -> int;
+extern "libc.so.6" func strcmp(a: string, b: string) -> int;
+extern "libc.so.6" func getenv(name: string) -> string;
+extern "libc.so.6" func setenv(name: string, value: string, overwrite: int) -> int;
+extern "libc.so.6" func unsetenv(name: string) -> int;
+
+func linux_pid() -> int {
+    return getpid();
+}
+
+func linux_ppid() -> int {
+    return getppid();
+}
+
+func linux_uid() -> uint {
+    return getuid();
+}
+
+func linux_path_exists(path: string) -> bool {
+    return access(path, F_OK) == 0;
+}
+
+func linux_is_tty(fd: int) -> bool {
+    return isatty(fd) != 0;
+}
+
+func linux_page_size() -> int {
+    return sysconf(_SC_PAGESIZE);
+}
+
+func linux_cpu_count() -> int {
+    return sysconf(_SC_NPROCESSORS_ONLN);
+}
+
+func linux_strlen(s: string) -> int {
+    return strlen(s);
+}
