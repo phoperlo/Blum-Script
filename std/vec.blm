@@ -73,4 +73,8 @@ impl Vec<T> {
         self->len = 0;
         self->cap = 0;
     }
+
+    func free(self: *Vec<T>) {
+        self->destroy();
+    }
 }

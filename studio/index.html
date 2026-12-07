@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>BlumStudio — IDE для BlumScript</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="ide-root">
+    <!-- Top Title / Command Toolbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">BlumStudio</span>
+          <span id="blumsc-badge" class="badge">blumsc ...</span>
+          <span id="lsp-badge" class="badge hidden">LSP</span>
+        </div>
+        <button id="btn-switch-ws" class="btn-ghost" title="Сменить рабочую папку">
+          📁 <span id="ws-name">workspace</span>
+        </button>
+      </div>
+
+      <div class="topbar-center">
+        <div class="run-group">
+          <button id="btn-run" class="btn-primary" title="Запустить (F5)">▶ Run</button>
+          <button id="btn-run-noir" class="btn-tool" title="Нативный запуск --no-ir (Shift+F5)">⚡ --no-ir</button>
+          <button id="btn-check" class="btn-tool" title="Проверить типы и синтаксис">✓ Check</button>
+          <button id="btn-build" class="btn-tool" title="Собрать исполняемый файл (Ctrl+B)">🔨 Build</button>
+          <button id="btn-build-elf" class="btn-tool" title="Кросс-компиляция в Linux ELF64">🐧 ELF64</button>
+          <button id="btn-ast" class="btn-tool" title="Показать AST">AST</button>
+          <button id="btn-tokens" class="btn-tool" title="Показать токены">Tokens</button>
+        </div>
+        <input id="run-args" class="args-input" type="text" placeholder="Аргументы (-- args...)" />
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-save" class="btn-tool" title="Сохранить (Ctrl+S)">💾 Save</button>
+        <button id="btn-new-scratch" class="btn-tool" title="Новая песочница (Ctrl+N)">+ Песочница</button>
+      </div>
+    </header>
+
+    <!-- Middle Workbench -->
+    <div class="workbench">
+      <!-- Activity Bar -->
+      <aside class="activity-bar">
+        <button class="act-btn active" data-view="explorer" title="Файловый менеджер (Ctrl+Shift+E)">📁</button>
+        <button class="act-btn" data-view="search" title="Поиск по проекту (Ctrl+Shift+F)">🔍</button>
+        <button class="act-btn" data-view="outline" title="Символы файла (LSP Outline)">🧩</button>
+        <button class="act-btn" data-view="tutorials" title="Интерактивные туториалы">🎓</button>
+        <button class="act-btn" data-view="cheatsheet" title="Шпаргалка по BlumScript">📖</button>
+      </aside>
+
+      <!-- Left Sidebar -->
+      <aside id="sidebar" class="sidebar">
+        <!-- Explorer View -->
+        <section id="view-explorer" class="side-view active">
+          <div class="side-header">
+            <span>ПРОВОДНИК</span>
+            <div class="side-actions">
+              <button id="btn-new-file" class="icon-btn" title="Новый файл">+📄</button>
+              <button id="btn-new-dir" class="icon-btn" title="Новая папка">+📁</button>
+              <button id="btn-refresh-tree" class="icon-btn" title="Обновить">↻</button>
+            </div>
+          </div>
+          <div class="side-filter">
+            <input id="tree-filter" type="text" placeholder="Фильтр файлов..." />
+          </div>
+          <div id="file-tree" class="file-tree"></div>
+        </section>
+
+        <!-- Search View -->
+        <section id="view-search" class="side-view">
+          <div class="side-header">
+            <span>ПОИСК В ФАЙЛАХ</span>
+          </div>
+          <div class="side-filter search-box">
+            <input id="project-search-input" type="text" placeholder="Поиск текста (Enter)..." />
+            <button id="btn-project-search" class="icon-btn" title="Найти">↵</button>
+          </div>
+          <div id="search-results" class="search-results"></div>
+        </section>
+
+        <!-- Outline View (LSP) -->
+        <section id="view-outline" class="side-view">
+          <div class="side-header">
+            <span>СИМВОЛЫ (LSP)</span>
+            <button id="btn-refresh-outline" class="icon-btn" title="Обновить символы">↻</button>
+          </div>
+          <div id="outline-list" class="outline-list">Откройте .blm файл для просмотра символов.</div>
+        </section>
+
+        <!-- Tutorials View -->
+        <section id="view-tutorials" class="side-view">
+          <div class="side-header">
+            <span>ТУТОРИАЛЫ v1.2.0</span>
+            <span id="tut-progress" class="mini-pill">0 / 10</span>
+          </div>
+          <div id="tutorial-list" class="tutorial-list"></div>
+          <div id="tutorial-detail" class="tutorial-detail"></div>
+        </section>
+
+        <!-- Cheatsheet View -->
+        <section id="view-cheatsheet" class="side-view">
+          <div class="side-header">
+            <span>ШПАРГАЛКА</span>
+          </div>
+          <div class="cheatsheet-body">
+            <h4>Типы данных</h4>
+            <p><code>void</code>, <code>bool</code>, <code>char</code>, <code>byte</code>, <code>int</code>, <code>uint</code>, <code>float</code>, <code>string</code>, <code>*T</code>, <code>T[N]</code>, <code>[]T</code>, <code>func(A) -&gt; R</code></p>
+            <h4>Конструкции</h4>
+            <ul>
+              <li><code>let x: int = 10;</code> — неизменяемая переменная</li>
+              <li><code>var y: int = 20;</code> — изменяемая переменная</li>
+              <li><code>struct Foo&lt;T&gt; { val: T; }</code></li>
+              <li><code>impl Foo&lt;T&gt; { func get(self: *Foo&lt;T&gt;) -&gt; T ... }</code></li>
+              <li><code>extern "libc.so.6" func getpid() -&gt; int;</code></li>
+              <li><code>@packed struct Header { ... }</code></li>
+              <li><code>defer free(ptr);</code></li>
+            </ul>
+            <h4>Встроенные функции</h4>
+            <p><code>print</code>, <code>input</code>, <code>len</code>, <code>malloc</code>, <code>free</code>, <code>memcpy</code>, <code>memset</code>, <code>memcmp</code>, <code>strlen</code>, <code>strcmp</code>, <code>open</code>, <code>read</code>, <code>write</code>, <code>close</code>, <code>read_file</code>, <code>write_file</code>, <code>file_exists</code>, <code>delete_file</code>, <code>exec</code>, <code>spawn</code>, <code>wait</code>, <code>exit</code>, <code>sleep_ms</code>, <code>ticks_ms</code>, <code>getenv</code>, <code>exe_path</code>, <code>argc</code>, <code>argv</code>, <code>to_int</code>, <code>to_float</code></p>
+            <h4>Горячие клавиши</h4>
+            <ul>
+              <li><kbd>Ctrl+S</kbd> — сохранить файл</li>
+              <li><kbd>F5</kbd> — Run (IR / нативно)</li>
+              <li><kbd>Shift+F5</kbd> — Run <code>--no-ir</code></li>
+              <li><kbd>Ctrl+B</kbd> — Build</li>
+              <li><kbd>Ctrl+F</kbd> — поиск в файле</li>
+              <li><kbd>Ctrl+Shift+F</kbd> — поиск по проекту</li>
+              <li><kbd>Ctrl+/</kbd> — комментарий <code>//</code></li>
+              <li><kbd>Ctrl+Space</kbd> — автодополнение (LSP)</li>
+              <li><kbd>F12</kbd> — переход к определению (LSP)</li>
+              <li><kbd>Ctrl+K</kbd> — подсказка типа/дока (LSP Hover)</li>
+              <li><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd> — отступ</li>
+            </ul>
+          </div>
+        </section>
+      </aside>
+
+      <div id="resizer-v" class="resizer-v" title="Изменить ширину панели"></div>
+
+      <!-- Main Editor + Bottom Output -->
+      <main class="editor-column">
+        <!-- Tab Bar -->
+        <div class="tabs-row">
+          <div id="tab-bar" class="tab-bar"></div>
+          <div id="breadcrumb" class="breadcrumb"></div>
+        </div>
+
+        <!-- Find in File Overlay -->
+        <div id="find-bar" class="find-bar hidden">
+          <input id="find-input" type="text" placeholder="Найти в файле..." />
+          <span id="find-count" class="find-count">0/0</span>
+          <button id="find-prev" class="icon-btn" title="Предыдущее">↑</button>
+          <button id="find-next" class="icon-btn" title="Следующее">↓</button>
+          <button id="find-close" class="icon-btn" title="Закрыть (Esc)">✕</button>
+        </div>
+
+        <!-- Code Editor Container -->
+        <div id="editor-wrap" class="editor-wrap">
+          <div id="gutter" class="gutter"></div>
+          <div id="code-stage" class="code-stage">
+            <div id="active-line-hl" class="active-line-hl"></div>
+            <div id="diag-lines-layer" class="diag-lines-layer"></div>
+            <pre id="code-hl" class="code-hl" aria-hidden="true"><code id="code-hl-inner"></code></pre>
+            <textarea id="code-input" class="code-input" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+            <div id="autocomplete" class="autocomplete hidden"></div>
+            <div id="hover-card" class="hover-card hidden"></div>
+          </div>
+        </div>
+
+        <div id="resizer-h" class="resizer-h" title="Изменить высоту терминала"></div>
+
+        <!-- Bottom Output & Problems Panel -->
+        <section id="bottom-panel" class="bottom-panel">
+          <div class="panel-tabs">
+            <div class="panel-tab-btns">
+              <button class="panel-tab active" data-panel="output">Терминал / Вывод</button>
+              <button class="panel-tab" data-panel="problems">Проблемы <span id="problems-count" class="mini-pill">0</span></button>
+            </div>
+            <div class="panel-meta">
+              <span id="run-status" class="status-pill idle">Готов</span>
+              <span id="run-time" class="meta-text"></span>
+              <button id="btn-clear-out" class="icon-btn" title="Очистить вывод">🧹</button>
+            </div>
+          </div>
+          <div id="panel-output" class="panel-body active">
+            <pre id="output-pre" class="output-pre">Откройте файл .blm или выберите урок в разделе 🎓 Туториалы и нажмите ▶ Run (F5).</pre>
+          </div>
+          <div id="panel-problems" class="panel-body">
+            <div id="problems-list" class="problems-list">Ошибок компиляции нет.</div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span id="status-file">Нет открытого файла</span>
+        <span id="status-dirty" class="dirty-badge hidden">не сохранено</span>
+      </div>
+      <div class="status-right">
+        <span id="status-cursor">Стр 1, Стлб 1</span>
+        <span>UTF-8</span>
+        <span>BlumScript (.blm)</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Context Menu for File Tree -->
+  <div id="ctx-menu" class="ctx-menu hidden">
+    <button data-ctx="open">Открыть</button>
+    <button data-ctx="new-file">Новый файл здесь</button>
+    <button data-ctx="new-dir">Новая папка здесь</button>
+    <button data-ctx="rename">Переименовать</button>
+    <button data-ctx="delete" class="danger">Удалить</button>
+  </div>
+
+  <!-- Modal Dialog -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h3 id="modal-title">Ввод</h3>
+      <p id="modal-desc" class="modal-desc"></p>
+      <input id="modal-input" type="text" class="modal-input" />
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn-tool">Отмена</button>
+        <button id="modal-ok" class="btn-primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/tutorials.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,186 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "BlumScript",
+  "scopeName": "source.blumscript",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#asm_block" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#numbers" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#constants" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.blumscript",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.blumscript",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "storage.modifier.attribute.blumscript",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "asm_block": {
+      "name": "meta.embedded.assembly.blumscript",
+      "begin": "\\b(asm)\\s*\\{",
+      "beginCaptures": {
+        "1": { "name": "keyword.other.asm.blumscript" }
+      },
+      "end": "\\}",
+      "patterns": [
+        { "include": "#comments" },
+        {
+          "name": "variable.other.bracketed.blumscript",
+          "match": "\\[[A-Za-z_][A-Za-z0-9_]*\\]"
+        },
+        {
+          "name": "storage.type.register.x86.blumscript",
+          "match": "(?i)\\b(r(?:ax|bx|cx|dx|si|di|bp|sp|8|9|10|11|12|13|14|15)|e(?:ax|bx|cx|dx|si|di|bp|sp)|xmm(?:[0-9]|1[0-5]))\\b"
+        },
+        { "include": "#numbers" },
+        { "include": "#strings" },
+        {
+          "name": "keyword.mnemonic.x86.blumscript",
+          "match": "(?i)\\b(mov|lea|add|sub|imul|idiv|mul|div|and|or|xor|not|shl|shr|sar|cmp|test|jmp|je|jne|jg|jge|jl|jle|ja|jae|jb|jbe|call|ret|push|pop|nop|syscall|db|dq)\\b"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.blumscript",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.blumscript",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "chars": {
+      "name": "string.quoted.single.blumscript",
+      "match": "'(?:\\\\.|[^'\\\\])'"
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.blumscript",
+          "match": "\\b0[xX][0-9A-Fa-f]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.blumscript",
+          "match": "\\b[0-9]+\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.blumscript",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(func)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.func.blumscript" },
+            "2": { "name": "entity.name.function.blumscript" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.blumscript" },
+            "2": { "name": "entity.name.type.blumscript" }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(\"[^\"]*\")",
+          "captures": {
+            "1": { "name": "keyword.other.extern.blumscript" },
+            "2": { "name": "string.quoted.double.library.blumscript" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.blumscript",
+          "match": "\\b(if|else|while|do|for|switch|case|default|return|break|continue|defer)\\b"
+        },
+        {
+          "name": "keyword.declaration.blumscript",
+          "match": "\\b(let|var|func|struct|enum|impl|import|extern|asm)\\b"
+        },
+        {
+          "name": "keyword.operator.word.blumscript",
+          "match": "\\b(sizeof|cast|and|or|not)\\b"
+        },
+        {
+          "name": "variable.language.self.blumscript",
+          "match": "\\bself\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.blumscript",
+          "match": "\\b(void|bool|char|byte|int|uint|float|string)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.blumscript",
+          "match": "\\b(print|input|len|malloc|free|memcpy|memset|memcmp|strlen|strcmp|open|read|write|close|file_size|read_file|write_file|file_exists|delete_file|exec|spawn|wait|exit|sleep_ms|ticks_ms|getenv|exe_path|argc|argv|to_int|to_float|va_int|va_float)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.blumscript",
+          "match": "\\b(true|false|null)\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|<[^>]+>\\s*\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.blumscript" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.blumscript",
+          "match": "(->|\\.\\.\\.|\\.\\.|<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\+\\+|--|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^~!<>=])"
+        }
+      ]
+    }
+  }
+}

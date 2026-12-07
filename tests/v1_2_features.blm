@@ -73,7 +73,7 @@ func main() -> int {
     print("win32=", pid > 0, ":", cu, ":", cast<string>(&up[0]));
 
     if (rb.ptr != null) { free(rb.ptr); }
-    sb.destroy();
-    v.destroy();
+    sb.free();
+    v.free();
     return 0;
 }

@@ -140,4 +140,8 @@ impl StringBuilder {
         self->len = 0;
         self->cap = 0;
     }
+
+    func free(self: *StringBuilder) {
+        self->destroy();
+    }
 }

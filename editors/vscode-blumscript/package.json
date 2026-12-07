@@ -1,0 +1,39 @@
+{
+  "name": "blumscript",
+  "displayName": "BlumScript",
+  "description": "Syntax highlighting and language support for BlumScript (.blm)",
+  "version": "1.2.0",
+  "publisher": "phoperlo",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/phoperlo/Blum-Script"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "blumscript",
+        "aliases": [
+          "BlumScript",
+          "blumscript"
+        ],
+        "extensions": [
+          ".blm"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "blumscript",
+        "scopeName": "source.blumscript",
+        "path": "./syntaxes/blumscript.tmLanguage.json"
+      }
+    ]
+  }
+}
