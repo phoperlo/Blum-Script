@@ -21,6 +21,7 @@ struct IntpMachine {
     arg_ptrs: PtrVec;
     out_buf: ByteBuf;
     prog: StrMap;       // name -> *IrFunc
+    fn_names: PtrVec;   // function table index -> name (ptr = 0x70000000 + idx)
     depth: int;
     exited: bool;
     exit_code: int;
@@ -770,6 +771,21 @@ func intp_call(
                 case INST_ADDR_LOCAL:
                     vec_set(&v, i->dst, base + i->disp);
                     break;
+                case INST_ADDR_FN: {
+                    var fidx: int = -1;
+                    for (var fk: int = 0; fk < m->fn_names.len; fk++) {
+                        if (str_eq(cast<string>(vec_get(&m->fn_names, fk)), i->name)) {
+                            fidx = fk;
+                            break;
+                        }
+                    }
+                    if (fidx < 0) {
+                        fidx = m->fn_names.len;
+                        vec_push(&m->fn_names, cast<int>(i->name));
+                    }
+                    vec_set(&v, i->dst, 0x70000000 + fidx);
+                    break;
+                }
                 case INST_LEA_BASE:
                     vec_set(&v, i->dst, vec_get(&v, i->a) + i->disp);
                     break;
@@ -913,6 +929,25 @@ func intp_call(
                     if (i->has_dst && !m->has_error) { vec_set(&v, i->dst, r); }
                     break;
                 }
+                case INST_CALL_IND: {
+                    let fn_ptr: int = vec_get(&v, i->a);
+                    let fidx: int = fn_ptr - 0x70000000;
+                    if (fidx < 0 || fidx >= m->fn_names.len) {
+                        intp_fail(m, "null or invalid function pointer call");
+                        break;
+                    }
+                    let fname: string = cast<string>(vec_get(&m->fn_names, fidx));
+                    var vals: PtrVec = vec_new(i->args.len);
+                    for (var ak: int = 0; ak < i->args.len; ak++) {
+                        vec_push(&vals, vec_get(&v, vec_get(&i->args, ak)));
+                    }
+                    var rp: int = 0;
+                    if (i->flag2) { rp = base + i->ret_slot; }
+                    let r: int = intp_call(m, fname, &vals, &i->kinds, i->flag1, i->flag2, rp);
+                    vec_free(&vals);
+                    if (i->has_dst && !m->has_error) { vec_set(&v, i->dst, r); }
+                    break;
+                }
                 case INST_RTCALL: {
                     var gpr_a: PtrVec = vec_new(i->args.len);
                     for (var ak: int = 0; ak < i->args.len; ak++) {
@@ -990,6 +1025,7 @@ func intp_run(mod: *IrModule, dump: bool, args: *PtrVec, err: *string) -> int {
         arg_ptrs: vec_new(args->len),
         out_buf: buf_new(256),
         prog: map_new(mod->fns.len * 2 + 16),
+        fn_names: vec_new(16),
         depth: 0,
         exited: false,
         exit_code: 0,
@@ -1044,6 +1080,7 @@ func intp_run(mod: *IrModule, dump: bool, args: *PtrVec, err: *string) -> int {
     vec_free(&m.arg_ptrs);
     buf_free(&m.out_buf);
     map_free(&m.prog);
+    vec_free(&m.fn_names);
     free(m.buf);
 
     if (m.has_error) { return -1; }

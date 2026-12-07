@@ -542,6 +542,13 @@ func opt_replace_use(i: *IrInst, from_v: int, to_v: int) {
             if (i->b == from_v) { i->b = to_v; }
             break;
         case INST_CALL:
+        case INST_EXTCALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                if (vec_get(&i->args, k) == from_v) { vec_set(&i->args, k, to_v); }
+            }
+            break;
+        case INST_CALL_IND:
+            if (i->a == from_v) { i->a = to_v; }
             for (var k: int = 0; k < i->args.len; k++) {
                 if (vec_get(&i->args, k) == from_v) { vec_set(&i->args, k, to_v); }
             }

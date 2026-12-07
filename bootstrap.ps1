@@ -144,6 +144,41 @@ try {
         $null = & $outSelf run $asmPath
         if ($LASTEXITCODE -ne 0) { Fail "run failed on asm.blm" }
 
+        $v12Show = Join-Path $exDir "v1_2_showcase.blm"
+        if (Test-Path $v12Show) {
+            $sIr = & $outSelf run $v12Show | Out-String
+            if ($LASTEXITCODE -ne 0) { Fail "run failed on v1_2_showcase.blm" }
+            $sNoIr = & $outSelf run $v12Show --no-ir | Out-String
+            if ($LASTEXITCODE -ne 0) { Fail "run --no-ir failed on v1_2_showcase.blm" }
+            if ($sIr -ne $sNoIr) { Fail "IR vs --no-ir mismatch on v1_2_showcase.blm" }
+        }
+
+        $testDir = Join-Path $root "tests"
+        $v12Feat = Join-Path $testDir "v1_2_features.blm"
+        if (Test-Path $v12Feat) {
+            $tIr = & $outSelf run $v12Feat | Out-String
+            if ($LASTEXITCODE -ne 0) { Fail "run failed on tests/v1_2_features.blm" }
+            $tNoIr = & $outSelf run $v12Feat --no-ir | Out-String
+            if ($LASTEXITCODE -ne 0) { Fail "run --no-ir failed on tests/v1_2_features.blm" }
+            if ($tIr -ne $tNoIr) { Fail "IR vs --no-ir mismatch on tests/v1_2_features.blm" }
+            $tExe = Join-Path $relDir "v1_2_features_test.exe"
+            $null = & $outSelf build $v12Feat -o $tExe
+            if ($LASTEXITCODE -ne 0) { Fail "build failed on tests/v1_2_features.blm" }
+            $tBuilt = & $tExe | Out-String
+            Remove-Item -Force -ErrorAction SilentlyContinue $tExe
+            if ($LASTEXITCODE -ne 0) { Fail "built exe failed on tests/v1_2_features.blm" }
+            if ($tIr -ne $tBuilt) { Fail "run vs built exe mismatch on tests/v1_2_features.blm" }
+        }
+
+        $v12Asm = Join-Path $testDir "v1_2_asm_ro.blm"
+        if (Test-Path $v12Asm) {
+            $aRun = & $outSelf run $v12Asm | Out-String
+            if ($LASTEXITCODE -ne 0) { Fail "run failed on tests/v1_2_asm_ro.blm" }
+            $aNoIr = & $outSelf run $v12Asm --no-ir | Out-String
+            if ($LASTEXITCODE -ne 0) { Fail "run --no-ir failed on tests/v1_2_asm_ro.blm" }
+            if ($aRun -ne $aNoIr) { Fail "IR vs --no-ir mismatch on tests/v1_2_asm_ro.blm" }
+        }
+
         Ok "all self-hosted verification checks passed (zero Rust used)"
     }
 } finally {

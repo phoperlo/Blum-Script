@@ -60,11 +60,12 @@ func elf_isqrt_ge1(n: int) -> int {
     return b;
 }
 
-func elf_relocate_code(
+func elf_relocate_code_ext(
     as_: *Asm,
     text_va: int,
     rdata_va: int,
     data_va: int,
+    ext_got_vas: *PtrVec,
     code_out: *ByteBuf,
     err: *string
 ) -> bool {
@@ -95,13 +96,28 @@ func elf_relocate_code(
         } else if (f->kind == FIX_DATA_AFTER) {
             disp = data_va + f->val - (here + f->extra);
         } else if (f->kind == FIX_IAT) {
-            buf_free(code_out);
-            *err = "internal: Windows import in a Linux image";
-            return false;
+            let eidx: int = f->val - 20;
+            if (ext_got_vas == null || eidx < 0 || eidx >= ext_got_vas->len) {
+                buf_free(code_out);
+                *err = "internal: Windows import in a Linux image";
+                return false;
+            }
+            disp = vec_get(ext_got_vas, eidx) - here;
         }
         elf_put_u32(code_out->data, f->at, disp);
     }
     return true;
+}
+
+func elf_relocate_code(
+    as_: *Asm,
+    text_va: int,
+    rdata_va: int,
+    data_va: int,
+    code_out: *ByteBuf,
+    err: *string
+) -> bool {
+    return elf_relocate_code_ext(as_, text_va, rdata_va, data_va, null, code_out, err);
 }
 
 func elf_push_sym(
@@ -269,6 +285,253 @@ func elf_emit_dwarf_shdrs(
     elf_set_dwarf_sec(buf, shoff, sec_start + 4, sh_names, ".note.GNU-stack", note_off,   0);
 }
 
+func elf_write_dyn_exe(
+    path: string,
+    as_: *Asm,
+    rdata: *ByteBuf,
+    data: *ByteBuf,
+    entry: int,
+    exports: *PtrVec,
+    source: string,
+    err: *string
+) -> bool {
+    let IMAGE_BASE: int = 0x400000;
+    let PAGE: int = 0x1000;
+    let INTERP: string = "/lib64/ld-linux-x86-64.so.2";
+    let interp_len: int = len(INTERP) + 1;
+
+    var dyn_libs: PtrVec = vec_new(4);
+    var lib_seen: StrMap = map_new(8);
+    var dyn_syms: PtrVec = vec_new(as_->ext_imports.len);
+    var sym_idx_map: StrMap = map_new(as_->ext_imports.len * 2 + 8);
+    var imp_to_sym: PtrVec = vec_new(as_->ext_imports.len);
+
+    for (var i: int = 0; i < as_->ext_imports.len; i++) {
+        let ext: *ExtImport = cast<*ExtImport>(vec_get(&as_->ext_imports, i));
+        var lib: string = ext->lib;
+        if (len(lib) == 0) { lib = "libc.so.6"; }
+        if (!map_has(&lib_seen, lib)) {
+            map_set(&lib_seen, lib, 1);
+            vec_push(&dyn_libs, cast<int>(lib));
+        }
+        var sidx: int = 0;
+        if (!map_get(&sym_idx_map, ext->name, &sidx)) {
+            sidx = dyn_syms.len;
+            vec_push(&dyn_syms, cast<int>(ext->name));
+            map_set(&sym_idx_map, ext->name, sidx);
+        }
+        vec_push(&imp_to_sym, sidx);
+    }
+
+    var dynstr: ByteBuf = buf_new(256);
+    buf_push(&dynstr, 0);
+    var lib_offs: PtrVec = vec_new(dyn_libs.len);
+    for (var i: int = 0; i < dyn_libs.len; i++) {
+        let lb: string = cast<string>(vec_get(&dyn_libs, i));
+        vec_push(&lib_offs, dynstr.len);
+        buf_push_bytes(&dynstr, cast<*byte>(lb), len(lb));
+        buf_push(&dynstr, 0);
+    }
+    var sym_name_offs: PtrVec = vec_new(dyn_syms.len);
+    for (var i: int = 0; i < dyn_syms.len; i++) {
+        let nm: string = cast<string>(vec_get(&dyn_syms, i));
+        vec_push(&sym_name_offs, dynstr.len);
+        buf_push_bytes(&dynstr, cast<*byte>(nm), len(nm));
+        buf_push(&dynstr, 0);
+    }
+
+    var dynsym: ByteBuf = buf_new(24 * (1 + dyn_syms.len));
+    buf_push_zeros(&dynsym, 24);
+    for (var i: int = 0; i < dyn_syms.len; i++) {
+        let at: int = dynsym.len;
+        buf_push_zeros(&dynsym, 24);
+        elf_put_u32(dynsym.data, at, vec_get(&sym_name_offs, i));
+        *(dynsym.data + at + 4) = cast<byte>((1 << 4) | 2); // STB_GLOBAL, STT_FUNC
+    }
+
+    let nsyms: int = 1 + dyn_syms.len;
+    let nbucket: int = elf_isqrt_ge1(nsyms);
+    var hash_words: PtrVec = vec_new(2 + nbucket + nsyms);
+    for (var i: int = 0; i < 2 + nbucket + nsyms; i++) { vec_push(&hash_words, 0); }
+    vec_set(&hash_words, 0, nbucket);
+    vec_set(&hash_words, 1, nsyms);
+    for (var i: int = 0; i < dyn_syms.len; i++) {
+        let nm: string = cast<string>(vec_get(&dyn_syms, i));
+        let si: int = i + 1;
+        let h: int = elf_hash(nm) % nbucket;
+        vec_set(&hash_words, 2 + nbucket + si, vec_get(&hash_words, 2 + h));
+        vec_set(&hash_words, 2 + h, si);
+    }
+    var hash_bytes: ByteBuf = buf_new(hash_words.len * 4);
+    for (var i: int = 0; i < hash_words.len; i++) { buf_push_u32(&hash_bytes, vec_get(&hash_words, i)); }
+    vec_free(&hash_words);
+
+    let phnum: int = 6;
+    let interp_off: int = 64 + phnum * 56;
+    let dynsym_off: int = elf_align_up(interp_off + interp_len, 8);
+    let dynstr_off: int = dynsym_off + dynsym.len;
+    let hash_off: int = elf_align_up(dynstr_off + dynstr.len, 8);
+    let rela_off: int = elf_align_up(hash_off + hash_bytes.len, 8);
+    let rela_len: int = dyn_syms.len * 24;
+    let text_len: int = as_->code.len;
+    var text_off: int = elf_align_up(rela_off + rela_len, 16);
+    if (text_off < PAGE) { text_off = PAGE; }
+    let rdata_off: int = elf_align_up(text_off + text_len, PAGE);
+    let data_off: int = elf_align_up(rdata_off + rdata->len, PAGE);
+    let got_off: int = elf_align_up(data_off + data->len, 8);
+    let got_len: int = dyn_syms.len * 8;
+    let dyn_off: int = elf_align_up(got_off + got_len, 8);
+
+    let text_va: int = IMAGE_BASE + text_off;
+    let rdata_va: int = IMAGE_BASE + rdata_off;
+    let data_va: int = IMAGE_BASE + data_off;
+    let got_va: int = IMAGE_BASE + got_off;
+    let dyn_va: int = IMAGE_BASE + dyn_off;
+
+    var ext_got_vas: PtrVec = vec_new(imp_to_sym.len);
+    for (var i: int = 0; i < imp_to_sym.len; i++) {
+        vec_push(&ext_got_vas, got_va + 8 * vec_get(&imp_to_sym, i));
+    }
+
+    var code: ByteBuf = buf_new(0);
+    if (!elf_relocate_code_ext(as_, text_va, rdata_va, data_va, &ext_got_vas, &code, err)) {
+        vec_free(&ext_got_vas);
+        return false;
+    }
+    vec_free(&ext_got_vas);
+
+    var rela: ByteBuf = buf_new(rela_len + 8);
+    for (var i: int = 0; i < dyn_syms.len; i++) {
+        buf_push_u64(&rela, got_va + 8 * i);
+        buf_push_u64(&rela, ((i + 1) << 32) | 6); // R_X86_64_GLOB_DAT
+        buf_push_u64(&rela, 0);
+    }
+
+    var dynamic: ByteBuf = buf_new(16 * (lib_offs.len + 10));
+    for (var i: int = 0; i < lib_offs.len; i++) {
+        buf_push_u64(&dynamic, 1); buf_push_u64(&dynamic, vec_get(&lib_offs, i)); // DT_NEEDED
+    }
+    buf_push_u64(&dynamic, 4);  buf_push_u64(&dynamic, IMAGE_BASE + hash_off);   // DT_HASH
+    buf_push_u64(&dynamic, 5);  buf_push_u64(&dynamic, IMAGE_BASE + dynstr_off); // DT_STRTAB
+    buf_push_u64(&dynamic, 6);  buf_push_u64(&dynamic, IMAGE_BASE + dynsym_off); // DT_SYMTAB
+    buf_push_u64(&dynamic, 10); buf_push_u64(&dynamic, dynstr.len);              // DT_STRSZ
+    buf_push_u64(&dynamic, 11); buf_push_u64(&dynamic, 24);                      // DT_SYMENT
+    buf_push_u64(&dynamic, 7);  buf_push_u64(&dynamic, IMAGE_BASE + rela_off);   // DT_RELA
+    buf_push_u64(&dynamic, 8);  buf_push_u64(&dynamic, rela_len);                // DT_RELASZ
+    buf_push_u64(&dynamic, 9);  buf_push_u64(&dynamic, 24);                      // DT_RELAENT
+    buf_push_u64(&dynamic, 0);  buf_push_u64(&dynamic, 0);                       // DT_NULL
+
+    var dbg: DwDebugInfo = dw_build(as_->arena, &as_->lines, text_len, source, true, text_va);
+    var syms: PtrVec = vec_new(exports->len + 8);
+    var sym_seen: StrMap = map_new(exports->len + 16);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 0, 0, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 3, 6, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 3, 7, 0);
+    elf_push_sym(as_->arena, &syms, &sym_seen, "", 0, 3, 8, 0);
+    let first_global: int = syms.len;
+    for (var i: int = 0; i < exports->len; i++) {
+        let e: *ExportSym = cast<*ExportSym>(vec_get(exports, i));
+        if (!e->is_global) { elf_push_sym(as_->arena, &syms, &sym_seen, e->name, 1, 2, 6, text_va + e->off); }
+        else { elf_push_sym(as_->arena, &syms, &sym_seen, e->name, 1, 1, 8, data_va + e->off); }
+    }
+    elf_push_sym(as_->arena, &syms, &sym_seen, "blumsc_start", 1, 2, 6, text_va + entry);
+
+    var strtab: ByteBuf = buf_new(256);
+    var str_offs: StrMap = map_new(syms.len * 2 + 16);
+    elf_build_strtab(&syms, &strtab, &str_offs);
+
+    var shstrtab: ByteBuf = buf_new(240);
+    buf_push(&shstrtab, 0);
+    var sh_names: StrMap = map_new(32);
+    let sec_names: string[18] = [
+        ".interp", ".dynsym", ".dynstr", ".hash", ".rela.dyn",
+        ".text", ".rdata", ".data", ".got", ".dynamic",
+        ".symtab", ".strtab", ".shstrtab",
+        ".debug_abbrev", ".debug_info", ".debug_line", ".debug_str", ".note.GNU-stack"
+    ];
+    for (var i: int = 0; i < 18; i++) { elf_add_shstr(&shstrtab, &sh_names, sec_names[i]); }
+
+    var off: int = dyn_off + dynamic.len;
+    let rw_end: int = off;
+    let symtab_off: int = elf_align_up(off, 8);
+    off = symtab_off + 24 * syms.len;
+    let strtab_off: int = off;
+    off += strtab.len;
+    let shstrtab_off: int = off;
+    off += shstrtab.len;
+    let abbrev_off: int = off; off += dbg.abbrev.len;
+    let info_off: int = off;   off += dbg.info.len;
+    let line_off: int = off;   off += dbg.line.len;
+    let dstr_off: int = off;   off += dbg.str_.len;
+    let note_off: int = off;
+    let shoff: int = elf_align_up(off, 8);
+    let total: int = shoff + 64 * 19;
+
+    var out: ByteBuf = buf_new(total + 16);
+    buf_push_zeros(&out, total);
+    elf_write_ehdr(out.data, 2, text_va + entry, shoff, phnum, 19, 13);
+    elf_write_phdr(out.data, 0, 6, 4, 64, IMAGE_BASE + 64, phnum * 56, 8);                     // PT_PHDR
+    elf_write_phdr(out.data, 1, 3, 4, interp_off, IMAGE_BASE + interp_off, interp_len, 1);     // PT_INTERP
+    elf_write_phdr(out.data, 2, 1, 5, 0, IMAGE_BASE, text_off + text_len, PAGE);               // PT_LOAD RX
+    elf_write_phdr(out.data, 3, 1, 4, rdata_off, rdata_va, rdata->len, PAGE);                  // PT_LOAD R
+    elf_write_phdr(out.data, 4, 1, 6, data_off, data_va, rw_end - data_off, PAGE);             // PT_LOAD RW
+    elf_write_phdr(out.data, 5, 2, 6, dyn_off, dyn_va, dynamic.len, 8);                        // PT_DYNAMIC
+
+    elf_copy_slice(out.data, interp_off, cast<*byte>(INTERP), interp_len);
+    elf_copy_slice(out.data, dynsym_off, dynsym.data, dynsym.len);
+    elf_copy_slice(out.data, dynstr_off, dynstr.data, dynstr.len);
+    elf_copy_slice(out.data, hash_off, hash_bytes.data, hash_bytes.len);
+    elf_copy_slice(out.data, rela_off, rela.data, rela.len);
+    elf_copy_slice(out.data, text_off, code.data, code.len);
+    elf_copy_slice(out.data, rdata_off, rdata->data, rdata->len);
+    elf_copy_slice(out.data, data_off, data->data, data->len);
+    elf_copy_slice(out.data, dyn_off, dynamic.data, dynamic.len);
+    elf_copy_slice(out.data, abbrev_off, dbg.abbrev.data, dbg.abbrev.len);
+    elf_copy_slice(out.data, info_off, dbg.info.data, dbg.info.len);
+    elf_copy_slice(out.data, line_off, dbg.line.data, dbg.line.len);
+    elf_copy_slice(out.data, dstr_off, dbg.str_.data, dbg.str_.len);
+    elf_copy_slice(out.data, strtab_off, strtab.data, strtab.len);
+    elf_copy_slice(out.data, shstrtab_off, shstrtab.data, shstrtab.len);
+    elf_write_symtab_entries(out.data, symtab_off, &syms, &str_offs);
+
+    elf_set_shdr(out.data, shoff, 1,  elf_sh_name(&sh_names, ".interp"),   1, 2, IMAGE_BASE + interp_off, interp_off, interp_len);
+    elf_set_shdr_extra(out.data, shoff, 1, 0, 0, 1, 0);
+    elf_set_shdr(out.data, shoff, 2,  elf_sh_name(&sh_names, ".dynsym"),   11, 2, IMAGE_BASE + dynsym_off, dynsym_off, dynsym.len);
+    elf_set_shdr_extra(out.data, shoff, 2, 3, 1, 8, 24);
+    elf_set_shdr(out.data, shoff, 3,  elf_sh_name(&sh_names, ".dynstr"),   3, 2, IMAGE_BASE + dynstr_off, dynstr_off, dynstr.len);
+    elf_set_shdr_extra(out.data, shoff, 3, 0, 0, 1, 0);
+    elf_set_shdr(out.data, shoff, 4,  elf_sh_name(&sh_names, ".hash"),     5, 2, IMAGE_BASE + hash_off, hash_off, hash_bytes.len);
+    elf_set_shdr_extra(out.data, shoff, 4, 2, 0, 8, 4);
+    elf_set_shdr(out.data, shoff, 5,  elf_sh_name(&sh_names, ".rela.dyn"), 4, 2, IMAGE_BASE + rela_off, rela_off, rela.len);
+    elf_set_shdr_extra(out.data, shoff, 5, 2, 0, 8, 24);
+    elf_set_shdr(out.data, shoff, 6,  elf_sh_name(&sh_names, ".text"),     1, 6, text_va, text_off, text_len);
+    elf_set_shdr_extra(out.data, shoff, 6, 0, 0, 16, 0);
+    elf_set_shdr(out.data, shoff, 7,  elf_sh_name(&sh_names, ".rdata"),    1, 2, rdata_va, rdata_off, rdata->len);
+    elf_set_shdr_extra(out.data, shoff, 7, 0, 0, 8, 0);
+    elf_set_shdr(out.data, shoff, 8,  elf_sh_name(&sh_names, ".data"),     1, 3, data_va, data_off, data->len);
+    elf_set_shdr_extra(out.data, shoff, 8, 0, 0, 8, 0);
+    elf_set_shdr(out.data, shoff, 9,  elf_sh_name(&sh_names, ".got"),      1, 3, got_va, got_off, got_len);
+    elf_set_shdr_extra(out.data, shoff, 9, 0, 0, 8, 8);
+    elf_set_shdr(out.data, shoff, 10, elf_sh_name(&sh_names, ".dynamic"),  6, 3, dyn_va, dyn_off, dynamic.len);
+    elf_set_shdr_extra(out.data, shoff, 10, 3, 0, 8, 16);
+    elf_set_shdr(out.data, shoff, 11, elf_sh_name(&sh_names, ".symtab"),   2, 0, 0, symtab_off, 24 * syms.len);
+    elf_set_shdr_extra(out.data, shoff, 11, 12, first_global, 8, 24);
+    elf_set_shdr(out.data, shoff, 12, elf_sh_name(&sh_names, ".strtab"),   3, 0, 0, strtab_off, strtab.len);
+    elf_set_shdr_extra(out.data, shoff, 12, 0, 0, 1, 0);
+    elf_set_shdr(out.data, shoff, 13, elf_sh_name(&sh_names, ".shstrtab"), 3, 0, 0, shstrtab_off, shstrtab.len);
+    elf_set_shdr_extra(out.data, shoff, 13, 0, 0, 1, 0);
+    elf_emit_dwarf_shdrs(out.data, shoff, &sh_names, 14, abbrev_off, info_off, line_off, dstr_off, note_off, &dbg);
+
+    let ok: bool = write_entire_file(path, out.data, out.len);
+    if (!ok) { *err = str_concat(as_->arena, "cannot write output file: ", path); }
+    buf_free(&out); buf_free(&code); dw_free(&dbg);
+    buf_free(&dynsym); buf_free(&dynstr); buf_free(&hash_bytes); buf_free(&rela); buf_free(&dynamic);
+    vec_free(&dyn_libs); map_free(&lib_seen); vec_free(&dyn_syms); map_free(&sym_idx_map);
+    vec_free(&imp_to_sym); vec_free(&lib_offs); vec_free(&sym_name_offs);
+    vec_free(&syms); map_free(&sym_seen); buf_free(&strtab); map_free(&str_offs); buf_free(&shstrtab); map_free(&sh_names);
+    return ok;
+}
+
 func elf_write_exe(
     path: string,
     as_: *Asm,
@@ -279,6 +542,9 @@ func elf_write_exe(
     source: string,
     err: *string
 ) -> bool {
+    if (as_->ext_imports.len > 0) {
+        return elf_write_dyn_exe(path, as_, rdata, data, entry, exports, source, err);
+    }
     let IMAGE_BASE: int = 0x400000;
     let PAGE: int = 0x1000;
 

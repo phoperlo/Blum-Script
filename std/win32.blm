@@ -1,0 +1,40 @@
+// BlumScript Standard Library: Windows API bindings via C-FFI (extern)
+
+let MB_OK: uint = 0;
+let MB_OKCANCEL: uint = 1;
+let MB_YESNO: uint = 4;
+let MB_ICONERROR: uint = 0x10;
+let MB_ICONQUESTION: uint = 0x20;
+let MB_ICONWARNING: uint = 0x30;
+let MB_ICONINFORMATION: uint = 0x40;
+
+let IDOK: int = 1;
+let IDCANCEL: int = 2;
+let IDYES: int = 6;
+let IDNO: int = 7;
+
+extern "kernel32.dll" func GetCurrentProcessId() -> uint;
+extern "kernel32.dll" func GetLastError() -> uint;
+extern "kernel32.dll" func GetTickCount64() -> int;
+extern "kernel32.dll" func GetModuleHandleA(module_name: string) -> *void;
+extern "kernel32.dll" func LoadLibraryA(lib_name: string) -> *void;
+extern "kernel32.dll" func FreeLibrary(mod: *void) -> int;
+extern "kernel32.dll" func GetProcAddress(mod: *void, sym_name: string) -> *void;
+extern "kernel32.dll" func GetTempPathA(buflen: uint, buf: *byte) -> uint;
+extern "kernel32.dll" func lstrlenA(s: string) -> int;
+
+extern "user32.dll" func MessageBoxA(hwnd: *void, text: string, caption: string, typ: uint) -> int;
+extern "user32.dll" func CharUpperBuffA(lpsz: *byte, cch: uint) -> uint;
+extern "user32.dll" func CharLowerBuffA(lpsz: *byte, cch: uint) -> uint;
+
+func win32_msgbox(title: string, text: string) -> int {
+    return MessageBoxA(null, text, title, MB_OK | MB_ICONINFORMATION);
+}
+
+func win32_pid() -> uint {
+    return GetCurrentProcessId();
+}
+
+func win32_ticks_ms() -> int {
+    return GetTickCount64();
+}

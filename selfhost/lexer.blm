@@ -48,6 +48,8 @@ enum TokKind {
     TOK_COMMA,
     TOK_COLON,
     TOK_DOT,
+    TOK_DOTDOT,
+    TOK_DOTDOTDOT,
     TOK_ARROW,
     TOK_ASSIGN,
     TOK_PLUS_ASSIGN,
@@ -81,6 +83,7 @@ enum TokKind {
     TOK_TILDE,
     TOK_SHL,
     TOK_SHR,
+    TOK_AT,
     TOK_EOF
 }
 
@@ -413,11 +416,17 @@ func lex_source(a: *Arena, src: string, out_ts: *TokenStream, err: *string) -> b
             }
         }
 
+        if (c == '.' && i + 2 < n && cast<int>(*(p + i + 1)) == '.' && cast<int>(*(p + i + 2)) == '.') {
+            ts_push(&ts, mk_tok(TOK_DOTDOTDOT, tok_line));
+            i += 3;
+            continue;
+        }
         // two-char operators
         if (i + 1 < n) {
             let c1: int = cast<int>(*(p + i + 1));
             var two: int = 0;
             if (c == '=' && c1 == '=')      { two = TOK_EQ_EQ; }
+            else if (c == '.' && c1 == '.') { two = TOK_DOTDOT; }
             else if (c == '!' && c1 == '=') { two = TOK_NOT_EQ; }
             else if (c == '<' && c1 == '=') { two = TOK_LE; }
             else if (c == '>' && c1 == '=') { two = TOK_GE; }
@@ -469,6 +478,7 @@ func lex_source(a: *Arena, src: string, out_ts: *TokenStream, err: *string) -> b
             case '^': one = TOK_CARET; break;
             case '~': one = TOK_TILDE; break;
             case '!': one = TOK_NOT; break;
+            case '@': one = TOK_AT; break;
             default:
                 ts_free(&ts);
                 *err = "unexpected character";
@@ -528,6 +538,8 @@ func tok_kind_name(k: int) -> string {
         case TOK_COMMA:          return "Comma";
         case TOK_COLON:          return "Colon";
         case TOK_DOT:            return "Dot";
+        case TOK_DOTDOT:         return "DotDot";
+        case TOK_DOTDOTDOT:      return "DotDotDot";
         case TOK_ARROW:          return "Arrow";
         case TOK_ASSIGN:         return "Assign";
         case TOK_PLUS_ASSIGN:    return "PlusAssign";
@@ -561,6 +573,7 @@ func tok_kind_name(k: int) -> string {
         case TOK_TILDE:          return "Tilde";
         case TOK_SHL:            return "Shl";
         case TOK_SHR:            return "Shr";
+        case TOK_AT:             return "At";
         case TOK_EOF:            return "Eof";
         default:                 return "Unknown";
     }

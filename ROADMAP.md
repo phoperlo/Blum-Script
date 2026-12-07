@@ -1,9 +1,8 @@
 # BlumScript — дорожная карта и readiness-чеклист
 
-**Версия:** 1.1.0
-**Текущий статус:** язык жизнеспособен; все пункты readiness-чеклиста закрыты.
-**Self-hosting:** запланирован как отдельный финальный этап, **не начинать** до
-прохождения gate ниже.
+**Версия:** 1.2.0
+**Текущий статус:** компилятор полностью self-hosted (`selfhost/`), реализованы C-FFI (`extern`), function pointers (`func(...)`), методы структур (`impl` / `func (self)`), дженерики (`<T>`), срезы (`[]T`), `@packed`, `.rdata`, `[func_name]` в inline-asm и стандартная библиотека `std/`.
+**Статус Rust-версии (`src/`):** Legacy Stage0 официально помечена как **устаревшая (deprecated archive)** после выхода `1.2.0`; вся дальнейшая разработка идёт исключительно на BlumScript (`selfhost/`).
 
 ---
 
@@ -68,22 +67,22 @@ diff -q a b && diff -q a c && diff -q a d
 
 ## 3. Прогресс по языку и вытеснению Rust
 
-Реализовано сверх базового gate:
+Реализовано в **v1.1.0 → v1.2.0** (в `selfhost/` и `std/`):
 
 - [x] `defer` (LIFO-очистка блоков, циклов, `switch` и `return` в IR, `--no-ir` и интерпретаторе).
 - [x] Строки в heap: `s1 + s2`, `s += s2`, `substr`, `str_find`.
 - [x] Произвольный файловый и байтовый I/O: `read_bytes`, `read_file`, `write_bytes`, `file_exists`, `delete_file`.
-- [x] Подпроцессы и таймер: `exec`, `spawn`, `wait`, `exit`, `sleep_ms`, `ticks_ms`.
-- [x] Самодостаточный `blumsc run` в `selfhost` (включая `--no-ir` и `asm {}` через `exec`).
-- [x] Автономная сборка и проверка без Rust (`bootstrap.ps1`, `package.ps1` без `-IncludeRust` по умолчанию).
-
-Следующие языковые/архитектурные улучшения:
-
-- Методы и `impl`-блоки.
-- Обобщения (generics).
-- `switch` по диапазонам и строкам.
-- Массивы переменной длины / срез `[a:b]`.
-- Финальное удаление `src/` и `Cargo.toml` после переноса тестов на чистый BlumScript.
+- [x] Подпроцессы, окружение и таймер: `exec`, `spawn`, `wait`, `exit`, `sleep_ms`, `ticks_ms`, `getenv`, `exe_path`.
+- [x] Самодостаточный `blumsc run` в `selfhost` (включая `--no-ir`, `asm {}` и `extern`).
+- [x] Автообновление с GitHub Releases (`selfhost/updater.blm`, `blumsc update`).
+- [x] **v1.2.0 P.6:** `@packed` структуры, `.rdata` read-only секция, `[func_name]` в `asm { ... }`.
+- [x] **v1.2.0 P.2:** Указатели на функции `func(T1, T2) -> Ret`, `&fn`, косвенные вызовы `cb(...)`.
+- [x] **v1.2.0 P.3:** Методы структур (`impl Struct { ... }`, `func (self: *Struct) name(...)`, `.` и `->`).
+- [x] **v1.2.0 P.5:** Срезы `[]T` (`arr[start..end]`, `s.len`, `s.ptr`, `s[i]`).
+- [x] **v1.2.0 P.4:** Дженерики `<T>` (`struct Vec<T>`, `func name<T>(...)`) с AST-мономорфизацией (`selfhost/mono.blm`).
+- [x] **v1.2.0 P.1:** C-FFI `extern "lib.dll" func ...` / `.so` (многобиблиотечный `.idata`, динамический ELF `.dynsym`/`.rela.dyn`/`.dynamic`/`.got`, Win64 + System V AMD64 ABI).
+- [x] **v1.2.0 P.7:** Стандартная библиотека `std/` (`std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`) + 3-ступенчатый self-hosted bootstrap fixpoint + тесты `tests/v1_2_features.blm` & `tests/v1_2_asm_ro.blm`.
+- [x] **Post-1.2.0 статус Rust (`src/`):** Rust Stage0 помечен как deprecated legacy; удаление `src/`/`Cargo.toml` возможно в следующем цикле после стабилизации 1.2.0.
 
 ---
 

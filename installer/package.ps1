@@ -87,7 +87,7 @@ function Build-EditionPackage {
 
     $edDir = Join-Path $distRoot $Slug
     Step "preparing $edDir ($EditionLabel)"
-    New-Item -ItemType Directory -Force -Path $edDir, (Join-Path $edDir "examples"), (Join-Path $edDir "site") | Out-Null
+    New-Item -ItemType Directory -Force -Path $edDir, (Join-Path $edDir "examples"), (Join-Path $edDir "site"), (Join-Path $edDir "std") | Out-Null
 
     Copy-Item -Force $CompilerSrc (Join-Path $edDir "blumsc.exe")
     Set-Content -Encoding UTF8 -Path (Join-Path $edDir "edition.txt") -Value $EditionLabel
@@ -104,6 +104,10 @@ function Build-EditionPackage {
     }
     Get-ChildItem -Path (Join-Path $project "examples") -Filter "*.blm" -File |
         ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $edDir "examples") }
+    if (Test-Path (Join-Path $project "std")) {
+        Get-ChildItem -Path (Join-Path $project "std") -Filter "*.blm" -File |
+            ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $edDir "std") }
+    }
 
     $site = Join-Path $project "site\index.html"
     if (Test-Path $site) { Copy-Item -Force $site (Join-Path $edDir "site") }

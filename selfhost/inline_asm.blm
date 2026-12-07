@@ -536,14 +536,16 @@ func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
     if (ops->len >= 1) { op0 = cast<*AsmOp>(vec_get(ops, 0)); }
     if (ops->len >= 2) { op1 = cast<*AsmOp>(vec_get(ops, 1)); }
 
-    if (!str_eq(mn, "lea") && ((op0 != null && op0->kind == AOP_MEM_CODE) || (op1 != null && op1->kind == AOP_MEM_CODE))) {
-        ia_fail(ctx, "asm: function/label operand is only supported with lea");
+    if (!str_eq(mn, "lea") && !str_eq(mn, "call") && !str_eq(mn, "jmp") && !str_eq(mn, "mov") &&
+        ((op0 != null && op0->kind == AOP_MEM_CODE) || (op1 != null && op1->kind == AOP_MEM_CODE))) {
+        ia_fail(ctx, "asm: [function/label] operand is only supported with lea, mov, call, or jmp");
         return;
     }
 
     if (str_eq(mn, "jmp")) {
-        if (op0 != null && op0->kind == AOP_LABEL) {
-            let t: int = ia_label_target(ctx, op0->label);
+        if (op0 != null && (op0->kind == AOP_LABEL || op0->kind == AOP_MEM_CODE)) {
+            var t: int = op0->imm;
+            if (op0->kind == AOP_LABEL) { t = ia_label_target(ctx, op0->label); }
             if (!ctx->has_error) { asm_jmp(as_, t); }
             return;
         }
@@ -580,8 +582,9 @@ func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
     }
 
     if (str_eq(mn, "call")) {
-        if (op0 != null && op0->kind == AOP_LABEL) {
-            let t: int = ia_label_target(ctx, op0->label);
+        if (op0 != null && (op0->kind == AOP_LABEL || op0->kind == AOP_MEM_CODE)) {
+            var t: int = op0->imm;
+            if (op0->kind == AOP_LABEL) { t = ia_label_target(ctx, op0->label); }
             if (!ctx->has_error) { asm_call_rel(as_, t); }
             return;
         }
@@ -690,6 +693,10 @@ func ia_emit_insn(ctx: *AsmCtx, as_: *Asm, mn: string, ops: *PtrVec) {
         }
         if (op0->kind == AOP_REG && (op1->kind == AOP_MEM_BASE || op1->kind == AOP_MEM_DATA)) {
             ia_emit_load(as_, op0->reg, op1, op0->sz);
+            return;
+        }
+        if (op0->kind == AOP_REG && op1->kind == AOP_MEM_CODE) {
+            asm_rip1(as_, 0x8B, op0->sz == SZ_8, op0->reg, FIX_LOCAL, op1->imm);
             return;
         }
         if ((op0->kind == AOP_MEM_BASE || op0->kind == AOP_MEM_DATA) && op1->kind == AOP_REG) {

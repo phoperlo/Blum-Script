@@ -1,0 +1,78 @@
+// BlumScript Standard Library: File I/O wrappers over BlumScript runtime
+
+struct File {
+    handle: *void;
+    is_open: bool;
+}
+
+impl File {
+    func open_read(path: string) -> File {
+        let h: *void = open(path, 0);
+        if (h == null || cast<int>(h) == -1) {
+            return File { handle: null, is_open: false };
+        }
+        return File { handle: h, is_open: true };
+    }
+
+    func open_write(path: string) -> File {
+        let h: *void = open(path, 1);
+        if (h == null || cast<int>(h) == -1) {
+            return File { handle: null, is_open: false };
+        }
+        return File { handle: h, is_open: true };
+    }
+
+    func read_slice(self: *File, buf: []byte) -> int {
+        if (!self->is_open || buf.len <= 0) { return 0; }
+        return read(self->handle, buf.ptr, buf.len);
+    }
+
+    func write_slice(self: *File, data: []byte) -> int {
+        if (!self->is_open || data.len <= 0) { return 0; }
+        return write(self->handle, data.ptr, data.len);
+    }
+
+    func write_str(self: *File, s: string) -> int {
+        if (!self->is_open) { return 0; }
+        return write(self->handle, cast<*byte>(s), len(s));
+    }
+
+    func size(self: *File) -> int {
+        if (!self->is_open) { return -1; }
+        return file_size(self->handle);
+    }
+
+    func close(self: *File) {
+        if (self->is_open && self->handle != null) {
+            close(self->handle);
+        }
+        self->handle = null;
+        self->is_open = false;
+    }
+}
+
+func io_read_all_bytes(path: string) -> []byte {
+    var n: int = 0;
+    let p: *byte = read_bytes(path, &n);
+    if (p == null) {
+        let nil_b: *byte = null;
+        return nil_b[0..0];
+    }
+    return p[0..n];
+}
+
+func io_write_all_bytes(path: string, data: []byte) -> bool {
+    return write_bytes(path, data.ptr, data.len);
+}
+
+func io_read_text(path: string) -> string {
+    return read_file(path);
+}
+
+func io_exists(path: string) -> bool {
+    return file_exists(path);
+}
+
+func io_remove(path: string) -> bool {
+    return delete_file(path);
+}

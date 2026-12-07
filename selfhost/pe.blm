@@ -95,44 +95,112 @@ func pe_import_name(idx: int) -> string {
     return imports[idx];
 }
 
-func pe_build_idata(idata_rva: int, ilt_off_out: *int, iat_off_out: *int) -> ByteBuf {
-    let nimp: int = PE_IMPORT_COUNT;
-    let dll: string = "kernel32.dll";
+struct PeDllGroup {
+    dll: string;
+    syms: PtrVec;
+    slot_ids: PtrVec;
+    ilt_off: int;
+    iat_off: int;
+    dll_off: int;
+    hint_offs: PtrVec;
+}
 
-    var off: int = 40;
-    let ilt_off: int = off;
-    off += (nimp + 1) * 8;
-    let iat_off: int = off;
-    off += (nimp + 1) * 8;
-    var hint_offs: int[20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    for (var i: int = 0; i < nimp; i++) {
-        hint_offs[i] = off;
-        off += 2 + len(pe_import_name(i)) + 1;
-        if ((off % 2) == 1) { off++; }
+func pe_build_idata_as(as_: *Asm, idata_rva: int, iat_rvas: *PtrVec, dir_sz_out: *int) -> ByteBuf {
+    let a: *Arena = as_->arena;
+    var groups: PtrVec = vec_new(4);
+
+    let kgrp: *PeDllGroup = cast<*PeDllGroup>(arena_alloc(a, sizeof(PeDllGroup)));
+    kgrp->dll = "kernel32.dll";
+    kgrp->syms = vec_new(PE_IMPORT_COUNT + 4);
+    kgrp->slot_ids = vec_new(PE_IMPORT_COUNT + 4);
+    kgrp->hint_offs = vec_new(PE_IMPORT_COUNT + 4);
+    for (var i: int = 0; i < PE_IMPORT_COUNT; i++) {
+        vec_push(&kgrp->syms, cast<int>(pe_import_name(i)));
+        vec_push(&kgrp->slot_ids, i);
     }
-    let dll_off: int = off;
-    off += len(dll) + 1;
-    let idata_size: int = off;
+    vec_push(&groups, cast<int>(kgrp));
 
-    *ilt_off_out = ilt_off;
-    *iat_off_out = iat_off;
+    let total_slots: int = PE_IMPORT_COUNT + as_->ext_imports.len;
+    for (var i: int = 0; i < as_->ext_imports.len; i++) {
+        let ext: *ExtImport = cast<*ExtImport>(vec_get(&as_->ext_imports, i));
+        var dll: string = ext->lib;
+        if (len(dll) == 0) { dll = "kernel32.dll"; }
+        let low_dll: string = ascii_lower(a, dll);
+        var target: *PeDllGroup = null;
+        for (var g: int = 0; g < groups.len; g++) {
+            let cand: *PeDllGroup = cast<*PeDllGroup>(vec_get(&groups, g));
+            if (str_eq(ascii_lower(a, cand->dll), low_dll)) {
+                target = cand;
+                break;
+            }
+        }
+        if (target == null) {
+            target = cast<*PeDllGroup>(arena_alloc(a, sizeof(PeDllGroup)));
+            target->dll = dll;
+            target->syms = vec_new(8);
+            target->slot_ids = vec_new(8);
+            target->hint_offs = vec_new(8);
+            vec_push(&groups, cast<int>(target));
+        }
+        vec_push(&target->syms, cast<int>(ext->name));
+        vec_push(&target->slot_ids, PE_IMPORT_COUNT + i);
+    }
+
+    let dir_sz: int = (groups.len + 1) * 20;
+    *dir_sz_out = dir_sz;
+    var off: int = dir_sz;
+    for (var g: int = 0; g < groups.len; g++) {
+        let grp: *PeDllGroup = cast<*PeDllGroup>(vec_get(&groups, g));
+        grp->ilt_off = off;
+        off += (grp->syms.len + 1) * 8;
+        grp->iat_off = off;
+        off += (grp->syms.len + 1) * 8;
+    }
+    for (var g: int = 0; g < groups.len; g++) {
+        let grp: *PeDllGroup = cast<*PeDllGroup>(vec_get(&groups, g));
+        grp->hint_offs.len = 0;
+        for (var j: int = 0; j < grp->syms.len; j++) {
+            vec_push(&grp->hint_offs, off);
+            let nm: string = cast<string>(vec_get(&grp->syms, j));
+            off += 2 + len(nm) + 1;
+            if ((off % 2) == 1) { off++; }
+        }
+    }
+    for (var g: int = 0; g < groups.len; g++) {
+        let grp: *PeDllGroup = cast<*PeDllGroup>(vec_get(&groups, g));
+        grp->dll_off = off;
+        off += len(grp->dll) + 1;
+    }
+    let idata_size: int = off;
 
     var idata: ByteBuf = buf_new(idata_size + 16);
     buf_push_zeros(&idata, idata_size);
     if (idata_rva == 0) {
         return idata;
     }
-    pe_put_u32(idata.data, 0, idata_rva + ilt_off);
-    pe_put_u32(idata.data, 12, idata_rva + dll_off);
-    pe_put_u32(idata.data, 16, idata_rva + iat_off);
-    memcpy(idata.data + dll_off, cast<*byte>(dll), len(dll));
-    for (var i: int = 0; i < nimp; i++) {
-        let h: int = hint_offs[i];
-        let nm: string = pe_import_name(i);
-        memcpy(idata.data + h + 2, cast<*byte>(nm), len(nm));
-        let rva: int = idata_rva + h;
-        pe_put_u64(idata.data, ilt_off + 8 * i, rva);
-        pe_put_u64(idata.data, iat_off + 8 * i, rva);
+
+    iat_rvas->len = 0;
+    for (var i: int = 0; i < total_slots; i++) {
+        vec_push(iat_rvas, 0);
+    }
+
+    for (var g: int = 0; g < groups.len; g++) {
+        let grp: *PeDllGroup = cast<*PeDllGroup>(vec_get(&groups, g));
+        let desc: int = g * 20;
+        pe_put_u32(idata.data, desc + 0, idata_rva + grp->ilt_off);
+        pe_put_u32(idata.data, desc + 12, idata_rva + grp->dll_off);
+        pe_put_u32(idata.data, desc + 16, idata_rva + grp->iat_off);
+        memcpy(idata.data + grp->dll_off, cast<*byte>(grp->dll), len(grp->dll));
+        for (var j: int = 0; j < grp->syms.len; j++) {
+            let h: int = vec_get(&grp->hint_offs, j);
+            let nm: string = cast<string>(vec_get(&grp->syms, j));
+            memcpy(idata.data + h + 2, cast<*byte>(nm), len(nm));
+            let rva: int = idata_rva + h;
+            pe_put_u64(idata.data, grp->ilt_off + 8 * j, rva);
+            pe_put_u64(idata.data, grp->iat_off + 8 * j, rva);
+            let sid: int = vec_get(&grp->slot_ids, j);
+            vec_set(iat_rvas, sid, idata_rva + grp->iat_off + 8 * j);
+        }
     }
     return idata;
 }
@@ -142,8 +210,7 @@ func pe_relocate_code(
     text_rva: int,
     rdata_rva: int,
     data_rva: int,
-    idata_rva: int,
-    iat_off: int,
+    iat_rvas: *PtrVec,
     code_out: *ByteBuf,
     err: *string
 ) -> bool {
@@ -163,7 +230,7 @@ func pe_relocate_code(
             }
             disp = target - (f->at + 4);
         } else if (f->kind == FIX_IAT) {
-            disp = (idata_rva + iat_off + 8 * f->val) - here;
+            disp = vec_get(iat_rvas, f->val) - here;
         } else if (f->kind == FIX_RDATA) {
             disp = (rdata_rva + f->val) - here;
         } else if (f->kind == FIX_DATA) {
@@ -198,9 +265,9 @@ func pe_write_exe(
     let IMAGE_BASE: int = 0x140000000;
     let HEADERS: int = 0x200;
 
-    var dummy_ilt: int = 0;
-    var dummy_iat: int = 0;
-    var idata_probe: ByteBuf = pe_build_idata(0, &dummy_ilt, &dummy_iat);
+    var idata_dir_sz: int = 0;
+    var iat_rvas: PtrVec = vec_new(PE_IMPORT_COUNT + as_->ext_imports.len);
+    var idata_probe: ByteBuf = pe_build_idata_as(as_, 0, &iat_rvas, &idata_dir_sz);
     let idata_size: int = idata_probe.len;
     buf_free(&idata_probe);
 
@@ -213,15 +280,15 @@ func pe_write_exe(
     let data_rva: int = rdata_rva + pe_align_up(rdata_len, SECT_ALIGN);
     let idata_rva: int = data_rva + pe_align_up(data_len, SECT_ALIGN);
 
-    var ilt_off: int = 0;
-    var iat_off: int = 0;
-    var idata: ByteBuf = pe_build_idata(idata_rva, &ilt_off, &iat_off);
+    var idata: ByteBuf = pe_build_idata_as(as_, idata_rva, &iat_rvas, &idata_dir_sz);
 
     var code: ByteBuf = buf_new(0);
-    if (!pe_relocate_code(as_, text_rva, rdata_rva, data_rva, idata_rva, iat_off, &code, err)) {
+    if (!pe_relocate_code(as_, text_rva, rdata_rva, data_rva, &iat_rvas, &code, err)) {
+        vec_free(&iat_rvas);
         buf_free(&idata);
         return false;
     }
+    vec_free(&iat_rvas);
 
     let text_raw: int = pe_align_up(text_len, FILE_ALIGN);
     let rdata_raw: int = pe_align_up(rdata_len, FILE_ALIGN);
@@ -279,7 +346,7 @@ func pe_write_exe(
     pe_put_u64(out.data, opt_base + 96, 0x1000);
     pe_put_u32(out.data, opt_base + 108, 16);
     pe_put_u32(out.data, opt_base + 112 + 8, idata_rva);
-    pe_put_u32(out.data, opt_base + 112 + 12, 40);
+    pe_put_u32(out.data, opt_base + 112 + 12, idata_dir_sz);
 
     // section headers
     pe_emit_section_hdr(&out, ".text", text_len, text_rva, text_raw, text_ptr, 0x60000020);
@@ -375,9 +442,9 @@ func pe_write_dll(
     }
     let edata_size: int = eoff;
 
-    var dummy_ilt: int = 0;
-    var dummy_iat: int = 0;
-    var idata_probe: ByteBuf = pe_build_idata(0, &dummy_ilt, &dummy_iat);
+    var idata_dir_sz: int = 0;
+    var iat_rvas: PtrVec = vec_new(PE_IMPORT_COUNT + as_->ext_imports.len);
+    var idata_probe: ByteBuf = pe_build_idata_as(as_, 0, &iat_rvas, &idata_dir_sz);
     let idata_size: int = idata_probe.len;
     buf_free(&idata_probe);
 
@@ -392,9 +459,7 @@ func pe_write_dll(
     let edata_rva: int = idata_rva + pe_align_up(idata_size, SECT_ALIGN);
     let reloc_rva: int = edata_rva + pe_align_up(edata_size, SECT_ALIGN);
 
-    var ilt_off: int = 0;
-    var iat_off: int = 0;
-    var idata: ByteBuf = pe_build_idata(idata_rva, &ilt_off, &iat_off);
+    var idata: ByteBuf = pe_build_idata_as(as_, idata_rva, &iat_rvas, &idata_dir_sz);
 
     var edata: ByteBuf = buf_new(edata_size + 16);
     buf_push_zeros(&edata, edata_size);
@@ -429,12 +494,14 @@ func pe_write_dll(
     pe_put_u16(reloc.data, 10, 0);
 
     var code: ByteBuf = buf_new(0);
-    if (!pe_relocate_code(as_, text_rva, rdata_rva, data_rva, idata_rva, iat_off, &code, err)) {
+    if (!pe_relocate_code(as_, text_rva, rdata_rva, data_rva, &iat_rvas, &code, err)) {
+        vec_free(&iat_rvas);
         buf_free(&idata);
         buf_free(&edata);
         buf_free(&reloc);
         return false;
     }
+    vec_free(&iat_rvas);
 
     let text_raw: int = pe_align_up(text_len, FILE_ALIGN);
     let rdata_raw: int = pe_align_up(rdata_len, FILE_ALIGN);
@@ -498,7 +565,7 @@ func pe_write_dll(
     pe_put_u32(out.data, opt_base + 112, edata_rva);
     pe_put_u32(out.data, opt_base + 116, edata_size);
     pe_put_u32(out.data, opt_base + 112 + 8, idata_rva);
-    pe_put_u32(out.data, opt_base + 112 + 12, 40);
+    pe_put_u32(out.data, opt_base + 112 + 12, idata_dir_sz);
     pe_put_u32(out.data, opt_base + 112 + 40, reloc_rva);
     pe_put_u32(out.data, opt_base + 112 + 44, reloc.len);
 

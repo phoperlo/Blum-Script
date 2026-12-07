@@ -1,0 +1,47 @@
+// BlumScript v1.2.0 Showcase:
+// Generics <T>, Slices []T, Methods, Function Pointers, @packed, C-FFI, std/
+
+import "std/vec.blm";
+import "std/string.blm";
+import "std/win32.blm";
+
+@packed
+struct Frame {
+    tag: byte;
+    payload: int;
+}
+
+func square(a: int, x: int) -> int {
+    return a + x * x;
+}
+
+func reduce(nums: []int, init: int, op: func(int, int) -> int) -> int {
+    var acc: int = init;
+    for (var i: int = 0; i < nums.len; i++) {
+        acc = op(acc, nums[i]);
+    }
+    return acc;
+}
+
+func main() -> int {
+    var xs: Vec<int> = Vec<int>.new();
+    for (var i: int = 1; i <= 5; i++) {
+        xs.push(i);
+    }
+
+    let sub: []int = xs.as_slice()[1..4]; // [2, 3, 4]
+    let sq_sum: int = reduce(sub, 0, &square);
+
+    var sb: StringBuilder = StringBuilder.new();
+    sb.push_str("sum_sq(2..4)=");
+    sb.push_int(sq_sum);
+    sb.push_str(" packed_sz=");
+    sb.push_int(sizeof(Frame));
+    sb.push_str(" pid_ok=");
+    if (win32_pid() > 0) { sb.push_str("true"); } else { sb.push_str("false"); }
+
+    print(sb.as_str());
+    sb.destroy();
+    xs.destroy();
+    return 0;
+}

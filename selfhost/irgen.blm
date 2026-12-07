@@ -5,10 +5,12 @@ struct IgCtx {
     arena: *Arena;
     structs: *StrMap;
     fns: *StrMap;
+    externs: *StrMap;
     globals: *StrMap;
     strings: *StrMap;
     fconsts: *PtrVec;
     rdata: *ByteBuf;
+    target_linux: bool;
 }
 
 struct IgLocal {
@@ -100,7 +102,9 @@ func ig_size_of(structs: *StrMap, t: *TypeInfo, err: *string) -> int {
         case TY_UINT:
         case TY_FLOAT:
         case TY_STRING:
-        case TY_PTR:    return 8;
+        case TY_PTR:
+        case TY_FN:     return 8;
+        case TY_SLICE:  return 16;
         case TY_ARRAY:
             return ig_size_of(structs, t->elem, err) * t->arr_len;
         case TY_NAMED: {
@@ -126,9 +130,11 @@ func ig_kind_of(structs: *StrMap, t: *TypeInfo, err: *string) -> IrKind {
         case TY_BYTE:   return ir_kind_prim(IR_I8);
         case TY_UINT:   return ir_kind_prim(IR_U64);
         case TY_STRING:
-        case TY_PTR:    return ir_kind_prim(IR_PTR);
+        case TY_PTR:
+        case TY_FN:     return ir_kind_prim(IR_PTR);
         case TY_NAMED:
-        case TY_ARRAY: {
+        case TY_ARRAY:
+        case TY_SLICE: {
             let sz: int = ig_size_of(structs, t, err);
             return ir_kind_agg(sz);
         }
@@ -460,6 +466,75 @@ func ig_unit(g: *IgGen) -> int {
 
 // ---------------- type inference ----------------
 
+func ig_fn_type(g: *IgGen, name: string) -> *TypeInfo {
+    var ptr: int = 0;
+    if (!map_get(g->ctx->fns, name, &ptr)) { return null; }
+    let f: *StmtNode = cast<*StmtNode>(ptr);
+    return ty_fn(g->ctx->arena, f->param_types, f->ty);
+}
+
+func ig_is_bare_fn(g: *IgGen, e: *ExprNode) -> bool {
+    if (e == null || e->kind != EX_IDENT) { return false; }
+    if (ig_find_local(g, e->str_val) != null) { return false; }
+    if (ig_find_global(g, e->str_val) != null) { return false; }
+    return map_has(g->ctx->fns, e->str_val);
+}
+
+func ig_resolve_method(
+    g: *IgGen,
+    e: *ExprNode,
+    out_mfn: *string,
+    out_recv: **ExprNode,
+    out_rt: **TypeInfo,
+    out_has_recv: *bool
+) -> *StmtNode {
+    *out_has_recv = false;
+    if (e == null || e->kind != EX_CALL_EXPR || e->left == null) { return null; }
+    if (e->left->kind != EX_MEMBER && e->left->kind != EX_ARROW) { return null; }
+    let recv: *ExprNode = e->left->left;
+    let mname: string = e->left->str_val;
+    let a: *Arena = g->ctx->arena;
+    if (recv != null && recv->kind == EX_IDENT && ig_find_local(g, recv->str_val) == null &&
+        ig_find_global(g, recv->str_val) == null && map_has(g->ctx->structs, recv->str_val)) {
+        let sfn: string = str_concat(a, recv->str_val, str_concat(a, "__", mname));
+        var fptr: int = 0;
+        if (map_get(g->ctx->fns, sfn, &fptr)) {
+            *out_mfn = sfn;
+            return cast<*StmtNode>(fptr);
+        }
+        return null;
+    }
+    let rt: *TypeInfo = ig_type_of(g, recv);
+    if (g->has_error || rt == null) { return null; }
+    var sname: string = "";
+    if (rt->kind == TY_NAMED) {
+        sname = rt->name;
+    } else if (rt->kind == TY_PTR && rt->elem != null && rt->elem->kind == TY_NAMED) {
+        sname = rt->elem->name;
+    } else {
+        return null;
+    }
+    let fn_name: string = str_concat(a, sname, str_concat(a, "__", mname));
+    var fptr2: int = 0;
+    if (!map_get(g->ctx->fns, fn_name, &fptr2)) { return null; }
+    *out_mfn = fn_name;
+    *out_recv = recv;
+    *out_rt = rt;
+    *out_has_recv = true;
+    return cast<*StmtNode>(fptr2);
+}
+
+func ig_call_sig_type(g: *IgGen, callee_t: *TypeInfo, args: *PtrVec, label: string) -> *TypeInfo {
+    let a: *Arena = g->ctx->arena;
+    if (callee_t == null || callee_t->kind != TY_FN) {
+        return ig_fail(g, str_concat(a, "called value is not a function: ", label));
+    }
+    if (callee_t->params.len != args->len) {
+        return ig_fail(g, str_concat(a, "wrong argument count for ", label));
+    }
+    return callee_t->elem;
+}
+
 func ig_call_type(g: *IgGen, name: string, args: *PtrVec) -> *TypeInfo {
     let a: *Arena = g->ctx->arena;
     if (str_eq(name, "print") || str_eq(name, "println") || str_eq(name, "free") ||
@@ -494,7 +569,22 @@ func ig_call_type(g: *IgGen, name: string, args: *PtrVec) -> *TypeInfo {
         str_eq(name, "open") || str_eq(name, "spawn")) {
         return ty_ptr(a, ty_prim(a, TY_VOID));
     }
+    let lv: *IgLocal = ig_find_local(g, name);
+    if (lv != null) { return ig_call_sig_type(g, lv->ty, args, name); }
+    let gv: *GlobalVar = ig_find_global(g, name);
+    if (gv != null) { return ig_call_sig_type(g, gv->ty, args, name); }
     var ptr: int = 0;
+    if (g->ctx->externs != null && map_get(g->ctx->externs, name, &ptr)) {
+        let ef: *StmtNode = cast<*StmtNode>(ptr);
+        if (ef->variadic) {
+            if (args->len < ef->param_types.len) {
+                return ig_fail(g, str_concat(a, "too few arguments to ", name));
+            }
+        } else if (args->len != ef->param_types.len) {
+            return ig_fail(g, str_concat(a, "wrong argument count for ", name));
+        }
+        return ef->ty;
+    }
     if (!map_get(g->ctx->fns, name, &ptr)) {
         return ig_fail(g, str_concat(a, "undefined function: ", name));
     }
@@ -524,6 +614,8 @@ func ig_type_of(g: *IgGen, e: *ExprNode) -> *TypeInfo {
             if (lv != null) { return lv->ty; }
             let gv: *GlobalVar = ig_find_global(g, e->str_val);
             if (gv != null) { return gv->ty; }
+            let ft: *TypeInfo = ig_fn_type(g, e->str_val);
+            if (ft != null) { return ft; }
             return ig_fail(g, str_concat(a, "undefined variable: ", e->str_val));
         }
         case EX_BINARY: {
@@ -544,9 +636,34 @@ func ig_type_of(g: *IgGen, e: *ExprNode) -> *TypeInfo {
             if (e->op == UOP_NOT) { return ty_prim(a, TY_BOOL); }
             if (e->op == UOP_BIT_NOT) { return ty_prim(a, TY_INT); }
             if (e->op == UOP_DEREF) { return ig_pointee(g, ig_type_of(g, e->left)); }
+            if (ig_is_bare_fn(g, e->left)) { return ig_fn_type(g, e->left->str_val); }
             return ty_ptr(a, ig_type_of(g, e->left));
         case EX_CALL:
             return ig_call_type(g, e->str_val, &e->list);
+        case EX_CALL_EXPR: {
+            var mfn: string = "";
+            var recv: *ExprNode = null;
+            var rt: *TypeInfo = null;
+            var has_recv: bool = false;
+            let mf: *StmtNode = ig_resolve_method(g, e, &mfn, &recv, &rt, &has_recv);
+            if (g->has_error) { return ty_prim(a, TY_VOID); }
+            if (mf != null) {
+                var extra: int = 0;
+                if (has_recv) { extra = 1; }
+                let total_args: int = extra + e->list.len;
+                if (mf->variadic) {
+                    if (total_args < mf->params.len) {
+                        return ig_fail(g, str_concat(a, "too few arguments to ", mfn));
+                    }
+                } else if (total_args != mf->params.len) {
+                    return ig_fail(g, str_concat(a, "wrong argument count for ", mfn));
+                }
+                return mf->ty;
+            }
+            let ct: *TypeInfo = ig_type_of(g, e->left);
+            if (g->has_error) { return ct; }
+            return ig_call_sig_type(g, ct, &e->list, "expression");
+        }
         case EX_ARRAY_LIT: {
             var elem: *TypeInfo = ty_prim(a, TY_INT);
             if (e->list.len > 0) {
@@ -559,14 +676,32 @@ func ig_type_of(g: *IgGen, e: *ExprNode) -> *TypeInfo {
         case EX_INDEX: {
             let bt: *TypeInfo = ig_type_of(g, e->left);
             if (g->has_error) { return bt; }
-            if (bt->kind == TY_ARRAY || bt->kind == TY_PTR) { return bt->elem; }
+            if (bt->kind == TY_ARRAY || bt->kind == TY_PTR || bt->kind == TY_SLICE) { return bt->elem; }
             if (bt->kind == TY_STRING) { return ty_prim(a, TY_CHAR); }
             return ig_fail(g, str_concat(a, "cannot index ", ty_name(bt)));
+        }
+        case EX_SLICE: {
+            let bt: *TypeInfo = ig_type_of(g, e->left);
+            if (g->has_error) { return bt; }
+            if (bt->kind == TY_ARRAY || bt->kind == TY_PTR || bt->kind == TY_SLICE) { return ty_slice(a, bt->elem); }
+            if (bt->kind == TY_STRING) { return ty_slice(a, ty_prim(a, TY_CHAR)); }
+            return ig_fail(g, str_concat(a, "cannot slice ", ty_name(bt)));
         }
         case EX_MEMBER:
         case EX_ARROW: {
             let ot: *TypeInfo = ig_type_of(g, e->left);
             if (g->has_error) { return ot; }
+            var slice_t: *TypeInfo = null;
+            if (ot->kind == TY_SLICE) {
+                slice_t = ot;
+            } else if (ot->kind == TY_PTR && ot->elem != null && ot->elem->kind == TY_SLICE) {
+                slice_t = ot->elem;
+            }
+            if (slice_t != null) {
+                if (str_eq(e->str_val, "ptr")) { return ty_ptr(a, slice_t->elem); }
+                if (str_eq(e->str_val, "len")) { return ty_prim(a, TY_INT); }
+                return ig_fail(g, str_concat(a, "unknown slice field: ", e->str_val));
+            }
             var sname: string = "";
             if (ot->kind == TY_NAMED) {
                 sname = ot->name;
@@ -636,7 +771,7 @@ func ig_is_place_expr(g: *IgGen, e: *ExprNode) -> bool {
     if (e->kind == EX_MEMBER) {
         let ot: *TypeInfo = ig_type_of(g, e->left);
         if (ot->kind == TY_PTR) { return true; }
-        if (ot->kind == TY_NAMED) { return ig_is_place_expr(g, e->left); }
+        if (ot->kind == TY_NAMED || ot->kind == TY_SLICE) { return ig_is_place_expr(g, e->left); }
         return false;
     }
     if (e->kind == EX_INDEX) {
@@ -677,6 +812,24 @@ func ig_place(g: *IgGen, e: *ExprNode) -> IgPlace {
     if (e->kind == EX_MEMBER) {
         let ot: *TypeInfo = ig_type_of(g, e->left);
         if (g->has_error) { return IgPlace { base: IR_FRAME, disp: 0, ty: ty_prim(a, TY_VOID) }; }
+        var slice_t: *TypeInfo = null;
+        if (ot->kind == TY_SLICE || (ot->kind == TY_PTR && ot->elem != null && ot->elem->kind == TY_SLICE)) {
+            slice_t = ot;
+            if (ot->kind == TY_PTR) { slice_t = ot->elem; }
+        }
+        if (slice_t != null) {
+            var fo: int = 0;
+            var ft: *TypeInfo = null;
+            if (str_eq(e->str_val, "ptr")) { ft = ty_ptr(a, slice_t->elem); }
+            else if (str_eq(e->str_val, "len")) { fo = 8; ft = ty_prim(a, TY_INT); }
+            else {
+                ig_fail(g, str_concat(a, "unknown slice field: ", e->str_val));
+                return IgPlace { base: IR_FRAME, disp: 0, ty: ty_prim(a, TY_VOID) };
+            }
+            var dummy: *TypeInfo = null;
+            let v: int = ig_value(g, e->left, &dummy);
+            return IgPlace { base: v, disp: fo, ty: ft };
+        }
         if (ot->kind == TY_NAMED) {
             var fo: int = 0;
             let ft: *TypeInfo = ig_field_info(g, ot->name, e->str_val, &fo);
@@ -696,7 +849,21 @@ func ig_place(g: *IgGen, e: *ExprNode) -> IgPlace {
     if (e->kind == EX_ARROW) {
         let pt: *TypeInfo = ig_type_of(g, e->left);
         let inner: *TypeInfo = ig_pointee(g, pt);
-        if (g->has_error || inner->kind != TY_NAMED) {
+        if (g->has_error) { return IgPlace { base: IR_FRAME, disp: 0, ty: ty_prim(a, TY_VOID) }; }
+        if (inner->kind == TY_SLICE) {
+            var fo: int = 0;
+            var ft: *TypeInfo = null;
+            if (str_eq(e->str_val, "ptr")) { ft = ty_ptr(a, inner->elem); }
+            else if (str_eq(e->str_val, "len")) { fo = 8; ft = ty_prim(a, TY_INT); }
+            else {
+                ig_fail(g, str_concat(a, "unknown slice field: ", e->str_val));
+                return IgPlace { base: IR_FRAME, disp: 0, ty: ty_prim(a, TY_VOID) };
+            }
+            var dummy: *TypeInfo = null;
+            let v: int = ig_value(g, e->left, &dummy);
+            return IgPlace { base: v, disp: fo, ty: ft };
+        }
+        if (inner->kind != TY_NAMED) {
             ig_fail(g, "type has no fields");
             return IgPlace { base: IR_FRAME, disp: 0, ty: ty_prim(a, TY_VOID) };
         }
@@ -714,7 +881,7 @@ func ig_place(g: *IgGen, e: *ExprNode) -> IgPlace {
         if (bt->kind == TY_ARRAY) {
             elem = bt->elem;
             is_arr = true;
-        } else if (bt->kind == TY_PTR) {
+        } else if (bt->kind == TY_PTR || bt->kind == TY_SLICE) {
             elem = bt->elem;
         } else if (bt->kind == TY_STRING) {
             elem = ty_prim(a, TY_CHAR);
@@ -727,6 +894,11 @@ func ig_place(g: *IgGen, e: *ExprNode) -> IgPlace {
         if (is_arr) {
             var ap: IgPlace = ig_place(g, e->left);
             base_v = ig_addr_of(g, &ap);
+        } else if (bt->kind == TY_SLICE) {
+            var dummy_s: *TypeInfo = null;
+            let saddr: int = ig_value(g, e->left, &dummy_s);
+            base_v = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+            ir_b_push(&g->b, ir_mk_load(a, base_v, saddr, 0, ir_kind_prim(IR_PTR)));
         } else {
             var dummy: *TypeInfo = null;
             base_v = ig_value(g, e->left, &dummy);
@@ -797,6 +969,13 @@ func ig_read_var(g: *IgGen, name: string, out_ty: **TypeInfo) -> int {
         *out_ty = gv->ty;
         var p: IgPlace = IgPlace { base: IR_DATA, disp: gv->off, ty: gv->ty };
         return ig_load_place(g, &p);
+    }
+    let ft: *TypeInfo = ig_fn_type(g, name);
+    if (ft != null) {
+        let d: int = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+        ir_b_push(&g->b, ir_mk_addr_fn(g->ctx->arena, d, name));
+        *out_ty = ft;
+        return d;
     }
     *out_ty = ig_fail(g, str_concat(g->ctx->arena, "undefined variable: ", name));
     return 0;
@@ -1037,38 +1216,127 @@ func ig_print_value(g: *IgGen, t: *TypeInfo, v: int) {
     }
 }
 
-func ig_call_user(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) -> int {
+func ig_small_agg_kind(sz: int) -> IrKind {
+    if (sz <= 1) { return ir_kind_prim(IR_I8); }
+    if (sz <= 2) { return ir_kind_prim(IR_I16); }
+    if (sz <= 4) { return ir_kind_prim(IR_I32); }
+    return ir_kind_prim(IR_I64);
+}
+
+func ig_load_small_agg(g: *IgGen, addr: int, sz: int) -> int {
     let a: *Arena = g->ctx->arena;
-    var ptr: int = 0;
-    if (!map_get(g->ctx->fns, name, &ptr)) {
-        *out_ty = ig_fail(g, str_concat(a, "undefined function: ", name));
-        return 0;
+    if (sz <= 0) {
+        let z: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+        ir_b_push(&g->b, ir_mk_const(a, z, 0));
+        return z;
     }
-    let f: *StmtNode = cast<*StmtNode>(ptr);
-    if (f->variadic) {
-        if (args->len < f->params.len) {
+    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+        let k: IrKind = ig_small_agg_kind(sz);
+        let d: int = ir_b_vreg(&g->b, k);
+        ir_b_push(&g->b, ir_mk_load(a, d, addr, 0, k));
+        return d;
+    }
+    var acc: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+    ir_b_push(&g->b, ir_mk_const(a, acc, 0));
+    var off: int = 0;
+    while (off < sz) {
+        var step: int = 1;
+        var k: IrKind = ir_kind_prim(IR_I8);
+        if (sz - off >= 4) { step = 4; k = ir_kind_prim(IR_I32); }
+        else if (sz - off >= 2) { step = 2; k = ir_kind_prim(IR_I16); }
+        let part: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+        ir_b_push(&g->b, ir_mk_load(a, part, addr, off, k));
+        var shifted: int = part;
+        if (off > 0) {
+            let sh: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_const(a, sh, off * 8));
+            shifted = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_bin(a, shifted, IBIN_SHL, part, sh));
+        }
+        let next_acc: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+        ir_b_push(&g->b, ir_mk_bin(a, next_acc, IBIN_OR, acc, shifted));
+        acc = next_acc;
+        off += step;
+    }
+    return acc;
+}
+
+func ig_store_small_agg(g: *IgGen, base: int, disp: int, val: int, sz: int) {
+    let a: *Arena = g->ctx->arena;
+    if (sz <= 0) { return; }
+    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+        ir_b_push(&g->b, ir_mk_store(a, base, disp, val, ig_small_agg_kind(sz)));
+        return;
+    }
+    var off: int = 0;
+    while (off < sz) {
+        var step: int = 1;
+        var k: IrKind = ir_kind_prim(IR_I8);
+        if (sz - off >= 4) { step = 4; k = ir_kind_prim(IR_I32); }
+        else if (sz - off >= 2) { step = 2; k = ir_kind_prim(IR_I16); }
+        var piece: int = val;
+        if (off > 0) {
+            let sh: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_const(a, sh, off * 8));
+            piece = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_bin(a, piece, IBIN_SHR, val, sh));
+        }
+        ir_b_push(&g->b, ir_mk_store(a, base, disp + off, piece, k));
+        off += step;
+    }
+}
+
+func ig_call_sig(
+    g: *IgGen,
+    is_ind: bool,
+    is_ext: bool,
+    lib_name: string,
+    name: string,
+    callee_v: int,
+    has_pre0: bool,
+    pre0_v: int,
+    pre0_ty: *TypeInfo,
+    param_types: *PtrVec,
+    variadic: bool,
+    ret_ty: *TypeInfo,
+    args: *PtrVec,
+    out_ty: **TypeInfo
+) -> int {
+    let a: *Arena = g->ctx->arena;
+    var extra: int = 0;
+    if (has_pre0) { extra = 1; }
+    let total_args: int = extra + args->len;
+    if (variadic) {
+        if (total_args < param_types->len) {
             *out_ty = ig_fail(g, str_concat(a, "too few arguments to ", name));
             return 0;
         }
-    } else if (f->params.len != args->len) {
+    } else if (param_types->len != total_args) {
         *out_ty = ig_fail(g, str_concat(a, "wrong argument count for ", name));
         return 0;
     }
 
-    let ret_ty: *TypeInfo = f->ty;
     let ret_sz: int = ig_sz(g, ret_ty);
     let ret_by_ref: bool = ty_is_aggregate(ret_ty) && ret_sz > 8;
+    let ret_small_agg: bool = ty_is_aggregate(ret_ty) && ret_sz <= 8;
     let ret_kind: IrKind = ig_kd(g, ret_ty);
     var ret_slot: int = 0;
     if (ret_by_ref) {
         ret_slot = ir_b_alloc(&g->b, ret_sz);
+    } else if (ret_small_agg) {
+        var ralloc: int = ret_sz;
+        if (ralloc < 1) { ralloc = 1; }
+        ret_slot = ir_b_alloc(&g->b, ralloc);
     }
 
-    var kinds: PtrVec = vec_new(args->len);
+    var kinds: PtrVec = vec_new(total_args);
+    if (has_pre0) {
+        vec_push(&kinds, cast<int>(ir_kind_box(a, ig_kd(g, pre0_ty))));
+    }
     for (var i: int = 0; i < args->len; i++) {
         var pt: *TypeInfo = null;
-        if (i < f->param_types.len) {
-            pt = cast<*TypeInfo>(vec_get(&f->param_types, i));
+        if (extra + i < param_types->len) {
+            pt = cast<*TypeInfo>(vec_get(param_types, extra + i));
         } else {
             pt = ig_type_of(g, cast<*ExprNode>(vec_get(args, i)));
         }
@@ -1076,22 +1344,32 @@ func ig_call_user(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) ->
         vec_push(&kinds, cast<int>(ir_kind_box(a, pk)));
     }
 
-    var vals: PtrVec = vec_new(args->len);
+    var vals: PtrVec = vec_new(total_args);
+    if (has_pre0) {
+        vec_push(&vals, pre0_v);
+    }
     for (var i: int = 0; i < args->len; i++) {
         let arg: *ExprNode = cast<*ExprNode>(vec_get(args, i));
-        let kp: *IrKind = cast<*IrKind>(vec_get(&kinds, i));
+        let kp: *IrKind = cast<*IrKind>(vec_get(&kinds, extra + i));
         if (ir_kind_is_agg(*kp)) {
+            var av: int = 0;
             if (ig_is_place_expr(g, arg)) {
                 var p: IgPlace = ig_place(g, arg);
-                vec_push(&vals, ig_addr_of(g, &p));
+                av = ig_addr_of(g, &p);
             } else {
                 var dummy: *TypeInfo = null;
-                vec_push(&vals, ig_value(g, arg, &dummy));
+                av = ig_value(g, arg, &dummy);
+            }
+            let asz: int = ir_kind_size(*kp);
+            if (asz > 8) {
+                vec_push(&vals, av);
+            } else {
+                vec_push(&vals, ig_load_small_agg(g, av, asz));
             }
         } else {
             var pt: *TypeInfo = null;
-            if (i < f->param_types.len) {
-                pt = cast<*TypeInfo>(vec_get(&f->param_types, i));
+            if (extra + i < param_types->len) {
+                pt = cast<*TypeInfo>(vec_get(param_types, extra + i));
             } else {
                 pt = ig_type_of(g, arg);
             }
@@ -1107,10 +1385,24 @@ func ig_call_user(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) ->
     }
 
     var dst_kind: IrKind = ret_kind;
-    if (ir_kind_is_agg(dst_kind)) { dst_kind = ir_kind_prim(IR_PTR); }
+    if (ret_by_ref) { dst_kind = ir_kind_prim(IR_PTR); }
+    else if (ret_small_agg) { dst_kind = ir_kind_prim(IR_I64); }
     let dst: int = ir_b_vreg(&g->b, dst_kind);
-    ir_b_push(&g->b, ir_mk_call(a, true, dst, name, vals, kinds, f->variadic, ret_kind, ret_by_ref, ret_slot));
+    if (is_ind) {
+        ir_b_push(&g->b, ir_mk_call_ind(a, true, dst, callee_v, vals, kinds, dst_kind, ret_by_ref, ret_slot));
+    } else if (is_ext) {
+        ir_b_push(&g->b, ir_mk_extcall(a, true, dst, lib_name, name, vals, kinds, variadic, dst_kind, ret_by_ref, ret_slot));
+    } else {
+        ir_b_push(&g->b, ir_mk_call(a, true, dst, name, vals, kinds, variadic, dst_kind, ret_by_ref, ret_slot));
+    }
     if (ret_by_ref) {
+        let d: int = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+        ir_b_push(&g->b, ir_mk_addr_local(a, d, ret_slot));
+        *out_ty = ret_ty;
+        return d;
+    }
+    if (ret_small_agg) {
+        ig_store_small_agg(g, IR_FRAME, ret_slot, dst, ret_sz);
         let d: int = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
         ir_b_push(&g->b, ir_mk_addr_local(a, d, ret_slot));
         *out_ty = ret_ty;
@@ -1118,6 +1410,77 @@ func ig_call_user(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) ->
     }
     *out_ty = ret_ty;
     return dst;
+}
+
+func ig_call_indirect(g: *IgGen, callee_expr: *ExprNode, args: *PtrVec, out_ty: **TypeInfo) -> int {
+    var ct: *TypeInfo = null;
+    let cv: int = ig_value(g, callee_expr, &ct);
+    if (g->has_error) { *out_ty = ty_prim(g->ctx->arena, TY_VOID); return 0; }
+    if (ct == null || ct->kind != TY_FN) {
+        *out_ty = ig_fail(g, "called expression is not a function");
+        return 0;
+    }
+    return ig_call_sig(g, true, false, "", "<fn>", cv, false, 0, null, &ct->params, false, ct->elem, args, out_ty);
+}
+
+func ig_call_user(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) -> int {
+    let a: *Arena = g->ctx->arena;
+    var ptr: int = 0;
+    if (g->ctx->externs != null && map_get(g->ctx->externs, name, &ptr)) {
+        let ef: *StmtNode = cast<*StmtNode>(ptr);
+        return ig_call_sig(g, false, true, ef->lib_name, name, 0, false, 0, null, &ef->param_types, ef->variadic, ef->ty, args, out_ty);
+    }
+    if (!map_get(g->ctx->fns, name, &ptr)) {
+        *out_ty = ig_fail(g, str_concat(a, "undefined function: ", name));
+        return 0;
+    }
+    let f: *StmtNode = cast<*StmtNode>(ptr);
+    return ig_call_sig(g, false, false, "", name, 0, false, 0, null, &f->param_types, f->variadic, f->ty, args, out_ty);
+}
+
+func ig_call_expr_node(g: *IgGen, e: *ExprNode, out_ty: **TypeInfo) -> int {
+    let a: *Arena = g->ctx->arena;
+    var mfn: string = "";
+    var recv: *ExprNode = null;
+    var rt: *TypeInfo = null;
+    var has_recv: bool = false;
+    let mf: *StmtNode = ig_resolve_method(g, e, &mfn, &recv, &rt, &has_recv);
+    if (g->has_error) { *out_ty = ty_prim(a, TY_VOID); return 0; }
+    if (mf != null) {
+        if (!has_recv) {
+            return ig_call_sig(g, false, false, "", mfn, 0, false, 0, null, &mf->param_types, mf->variadic, mf->ty, &e->list, out_ty);
+        }
+        if (mf->param_types.len < 1) {
+            *out_ty = ig_fail(g, str_concat(a, "method has no receiver parameter: ", mfn));
+            return 0;
+        }
+        let p0: *TypeInfo = cast<*TypeInfo>(vec_get(&mf->param_types, 0));
+        if (p0->kind == TY_PTR && rt->kind == TY_NAMED && !ig_is_place_expr(g, recv)) {
+            var rty2: *TypeInfo = null;
+            let rv: int = ig_value(g, recv, &rty2);
+            if (g->has_error) { *out_ty = ty_prim(a, TY_VOID); return 0; }
+            return ig_call_sig(g, false, false, "", mfn, 0, true, rv, ty_ptr(a, rt), &mf->param_types, mf->variadic, mf->ty, &e->list, out_ty);
+        }
+        var arg0: *ExprNode = recv;
+        if (p0->kind == TY_PTR && rt->kind == TY_NAMED) {
+            arg0 = mk_expr(a, EX_UNARY);
+            arg0->op = UOP_ADDR_OF;
+            arg0->left = recv;
+        } else if (p0->kind != TY_PTR && rt->kind == TY_PTR) {
+            arg0 = mk_expr(a, EX_UNARY);
+            arg0->op = UOP_DEREF;
+            arg0->left = recv;
+        }
+        var call_args: PtrVec = vec_new(1 + e->list.len);
+        vec_push(&call_args, cast<int>(arg0));
+        for (var i: int = 0; i < e->list.len; i++) {
+            vec_push(&call_args, vec_get(&e->list, i));
+        }
+        let res: int = ig_call_sig(g, false, false, "", mfn, 0, false, 0, null, &mf->param_types, mf->variadic, mf->ty, &call_args, out_ty);
+        vec_free(&call_args);
+        return res;
+    }
+    return ig_call_indirect(g, e->left, &e->list, out_ty);
 }
 
 func ig_call(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) -> int {
@@ -1413,6 +1776,11 @@ func ig_call(g: *IgGen, name: string, args: *PtrVec, out_ty: **TypeInfo) -> int 
         *out_ty = ty_prim(a, TY_STRING);
         return ig_rt(g, "bs_exe_path", vec_new(0), false, 0, true, ir_kind_prim(IR_PTR));
     }
+    if (ig_find_local(g, name) != null || ig_find_global(g, name) != null) {
+        let id: *ExprNode = mk_expr(a, EX_IDENT);
+        id->str_val = name;
+        return ig_call_indirect(g, id, args, out_ty);
+    }
     return ig_call_user(g, name, args, out_ty);
 }
 
@@ -1519,10 +1887,135 @@ func ig_unary(g: *IgGen, op: int, x: *ExprNode, out_ty: **TypeInfo) -> int {
         *out_ty = p.ty;
         return v;
     }
+    if (ig_is_bare_fn(g, x)) {
+        let d: int = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+        ir_b_push(&g->b, ir_mk_addr_fn(a, d, x->str_val));
+        *out_ty = ig_fn_type(g, x->str_val);
+        return d;
+    }
     var p: IgPlace = ig_place(g, x);
     let addr: int = ig_addr_of(g, &p);
     *out_ty = ty_ptr(a, p.ty);
     return addr;
+}
+
+func ig_slice(g: *IgGen, e: *ExprNode, out_ty: **TypeInfo) -> int {
+    let a: *Arena = g->ctx->arena;
+    var bt: *TypeInfo = null;
+    var base_ptr: int = 0;
+    var base_len: int = 0;
+    var has_len: bool = false;
+    var elem: *TypeInfo = null;
+    let end_e: *ExprNode = cast<*ExprNode>(vec_get(&e->list, 0));
+
+    bt = ig_type_of(g, e->left);
+    if (g->has_error) { *out_ty = ty_prim(a, TY_VOID); return 0; }
+
+    if (bt->kind == TY_ARRAY) {
+        elem = bt->elem;
+        if (ig_is_place_expr(g, e->left)) {
+            var ap: IgPlace = ig_place(g, e->left);
+            base_ptr = ig_addr_of(g, &ap);
+        } else {
+            var dummy_a: *TypeInfo = null;
+            base_ptr = ig_value(g, e->left, &dummy_a);
+        }
+        base_len = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+        ir_b_push(&g->b, ir_mk_const(a, base_len, bt->arr_len));
+        has_len = true;
+    } else if (bt->kind == TY_SLICE) {
+        elem = bt->elem;
+        var dummy_s: *TypeInfo = null;
+        let saddr: int = ig_value(g, e->left, &dummy_s);
+        base_ptr = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+        ir_b_push(&g->b, ir_mk_load(a, base_ptr, saddr, 0, ir_kind_prim(IR_PTR)));
+        if (end_e == null) {
+            base_len = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_load(a, base_len, saddr, 8, ir_kind_prim(IR_I64)));
+            has_len = true;
+        }
+    } else if (bt->kind == TY_PTR) {
+        elem = bt->elem;
+        var dummy_p: *TypeInfo = null;
+        base_ptr = ig_value(g, e->left, &dummy_p);
+    } else if (bt->kind == TY_STRING) {
+        elem = ty_prim(a, TY_CHAR);
+        var dummy_st: *TypeInfo = null;
+        base_ptr = ig_value(g, e->left, &dummy_st);
+        if (end_e == null) {
+            base_len = ig_rt1(g, "bs_strlen", base_ptr, true, ir_kind_prim(IR_I64));
+            has_len = true;
+        }
+    } else {
+        *out_ty = ig_fail(g, str_concat(a, "cannot slice ", ty_name(bt)));
+        return 0;
+    }
+
+    if (end_e == null && !has_len) {
+        *out_ty = ig_fail(g, "pointer slice requires an explicit end index");
+        return 0;
+    }
+
+    var sv: int = 0;
+    if (e->right != null) {
+        var st: *TypeInfo = null;
+        sv = ig_value(g, e->right, &st);
+    } else {
+        sv = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+        ir_b_push(&g->b, ir_mk_const(a, sv, 0));
+    }
+
+    var ev: int = base_len;
+    if (end_e != null) {
+        var et: *TypeInfo = null;
+        ev = ig_value(g, end_e, &et);
+    }
+    if (g->has_error) { *out_ty = ty_prim(a, TY_VOID); return 0; }
+
+    let esz: int = ig_sz(g, elem);
+    let new_ptr: int = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+    let shift: int = ig_pow2_shift(esz);
+    if (shift >= 0) {
+        ir_b_push(&g->b, ir_mk_lea(a, new_ptr, base_ptr, sv, shift, 0));
+    } else {
+        var scaled: int = sv;
+        if (esz > 1) {
+            let c: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_const(a, c, esz));
+            scaled = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+            ir_b_push(&g->b, ir_mk_bin(a, scaled, IBIN_MUL, sv, c));
+        }
+        ir_b_push(&g->b, ir_mk_lea(a, new_ptr, base_ptr, scaled, 0, 0));
+    }
+
+    let raw_len: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+    ir_b_push(&g->b, ir_mk_bin(a, raw_len, IBIN_SUB, ev, sv));
+    let z: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+    ir_b_push(&g->b, ir_mk_const(a, z, 0));
+    let neg: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I8));
+    ir_b_push(&g->b, ir_mk_icmp(a, neg, ICMP_LT, raw_len, z, false));
+    let cur: int = g->b.cur;
+    let bneg: int = ir_b_block(&g->b);
+    let bpos: int = ir_b_block(&g->b);
+    let bjoin: int = ir_b_block(&g->b);
+    let fin_len: int = ir_b_vreg(&g->b, ir_kind_prim(IR_I64));
+    ir_b_switch(&g->b, cur);
+    ir_b_set_term(&g->b, IrTerm { kind: TERM_BRANCH, b1: bneg, b2: bpos, val: neg, has_val: false });
+    ir_b_switch(&g->b, bneg);
+    ir_b_push(&g->b, ir_mk_copy(a, fin_len, z));
+    ir_b_set_term(&g->b, IrTerm { kind: TERM_GOTO, b1: bjoin, b2: 0, val: 0, has_val: false });
+    ir_b_switch(&g->b, bpos);
+    ir_b_push(&g->b, ir_mk_copy(a, fin_len, raw_len));
+    ir_b_set_term(&g->b, IrTerm { kind: TERM_GOTO, b1: bjoin, b2: 0, val: 0, has_val: false });
+    ir_b_switch(&g->b, bjoin);
+
+    let slot: int = ir_b_alloc(&g->b, 16);
+    ir_b_push(&g->b, ir_mk_store(a, IR_FRAME, slot, new_ptr, ir_kind_prim(IR_PTR)));
+    ir_b_push(&g->b, ir_mk_store(a, IR_FRAME, slot + 8, fin_len, ir_kind_prim(IR_I64)));
+    let res: int = ir_b_vreg(&g->b, ir_kind_prim(IR_PTR));
+    ir_b_push(&g->b, ir_mk_addr_local(a, res, slot));
+    *out_ty = ty_slice(a, elem);
+    return res;
 }
 
 func ig_value(g: *IgGen, e: *ExprNode, out_ty: **TypeInfo) -> int {
@@ -1581,6 +2074,8 @@ func ig_value(g: *IgGen, e: *ExprNode, out_ty: **TypeInfo) -> int {
             return ig_unary(g, e->op, e->left, out_ty);
         case EX_CALL:
             return ig_call(g, e->str_val, &e->list, out_ty);
+        case EX_CALL_EXPR:
+            return ig_call_expr_node(g, e, out_ty);
         case EX_ARRAY_LIT: {
             var elem_ty: *TypeInfo = ty_prim(a, TY_INT);
             if (e->list.len > 0) {
@@ -1645,6 +2140,8 @@ func ig_value(g: *IgGen, e: *ExprNode, out_ty: **TypeInfo) -> int {
             *out_ty = sty;
             return base;
         }
+        case EX_SLICE:
+            return ig_slice(g, e, out_ty);
         case EX_INDEX:
         case EX_MEMBER:
         case EX_ARROW: {
@@ -2054,6 +2551,8 @@ func ig_stmt(g: *IgGen, s: *StmtNode) {
                     } else {
                         ret_val = val;
                     }
+                } else if (ty_is_aggregate(rt)) {
+                    ret_val = ig_load_small_agg(g, val, sz);
                 } else {
                     ret_val = ig_coerce(g, val, vt, rt);
                 }

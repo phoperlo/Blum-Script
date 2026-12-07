@@ -127,6 +127,7 @@ namespace BlumScriptInstaller
             string binDir = Path.Combine(root, "bin");
             string docsDir = Path.Combine(root, "docs");
             string exDir = Path.Combine(root, "examples");
+            string stdDir = Path.Combine(root, "std");
             string siteDir = Path.Combine(root, "site");
             string selfDir = Path.Combine(root, "selfhost");
 
@@ -135,6 +136,7 @@ namespace BlumScriptInstaller
             Directory.CreateDirectory(binDir);
             Directory.CreateDirectory(docsDir);
             Directory.CreateDirectory(exDir);
+            Directory.CreateDirectory(stdDir);
             Directory.CreateDirectory(siteDir);
 
             // Clean up legacy dual-binary or mismatched-edition remnants so only one clean version remains.
@@ -189,6 +191,11 @@ namespace BlumScriptInstaller
                         {
                             string rel = norm.Substring("examples/".Length).Replace('/', Path.DirectorySeparatorChar);
                             destPath = Path.Combine(exDir, rel);
+                        }
+                        else if (norm.StartsWith("std/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string rel = norm.Substring("std/".Length).Replace('/', Path.DirectorySeparatorChar);
+                            destPath = Path.Combine(stdDir, rel);
                         }
                         else if (norm.StartsWith("site/", StringComparison.OrdinalIgnoreCase))
                         {

@@ -113,6 +113,7 @@ $binDir     = Join-Path $installDir "bin"
 $selfDir    = Join-Path $installDir "selfhost"
 $docsDir    = Join-Path $installDir "docs"
 $exampDir   = Join-Path $installDir "examples"
+$stdDir     = Join-Path $installDir "std"
 $siteDir    = Join-Path $installDir "site"
 
 $editionFile = Join-Path $scriptDir "edition.txt"
@@ -126,7 +127,7 @@ $editionLabel = if (Test-Path $prebuilt) {
 $isSelfHosted = $editionLabel -match "Self"
 
 Write-Step "installing BlumScript ($editionLabel) to $installDir"
-New-Item -ItemType Directory -Force -Path $binDir, $docsDir, $exampDir, $siteDir | Out-Null
+New-Item -ItemType Directory -Force -Path $binDir, $docsDir, $exampDir, $stdDir, $siteDir | Out-Null
 
 # Remove legacy dual-binary or mismatched edition files
 $legacySelf = Join-Path $binDir "blumsc_self.exe"
@@ -163,6 +164,14 @@ if (Test-Path $srcExamples) {
         ForEach-Object { Copy-Item -Force $_.FullName $exampDir }
 }
 Write-Ok "examples -> $exampDir"
+
+# ---- copy std library ----
+$srcStd = Join-Path $assetRoot "std"
+if (Test-Path $srcStd) {
+    Get-ChildItem -Path $srcStd -Filter "*.blm" -File -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item -Force $_.FullName $stdDir }
+}
+Write-Ok "stdlib -> $stdDir"
 
 # ---- copy site ----
 $srcSite = Join-Path $assetRoot "site"

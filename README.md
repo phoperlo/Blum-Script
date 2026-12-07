@@ -10,7 +10,7 @@
 
 Собирает `target\release\blumsc_self.exe` из `selfhost\main.blm`, проверяет трёхэтапный fixpoint (`stage2 == stage3` по SHA-256) и прогоняет self-hosted тесты.
 
-> Реализация в `src/` на Rust переведена в статус **Legacy Stage0 (deprecated, выводится из проекта)** и используется только как крайний fallback при холодном старте без установленного `blumsc` (`.\bootstrap.ps1 -SeedRust`).
+> **BlumScript v1.2.0** — полностью self-hosted компилятор без зависимости от Rust при разработке. Реализация в `src/` на Rust официально переведена в статус **Legacy Stage0 (deprecated archive, заморожена на v1.1.0)** и используется только как исторический seed при холодном старте (`.\bootstrap.ps1 -SeedRust`).
 
 ## Быстрый старт
 
@@ -129,8 +129,14 @@ printf("%d\n", add(2, 3));   // 5
 - вариативные функции `func f(a: int, ...)` с C-совместимым varargs ABI: дублирование float в GP-слоты, home space, `va_int`/`va_float`
 - трёхадресное IR с оптимизациями (свёртка констант, тождества, DCE, strength reduction) и линейной регистровой аллокацией — локалы и промежуточные значения живут в регистрах, спиллы только при нехватке
 - собственный рантайм на машинном коде: печать чисел/строк/символов/bool, `strlen`, heap
-- разделяемые библиотеки: PE32+ `.dll` с таблицей экспорта и ELF64 `.so` с `.dynsym`/`.hash`/`DT_INIT`; `main` не обязателен
-- соглашение вызова Microsoft x64, импорт только из `kernel32.dll`
+- **C-FFI / `extern`:** `extern "user32.dll" func MessageBoxA(...) -> int;` и `.so` на Linux — многобиблиотечный `.idata` (PE32+) и `.dynsym`/`.rela.dyn`/`.dynamic`/`.got` (ELF64) по Win64 ABI и System V AMD64 ABI (включая variadic)
+- **Указатели на функции и коллбэки:** тип `func(T1, T2) -> Ret`, взятие адреса `&fn` (и `fn`), косвенные вызовы `cb(...)`, поля структур и массивы указателей
+- **Методы структур:** блоки `impl Struct { ... }` и Go-приёмники `func (self: *Struct) name(...)`, вызовы `obj.method()` и `ptr->method()`
+- **Дженерики `<T>`:** обобщённые структуры `struct Vec<T>` и функции `func swap<T>(...)` с мономорфизацией на этапе компиляции
+- **Срезы `[]T`:** жирный указатель `{ ptr: *T, len: int }`, `arr[start..end]` (`..end`, `start..`, `..`), поля `s.len`/`s.ptr` и индексация `s[i]`
+- **Низкоуровневые улучшения:** `@packed struct`, секция `.rdata` только для чтения для строк и констант, `[func_name]` в `asm { ... }` (`lea`/`mov`/`call`/`jmp`)
+- **Стандартная библиотека `std/`:** `std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm` (резолвятся автоматически рядом с бинарником)
+- **разделяемые библиотеки:** PE32+ `.dll` с таблицей экспорта и ELF64 `.so` с `.dynsym`/`.hash`/`DT_INIT`; `main` не обязателен
 
 ## Примеры
 
@@ -148,6 +154,7 @@ printf("%d\n", add(2, 3));   // 5
 - `features.blm` — вложенные структуры, массивы, `malloc`, `sizeof`;
 - `modern.blm` — enum, `switch`, `do/while`, `+=`/`++`, `sizeof(expr)`, литералы, memory-stdlib;
 - `lib.blm` — разделяемая библиотека без `main`: экспорт функций и глобалов, `DllMain`/`DT_INIT`;
+- `v1_2_showcase.blm` — возможности v1.2.0 (`Vec<T>`, срезы `[]T`, методы, коллбэки, `@packed`, `extern` / `std/`);
 - `utils.blm` — модуль с функциями.
 
 ```powershell

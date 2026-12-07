@@ -1,0 +1,76 @@
+// BlumScript Standard Library: Dynamic growable array Vec<T>
+
+struct Vec<T> {
+    data: *T;
+    len: int;
+    cap: int;
+}
+
+impl Vec<T> {
+    func new() -> Vec<T> {
+        return Vec<T> { data: null, len: 0, cap: 0 };
+    }
+
+    func with_cap(cap: int) -> Vec<T> {
+        var c: int = cap;
+        if (c < 4) { c = 4; }
+        let p: *T = cast<*T>(malloc(c * sizeof(T)));
+        return Vec<T> { data: p, len: 0, cap: c };
+    }
+
+    func reserve(self: *Vec<T>, min_cap: int) {
+        if (self->cap >= min_cap) { return; }
+        var ncap: int = self->cap * 2;
+        if (ncap < 8) { ncap = 8; }
+        if (ncap < min_cap) { ncap = min_cap; }
+        let ndata: *T = cast<*T>(malloc(ncap * sizeof(T)));
+        if (self->data != null && self->len > 0) {
+            memcpy(cast<*byte>(ndata), cast<*byte>(self->data), self->len * sizeof(T));
+        }
+        if (self->data != null) {
+            free(self->data);
+        }
+        self->data = ndata;
+        self->cap = ncap;
+    }
+
+    func push(self: *Vec<T>, val: T) {
+        self->reserve(self->len + 1);
+        *(self->data + self->len) = val;
+        self->len++;
+    }
+
+    func pop(self: *Vec<T>) -> T {
+        self->len--;
+        return *(self->data + self->len);
+    }
+
+    func get(self: *Vec<T>, idx: int) -> T {
+        return *(self->data + idx);
+    }
+
+    func set(self: *Vec<T>, idx: int, val: T) {
+        *(self->data + idx) = val;
+    }
+
+    func clear(self: *Vec<T>) {
+        self->len = 0;
+    }
+
+    func is_empty(self: *Vec<T>) -> bool {
+        return self->len == 0;
+    }
+
+    func as_slice(self: *Vec<T>) -> []T {
+        return self->data[0..self->len];
+    }
+
+    func destroy(self: *Vec<T>) {
+        if (self->data != null) {
+            free(self->data);
+        }
+        self->data = null;
+        self->len = 0;
+        self->cap = 0;
+    }
+}

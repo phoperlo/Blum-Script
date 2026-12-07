@@ -4,6 +4,7 @@ import "lexer.blm";
 import "types.blm";
 import "ast.blm";
 import "parser.blm";
+import "mono.blm";
 import "x64.blm";
 import "pe.blm";
 import "dwarf.blm";
@@ -22,7 +23,7 @@ import "interp.blm";
 import "codegen.blm";
 import "updater.blm";
 
-func blumsc_version() -> string { return "1.1.0"; }
+func blumsc_version() -> string { return "1.2.0"; }
 
 enum OutFmt {
     FMT_NONE = 0,
@@ -305,6 +306,13 @@ func main() -> int {
         return 1;
     }
 
+    var merr: string = "";
+    if (!monomorphize(&arena, &prog, &merr)) {
+        print("error: ", path, ": ", merr);
+        ts_free(&ts);
+        return 1;
+    }
+
     if (str_eq(cmd, "ast")) {
         dump_stmts(&prog, 0);
         ts_free(&ts);
@@ -312,7 +320,7 @@ func main() -> int {
     }
 
     if (str_eq(cmd, "run")) {
-        if (!use_ir || ig_has_inline_asm_stmts(&prog)) {
+        if (!use_ir || ig_has_inline_asm_stmts(&prog) || cg_has_extern_stmts(&prog)) {
             var cg: Codegen = cg_new(&arena);
             cg.target_linux = false;
             cg.library = false;

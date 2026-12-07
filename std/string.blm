@@ -1,0 +1,143 @@
+// BlumScript Standard Library: String utilities and mutable StringBuilder
+
+func std_str_eq(a: string, b: string) -> bool {
+    return strcmp(a, b) == 0;
+}
+
+func std_str_starts_with(s: string, prefix: string) -> bool {
+    let n: int = len(s);
+    let m: int = len(prefix);
+    if (m > n) { return false; }
+    if (m == 0) { return true; }
+    return memcmp(cast<*byte>(s), cast<*byte>(prefix), m) == 0;
+}
+
+func std_str_ends_with(s: string, suffix: string) -> bool {
+    let n: int = len(s);
+    let m: int = len(suffix);
+    if (m > n) { return false; }
+    if (m == 0) { return true; }
+    return memcmp(cast<*byte>(s) + (n - m), cast<*byte>(suffix), m) == 0;
+}
+
+func std_str_bytes(s: string) -> []byte {
+    let p: *byte = cast<*byte>(s);
+    return p[0..len(s)];
+}
+
+func std_str_slice(s: string, start: int, end: int) -> string {
+    let n: int = len(s);
+    var a: int = start;
+    var b: int = end;
+    if (a < 0) { a = 0; }
+    if (b > n) { b = n; }
+    if (b < a) { b = a; }
+    let m: int = b - a;
+    let out: *byte = cast<*byte>(malloc(m + 1));
+    if (m > 0) {
+        memcpy(out, cast<*byte>(s) + a, m);
+    }
+    *(out + m) = 0;
+    return cast<string>(out);
+}
+
+struct StringBuilder {
+    buf: *byte;
+    len: int;
+    cap: int;
+}
+
+impl StringBuilder {
+    func new() -> StringBuilder {
+        let cap: int = 64;
+        let b: *byte = cast<*byte>(malloc(cap));
+        *b = 0;
+        return StringBuilder { buf: b, len: 0, cap: cap };
+    }
+
+    func reserve(self: *StringBuilder, extra: int) {
+        let need: int = self->len + extra + 1;
+        if (need <= self->cap) { return; }
+        var ncap: int = self->cap * 2;
+        while (ncap < need) { ncap *= 2; }
+        let nb: *byte = cast<*byte>(malloc(ncap));
+        if (self->len > 0) {
+            memcpy(nb, self->buf, self->len);
+        }
+        *(nb + self->len) = 0;
+        free(self->buf);
+        self->buf = nb;
+        self->cap = ncap;
+    }
+
+    func push_byte(self: *StringBuilder, b: byte) {
+        self->reserve(1);
+        *(self->buf + self->len) = b;
+        self->len++;
+        *(self->buf + self->len) = 0;
+    }
+
+    func push_str(self: *StringBuilder, s: string) {
+        let n: int = len(s);
+        if (n <= 0) { return; }
+        self->reserve(n);
+        memcpy(self->buf + self->len, cast<*byte>(s), n);
+        self->len += n;
+        *(self->buf + self->len) = 0;
+    }
+
+    func push_slice(self: *StringBuilder, s: []byte) {
+        if (s.len <= 0) { return; }
+        self->reserve(s.len);
+        memcpy(self->buf + self->len, s.ptr, s.len);
+        self->len += s.len;
+        *(self->buf + self->len) = 0;
+    }
+
+    func push_int(self: *StringBuilder, v: int) {
+        if (v == 0) {
+            self->push_byte('0');
+            return;
+        }
+        var x: int = v;
+        if (x < 0) {
+            self->push_byte('-');
+            x = -x;
+        }
+        var tmp: byte[32];
+        var k: int = 0;
+        while (x > 0) {
+            tmp[k] = cast<byte>('0' + (x % 10));
+            x /= 10;
+            k++;
+        }
+        while (k > 0) {
+            k--;
+            self->push_byte(tmp[k]);
+        }
+    }
+
+    func as_str(self: *StringBuilder) -> string {
+        return cast<string>(self->buf);
+    }
+
+    func as_bytes(self: *StringBuilder) -> []byte {
+        return self->buf[0..self->len];
+    }
+
+    func clear(self: *StringBuilder) {
+        self->len = 0;
+        if (self->buf != null) {
+            *(self->buf) = 0;
+        }
+    }
+
+    func destroy(self: *StringBuilder) {
+        if (self->buf != null) {
+            free(self->buf);
+        }
+        self->buf = null;
+        self->len = 0;
+        self->cap = 0;
+    }
+}

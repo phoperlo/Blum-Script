@@ -331,12 +331,147 @@ func icg_parallel_moves(e: *IcgEmit, dsts: *PtrVec, srcs: *PtrVec) {
     }
 }
 
+func icg_extcall_sysv(e: *IcgEmit, i: *IrInst, ext_slot: int) {
+    let n: int = i->args.len;
+    var gp_cnt: int = 0;
+    if (i->flag2) { gp_cnt = 1; }
+    var fp_cnt: int = 0;
+    var stk_cnt: int = 0;
+    var sk: PtrVec = vec_new(n);
+    var si: PtrVec = vec_new(n);
+    for (var k: int = 0; k < n; k++) {
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        if (ir_kind_is_float(*kp)) {
+            if (fp_cnt < 8) {
+                vec_push(&sk, SLOT_XMM);
+                vec_push(&si, fp_cnt);
+                fp_cnt++;
+            } else {
+                vec_push(&sk, SLOT_STACK);
+                vec_push(&si, stk_cnt);
+                stk_cnt++;
+            }
+        } else {
+            if (gp_cnt < 6) {
+                vec_push(&sk, SLOT_GPR);
+                vec_push(&si, gp_cnt);
+                gp_cnt++;
+            } else {
+                vec_push(&sk, SLOT_STACK);
+                vec_push(&si, stk_cnt);
+                stk_cnt++;
+            }
+        }
+    }
+
+    var data_off: PtrVec = vec_new(n);
+    var cursor: int = n * 8;
+    for (var k: int = 0; k < n; k++) {
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        if (ir_kind_is_agg(*kp) && ir_kind_size(*kp) > 8) {
+            vec_push(&data_off, cursor);
+            cursor += ((ir_kind_size(*kp) + 7) / 8) * 8;
+        } else {
+            vec_push(&data_off, 0);
+        }
+    }
+    let staging: int = cursor;
+    let outgoing: int = stk_cnt * 8;
+    let total: int = staging + outgoing;
+    let pad: int = (16 - (total % 16)) % 16;
+
+    if (pad != 0) { asm_sub_rsp(e->as_, pad); }
+    if (staging != 0) { asm_sub_rsp(e->as_, staging); }
+
+    for (var k: int = 0; k < n; k++) {
+        let at: int = k * 8;
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        let arg_v: int = vec_get(&i->args, k);
+        if (ir_kind_is_float(*kp)) {
+            let x: int = icg_xmm_src(e, arg_v, ICG_SX1);
+            asm_movsd_mem_xmm(e->as_, RSP, at, x);
+        } else {
+            let r: int = icg_gp_src(e, arg_v, ICG_SGP2);
+            asm_store(e->as_, RSP, at, r);
+        }
+    }
+    for (var k: int = 0; k < n; k++) {
+        let at: int = k * 8;
+        let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
+        if (ir_kind_is_agg(*kp) && ir_kind_size(*kp) > 8) {
+            asm_load(e->as_, RSI, RSP, at);
+            asm_lea(e->as_, RDI, RSP, vec_get(&data_off, k));
+            asm_mov_imm64(e->as_, RCX, ir_kind_size(*kp));
+            asm_rep_movsb(e->as_);
+            asm_lea(e->as_, ICG_SGP1, RSP, vec_get(&data_off, k));
+            asm_store(e->as_, RSP, at, ICG_SGP1);
+        }
+    }
+
+    if (outgoing != 0) { asm_sub_rsp(e->as_, outgoing); }
+    let base: int = outgoing;
+    let sysv_gprs: int[6] = [RDI, RSI, RDX, RCX, R8, R9];
+    let xmms: int[8] = [XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7];
+
+    for (var k: int = 0; k < n; k++) {
+        if (vec_get(&sk, k) == SLOT_STACK) {
+            asm_load(e->as_, ICG_SGP1, RSP, base + k * 8);
+            asm_store(e->as_, RSP, vec_get(&si, k) * 8, ICG_SGP1);
+        }
+    }
+    for (var k: int = 0; k < n; k++) {
+        let kind_k: int = vec_get(&sk, k);
+        let idx_k: int = vec_get(&si, k);
+        if (kind_k == SLOT_GPR) {
+            asm_load(e->as_, sysv_gprs[idx_k], RSP, base + k * 8);
+        } else if (kind_k == SLOT_XMM) {
+            asm_movsd_xmm_mem(e->as_, xmms[idx_k], RSP, base + k * 8);
+        }
+    }
+    if (i->flag2) {
+        asm_lea(e->as_, RDI, RBP, i->ret_slot);
+    }
+    if (i->flag1) {
+        asm_mov_imm8_reg(e->as_, RAX, fp_cnt);
+    }
+
+    asm_call_iat(e->as_, ext_slot);
+    let cleanup: int = outgoing + staging + pad;
+    if (cleanup != 0) { asm_add_rsp(e->as_, cleanup); }
+
+    if (i->has_dst) {
+        if (ir_kind_is_float(i->kind1)) {
+            let dx: int = icg_dst_xmm(e, i->dst);
+            if (dx != XMM0) { asm_movsd_xmm_xmm(e->as_, dx, XMM0); }
+            icg_put_xmm(e, i->dst, dx);
+        } else {
+            let dr: int = icg_dst_gp(e, i->dst);
+            if (dr != RAX) { asm_mov_rr(e->as_, dr, RAX); }
+            icg_put_gp(e, i->dst, dr);
+        }
+    }
+    vec_free(&sk);
+    vec_free(&si);
+    vec_free(&data_off);
+}
+
 func icg_call(e: *IcgEmit, i: *IrInst) {
+    let is_ind: bool = i->op == INST_CALL_IND;
+    let is_ext: bool = i->op == INST_EXTCALL;
+    var ext_slot: int = 0;
     var lbl: int = 0;
-    if (!map_get(e->fns, i->name, &lbl)) {
-        e->has_error = true;
-        e->error_msg = str_concat(e->as_->arena, "internal: unknown function ", i->name);
-        return;
+    if (is_ext) {
+        ext_slot = asm_add_ext_import(e->as_, i->lib_name, i->name);
+        if (e->ictx != null && e->ictx->target_linux) {
+            icg_extcall_sysv(e, i, ext_slot);
+            return;
+        }
+    } else if (!is_ind) {
+        if (!map_get(e->fns, i->name, &lbl)) {
+            e->has_error = true;
+            e->error_msg = str_concat(e->as_->arena, "internal: unknown function ", i->name);
+            return;
+        }
     }
 
     let n: int = i->args.len;
@@ -347,6 +482,7 @@ func icg_call(e: *IcgEmit, i: *IrInst) {
 
     var data_off: PtrVec = vec_new(n);
     var cursor: int = n * 8;
+    if (is_ind) { cursor += 8; }
     for (var k: int = 0; k < n; k++) {
         let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
         if (ir_kind_is_agg(*kp) && ir_kind_size(*kp) > 8) {
@@ -374,6 +510,11 @@ func icg_call(e: *IcgEmit, i: *IrInst) {
 
     if (pad != 0) { asm_sub_rsp(e->as_, pad); }
     if (staging != 0) { asm_sub_rsp(e->as_, staging); }
+
+    if (is_ind) {
+        let cr: int = icg_gp_src(e, i->a, ICG_SGP2);
+        asm_store(e->as_, RSP, n * 8, cr);
+    }
 
     for (var k: int = 0; k < n; k++) {
         let at: int = k * 8;
@@ -441,7 +582,14 @@ func icg_call(e: *IcgEmit, i: *IrInst) {
         asm_lea(e->as_, RCX, RBP, i->ret_slot);
     }
 
-    asm_call_rel(e->as_, lbl);
+    if (is_ind) {
+        asm_load(e->as_, R11, RSP, base + n * 8);
+        asm_call_r(e->as_, R11);
+    } else if (is_ext) {
+        asm_call_iat(e->as_, ext_slot);
+    } else {
+        asm_call_rel(e->as_, lbl);
+    }
     let cleanup: int = outgoing + staging + pad;
     if (cleanup != 0) { asm_add_rsp(e->as_, cleanup); }
 
@@ -525,6 +673,18 @@ func icg_inst(e: *IcgEmit, i: *IrInst) {
         case INST_ADDR_LOCAL: {
             let dr: int = icg_dst_gp(e, i->dst);
             asm_lea(e->as_, dr, RBP, i->disp);
+            icg_put_gp(e, i->dst, dr);
+            break;
+        }
+        case INST_ADDR_FN: {
+            var lbl: int = 0;
+            if (!map_get(e->fns, i->name, &lbl)) {
+                e->has_error = true;
+                e->error_msg = str_concat(e->as_->arena, "internal: unknown function ", i->name);
+                return;
+            }
+            let dr: int = icg_dst_gp(e, i->dst);
+            asm_lea_rip(e->as_, dr, FIX_LOCAL, lbl);
             icg_put_gp(e, i->dst, dr);
             break;
         }
@@ -719,6 +879,8 @@ func icg_inst(e: *IcgEmit, i: *IrInst) {
             break;
         }
         case INST_CALL:
+        case INST_CALL_IND:
+        case INST_EXTCALL:
             icg_call(e, i);
             break;
         case INST_RTCALL:

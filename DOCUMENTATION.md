@@ -1,7 +1,7 @@
 # BlumScript — полная документация
 
-**Версия:** 1.1.0
-**Компилятор:** `blumsc` — основной компилятор написан на самом BlumScript (`selfhost/main.blm`, 23 модуля `.blm`); реализация `src/` на Rust переведена в статус **Legacy Stage0 (deprecated)** и используется только как fallback при холодном старте.
+**Версия:** 1.2.0
+**Компилятор:** `blumsc` — основной компилятор написан на самом BlumScript (`selfhost/main.blm`, 24 модуля `.blm`); реализация `src/` на Rust переведена в статус **Legacy Stage0 (deprecated archive)** — заморожена на v1.1.0, новые фичи v1.2.0+ развиваются исключительно в `selfhost/`.
 **Бэкенд:** трёхадресное IR → оптимизации → линейная регистровая аллокация → x86-64 / IR-интерпретатор → PE32+ (`.exe`/`.dll`) / COFF (`.obj`) / ELF64 (`.elf`/`.so`/`.o`) (без C, без внешнего ассемблера, без LLVM)
 
 ---
@@ -71,13 +71,23 @@ BlumScript — универсальный компилируемый язык, �
 
 ### Self-hosted компилятор (`selfhost/`)
 
-Все подсистемы компилятора переписаны на самом BlumScript (`selfhost/*.blm`, 23 модуля):
+Все подсистемы компилятора переписаны на самом BlumScript (`selfhost/*.blm`, 24 модуля) плюс стандартная библиотека `std/`:
 
-- Фронтенд и драйвер: `std.blm`, `imports.blm`, `lexer.blm`, `types.blm`, `ast.blm`, `parser.blm`, `main.blm`.
+- Фронтенд и драйвер: `std.blm`, `imports.blm`, `lexer.blm`, `types.blm`, `ast.blm`, `parser.blm`, `mono.blm` (мономорфизация generics `<T>`), `updater.blm`, `main.blm`.
 - IR и бэкенды: `ir.blm`, `irgen.blm`, `opt.blm`, `regalloc.blm`, `ircg.blm`, `interp.blm`, `inline_asm.blm`, `codegen.blm`, `x64.blm`, `runtime.blm`.
-- Форматы и отладочная информация: `pe.blm` (`.exe`/`.dll` + ABI-константы), `coff.blm`, `codeview.blm`, `elf.blm` (`.elf`/`.so`), `elfobj.blm`, `dwarf.blm`.
+- Форматы и отладочная информация: `pe.blm` (`.exe`/`.dll` + динамический multi-DLL `.idata`), `coff.blm`, `codeview.blm`, `elf.blm` (`.elf`/`.so` + динамический `.dynsym`/`.rela.dyn`/`.dynamic`/`.got`), `elfobj.blm`, `dwarf.blm`.
+- Стандартная библиотека (`std/`): `std/vec.blm`, `std/string.blm`, `std/io.blm`, `std/win32.blm`.
 
-Сборка `selfhost` через `.\bootstrap.ps1` пересобирает компилятор из `selfhost/main.blm` без Rust (при наличии готового `blumsc`) и проходит трёхэтапный bootstrap fixpoint (`stage1 -> stage2 == stage3` побайтово по SHA-256). Включая `blumsc run --no-ir` и `blumsc run` на программах с `asm { ... }` (через временный образ и `exec` + `delete_file`), self-hosted компилятор обладает полным паритетом возможностей с legacy Rust Stage0.
+Сборка `selfhost` через `.\bootstrap.ps1` пересобирает компилятор из `selfhost/main.blm` без Rust и проходит трёхэтапный bootstrap fixpoint (`stage1 -> stage2 == stage3` побайтово по SHA-256) вместе с проверкой всех фич v1.2.0 (`tests/v1_2_features.blm`, `tests/v1_2_asm_ro.blm`, `examples/v1_2_showcase.blm`) в режимах `run`, `run --no-ir` и `build`.
+
+### Новые возможности v1.2.0
+
+1. **C-FFI / `extern`:** `extern "lib.dll" func name(args...) -> ret;` (или `.so` под Linux, включая variadic `...`). Автоматическая группировка DLL в `.idata` PE32+ и генерация `PT_INTERP`/`.dynsym`/`.rela.dyn`/`.dynamic`/`.got` в ELF64; вызовы соблюдают Win64 ABI на Windows и System V AMD64 ABI (`RDI/RSI/RDX/RCX/R8/R9`, `XMM0..7`, `AL`) на Linux.
+2. **Указатели на функции:** тип `func(T1, T2) -> Ret`, взятие адреса `&fn` (или `fn`), вызов через переменную/поле/массив `cb(...)`, сравнение с `null`.
+3. **Методы структур:** `impl Struct { func method(self: *Struct, ...) ... }` (в том числе сокращённый параметр `self` и статические `Struct.new()`) и Go-приёмник `func (self: *Struct) name(...)`; вызовы `obj.method(...)`, `ptr->method(...)` и цепочки на rvalue.
+4. **Дженерики `<T>`:** `struct Name<T> { ... }`, `impl Name<T> { ... }`, `func fn<T>(...) -> T`, вложенные типы (`Vec<Vec<int>>`), `sizeof(T)` и компиляционная мономорфизация (`mono.blm`).
+5. **Срезы `[]T`:** тип `[]T` (`{ ptr: *T, len: int }`), взятие среза `arr[start..end]`, `arr[..end]`, `arr[start..]`, `arr[..]`, поля `s.len`/`s.ptr` и индексация/мутация `s[i]`.
+6. **Низкоуровневые улучшения:** атрибут `@packed` для структур без выравнивания полей (с побайтно точной загрузкой/сохранением), секция `.rdata` только для чтения (`0x40000040` PE / `PF_R` ELF), `[func_name]` в `asm { ... }` (`lea`, `mov`, `call`, `jmp`).
 
 Семантический анализ выполняется по ходу понижения (вывод типов, проверка
 областей видимости, полей структур, сигнатур функций, типов операндов). При

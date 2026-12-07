@@ -345,7 +345,7 @@ func ra_analyse(f: *IrFunc, has_slot: *PtrVec, ivs_out: *PtrVec) {
             let inst: *IrInst = cast<*IrInst>(vec_get(&blk->insts, ii));
             vec_set(&clob, pos, vec_get(&clob, pos) | ir_inst_clobbers(inst));
             if (ir_inst_clobbers_xmm(inst)) { vec_set(&clobx, pos, 1); }
-            if (inst->op == INST_CALL || inst->op == INST_RTCALL) { vec_set(&iscall, pos, 1); }
+            if (inst->op == INST_CALL || inst->op == INST_CALL_IND || inst->op == INST_EXTCALL || inst->op == INST_RTCALL) { vec_set(&iscall, pos, 1); }
             if (inst->has_dst) { ra_mark(inst->dst, pos, nv, &lo, &hi, &touch); }
             ir_inst_uses(inst, &tmp);
             for (var k: int = 0; k < tmp.len; k++) {
@@ -634,6 +634,13 @@ func ra_rename_uses(i: *IrInst, rk: *PtrVec, rv: *PtrVec) {
             i->b = ra_rename_find(rk, rv, i->b);
             break;
         case INST_CALL:
+        case INST_EXTCALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                vec_set(&i->args, k, ra_rename_find(rk, rv, vec_get(&i->args, k)));
+            }
+            break;
+        case INST_CALL_IND:
+            i->a = ra_rename_find(rk, rv, i->a);
             for (var k: int = 0; k < i->args.len; k++) {
                 vec_set(&i->args, k, ra_rename_find(rk, rv, vec_get(&i->args, k)));
             }

@@ -1,0 +1,79 @@
+import "std/vec.blm";
+import "std/string.blm";
+import "std/io.blm";
+import "std/win32.blm";
+
+@packed
+struct Packet {
+    kind: byte;
+    seq: int;
+    crc: uint;
+}
+
+struct Acc {
+    val: int;
+}
+
+impl Acc {
+    func new(v: int) -> Acc {
+        return Acc { val: v };
+    }
+
+    func apply(self: *Acc, x: int, cb: func(int, int) -> int) {
+        self->val = cb(self->val, x);
+    }
+}
+
+func add_fn(a: int, b: int) -> int { return a + b; }
+func mul_fn(a: int, b: int) -> int { return a * b; }
+
+func fold_slice(s: []int, init: int, cb: func(int, int) -> int) -> int {
+    var r: int = init;
+    for (var i: int = 0; i < s.len; i++) {
+        r = cb(r, s[i]);
+    }
+    return r;
+}
+
+func main() -> int {
+    var v: Vec<int> = Vec<int>.new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v.push(40);
+    let mid: []int = v.as_slice()[1..3];
+    let fsum: int = fold_slice(mid, 5, &add_fn);
+
+    var acc: Acc = Acc.new(3);
+    acc.apply(7, mul_fn);
+    let popped: int = v.pop();
+
+    var sb: StringBuilder = StringBuilder.new();
+    sb.push_str("v1.2=");
+    sb.push_int(fsum);
+    sb.push_byte(':');
+    sb.push_int(acc.val);
+    let msg: string = sb.as_str();
+
+    let tmp: string = "v12_io_test.tmp";
+    var f: File = File.open_write(tmp);
+    f.write_slice(sb.as_bytes());
+    f.close();
+    let rb: []byte = io_read_all_bytes(tmp);
+    let rem_ok: bool = io_remove(tmp);
+
+    let pk: Packet = Packet { kind: 'A', seq: 777, crc: 99 };
+    let pid: uint = win32_pid();
+    var up: byte[8];
+    up[0] = 'a'; up[1] = 'b'; up[2] = 'z'; up[3] = 0;
+    let cu: uint = CharUpperBuffA(&up[0], 3);
+
+    print("pk=", sizeof(Packet), ":", pk.seq, " mid=", mid.len, ":", fsum, " acc=", acc.val, " pop=", popped);
+    print("sb=", msg, " rb=", rb.len, ":", cast<string>(rb.ptr), " eq=", std_str_eq(msg, cast<string>(rb.ptr)), " rm=", rem_ok);
+    print("win32=", pid > 0, ":", cu, ":", cast<string>(&up[0]));
+
+    if (rb.ptr != null) { free(rb.ptr); }
+    sb.destroy();
+    v.destroy();
+    return 0;
+}

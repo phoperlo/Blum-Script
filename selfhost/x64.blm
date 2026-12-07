@@ -24,7 +24,11 @@ enum XmmReg {
     XMM0 = 0,
     XMM1 = 1,
     XMM2 = 2,
-    XMM3 = 3
+    XMM3 = 3,
+    XMM4 = 4,
+    XMM5 = 5,
+    XMM6 = 6,
+    XMM7 = 7
 }
 
 enum CondCode {
@@ -61,6 +65,11 @@ struct FixupRec {
     extra: int;
 }
 
+struct ExtImport {
+    lib: string;
+    name: string;
+}
+
 struct LineRec {
     off: int;
     line: int;
@@ -71,6 +80,7 @@ struct Asm {
     labels: PtrVec;
     fixups: PtrVec;
     lines: PtrVec;
+    ext_imports: PtrVec; // *ExtImport (IAT slots start at 20)
     arena: *Arena;
 }
 
@@ -80,6 +90,7 @@ func asm_new(a: *Arena) -> Asm {
         labels: vec_new(128),
         fixups: vec_new(256),
         lines: vec_new(128),
+        ext_imports: vec_new(16),
         arena: a
     };
 }
@@ -89,6 +100,23 @@ func asm_free(as_: *Asm) {
     vec_free(&as_->labels);
     vec_free(&as_->fixups);
     vec_free(&as_->lines);
+    vec_free(&as_->ext_imports);
+}
+
+func asm_add_ext_import(as_: *Asm, lib: string, name: string) -> int {
+    let low_lib: string = ascii_lower(as_->arena, lib);
+    for (var i: int = 0; i < as_->ext_imports.len; i++) {
+        let e: *ExtImport = cast<*ExtImport>(vec_get(&as_->ext_imports, i));
+        if (str_eq(ascii_lower(as_->arena, e->lib), low_lib) && str_eq(e->name, name)) {
+            return 20 + i;
+        }
+    }
+    let e: *ExtImport = cast<*ExtImport>(arena_alloc(as_->arena, sizeof(ExtImport)));
+    e->lib = lib;
+    e->name = name;
+    let idx: int = as_->ext_imports.len;
+    vec_push(&as_->ext_imports, cast<int>(e));
+    return 20 + idx;
 }
 
 func asm_line(as_: *Asm, line: int) {

@@ -51,7 +51,9 @@ enum ExprKind {
     EX_INC_DEC,
     EX_CAST,
     EX_SIZEOF,
-    EX_SIZEOF_EXPR
+    EX_SIZEOF_EXPR,
+    EX_CALL_EXPR,
+    EX_SLICE
 }
 
 struct ExprNode {
@@ -65,6 +67,7 @@ struct ExprNode {
     ty: *TypeInfo;
     list: PtrVec;
     names: PtrVec;
+    targs: PtrVec;
     postfix: bool;
 }
 
@@ -87,7 +90,9 @@ enum StmtKind {
     ST_EXPR,
     ST_BLOCK,
     ST_ASM,
-    ST_LINE
+    ST_LINE,
+    ST_IMPL,
+    ST_EXTERN
 }
 
 struct SwitchCaseNode {
@@ -98,6 +103,7 @@ struct SwitchCaseNode {
 struct StmtNode {
     kind: int;
     name: string;
+    lib_name: string;
     ty: *TypeInfo;
     expr: *ExprNode;
     init_stmt: *StmtNode;
@@ -106,7 +112,9 @@ struct StmtNode {
     else_body: PtrVec;
     params: PtrVec;
     param_types: PtrVec;
+    tparams: PtrVec;
     variadic: bool;
+    packed: bool;
     cases: PtrVec;
     enum_vals: PtrVec;
     line: int;
@@ -194,6 +202,13 @@ func dump_stmts(stmts: *PtrVec, indent: int) {
                 print("  Block");
                 dump_stmts(&s->body, indent + 1);
                 break;
+            case ST_IMPL:
+                print("  Impl ", s->name);
+                dump_stmts(&s->body, indent + 1);
+                break;
+            case ST_EXTERN:
+                print("  Extern ", s->lib_name, " ", s->name);
+                break;
             default:
                 print("  Stmt(", s->kind, ")");
                 break;
@@ -211,6 +226,7 @@ struct StructInfo {
     name: string;
     fields: PtrVec;
     size: int;
+    packed: bool;
 }
 
 struct GlobalVar {

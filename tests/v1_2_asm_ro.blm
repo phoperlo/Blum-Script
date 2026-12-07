@@ -1,0 +1,26 @@
+@packed
+struct Header5 {
+    tag: byte;
+    val: int;
+}
+
+func triple(x: int) -> int {
+    return x * 3;
+}
+
+func main() -> int {
+    var fp: int = 0;
+    asm {
+        lea rax, [triple]
+        mov [rbp - 8], rax
+        mov rcx, 14
+        call [triple]
+        mov [rbp - 8], rax
+    }
+    let fn_ref: func(int) -> int = &triple;
+    let r2: int = fn_ref(15);
+    let h: Header5 = Header5 { tag: 'Z', val: 42 };
+    let ro_s: string = "readonly-rdata";
+    print("sz5=", sizeof(Header5), " tag=", h.tag, " asm=", fp, " cb=", r2, " ro=", ro_s);
+    return 0;
+}

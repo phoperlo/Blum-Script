@@ -177,7 +177,7 @@
 <body>
 <header>
   <div class="logo">Blum<span>Script</span></div>
-  <div class="badge">v1.1.0 · self-hosted · x86-64 · PE / ELF / COFF</div>
+  <div class="badge">v1.2.0 · self-hosted · x86-64 · PE / ELF / COFF · C-FFI</div>
   <div style="margin-left:auto"><a href="#playground" class="badge" style="text-decoration:none">Песочница →</a></div>
 </header>
 
@@ -204,7 +204,7 @@
 <main>
 
 <section id="intro">
-  <h1>BlumScript <span class="tag">v1.1.0 · self-hosted</span></h1>
+  <h1>BlumScript <span class="tag">v1.2.0 · self-hosted</span></h1>
   <p class="lead">Универсальный компилируемый язык: английские ключевые слова для низкого порога входа и полный доступ к памяти для системного программирования.</p>
   <p>BlumScript компилируется через собственное трёхадресное IR в машинный код x86-64 и форматы <code>PE32+</code> (<code>.exe</code>/<code>.dll</code>), <code>COFF</code> (<code>.obj</code> с CodeView) и <code>ELF64</code> (<code>.elf</code>/<code>.so</code>/<code>.o</code> с DWARF v4) — без C, без внешнего ассемблера, без LLVM и без внешнего линковщика. Компилятор полностью переписан на самом BlumScript (<code>selfhost/main.blm</code>) и проходит побайтовый 3-ступенчатый bootstrap (<code>stage2 == stage3</code>).</p>
   <div class="grid2">
@@ -244,13 +244,13 @@
   <h3>Установщик Windows</h3>
   <p>Основная и рекомендуемая поставка — чистый <strong>Self-Hosted</strong> без зависимости от Rust:</p>
   <ul>
-    <li><strong><code>BlumScript-1.1.0-SelfHosted-Setup.exe</code></strong> — основной self-hosted компилятор + исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
-    <li><strong><code>BlumScript-1.1.0-Rust-Setup.exe</code></strong> — <em>Legacy Stage0 (deprecated, на выводе)</em>, собирается только флагом <code>-IncludeRust</code>.</li>
+    <li><strong><code>BlumScript-1.2.0-SelfHosted-Setup.exe</code></strong> — основной self-hosted компилятор, <code>std/*.blm</code>, исходники <code>selfhost\*.blm</code>, документация, примеры и этот сайт;</li>
+    <li><strong><code>BlumScript-1.1.0-Rust-Setup.exe</code></strong> — <em>Legacy Stage0 (устаревший архив времён 1.1.0, больше не развивается)</em>.</li>
   </ul>
   <p>Мастер без прав администратора обновит пользовательский <code>PATH</code>, создаст ярлыки в меню «Пуск» и запись в «Приложения и возможности».</p>
-  <div class="code-wrap"><pre><code>.\BlumScript-1.1.0-SelfHosted-Setup.exe
+  <div class="code-wrap"><pre><code>.\BlumScript-1.2.0-SelfHosted-Setup.exe
 :: тихая установка:
-.\BlumScript-1.1.0-SelfHosted-Setup.exe --silent
+.\BlumScript-1.2.0-SelfHosted-Setup.exe --silent
 :: после установки откройте новый терминал:
 blumsc run hello.blm</code></pre></div>
 </section>

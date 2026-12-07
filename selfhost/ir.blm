@@ -141,7 +141,10 @@ enum IrInstOp {
     INST_CAST = 20,
     INST_CALL = 21,
     INST_LINE = 22,
-    INST_RTCALL = 23
+    INST_RTCALL = 23,
+    INST_ADDR_FN = 24,
+    INST_CALL_IND = 25,
+    INST_EXTCALL = 26
 }
 
 struct IrInst {
@@ -160,6 +163,7 @@ struct IrInst {
     kind1: IrKind;
     kind2: IrKind;
     name: string;
+    lib_name: string;
     args: PtrVec;
     kinds: PtrVec;
 }
@@ -170,6 +174,7 @@ func ir_inst_alloc(ar: *Arena, op: int) -> *IrInst {
     i->args = PtrVec { data: null, len: 0, cap: 0 };
     i->kinds = PtrVec { data: null, len: 0, cap: 0 };
     i->name = "";
+    i->lib_name = "";
     i->kind1 = ir_kind_prim(IR_I64);
     i->kind2 = ir_kind_prim(IR_I64);
     return i;
@@ -328,6 +333,53 @@ func ir_mk_rtcall(ar: *Arena, has_dst: bool, dst: int, name: string, gpr: PtrVec
     return i;
 }
 
+func ir_mk_addr_fn(ar: *Arena, dst: int, name: string) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_ADDR_FN);
+    i->has_dst = true; i->dst = dst; i->name = name;
+    return i;
+}
+
+func ir_mk_call_ind(
+    ar: *Arena,
+    has_dst: bool,
+    dst: int,
+    callee: int,
+    args: PtrVec,
+    kinds: PtrVec,
+    ret: IrKind,
+    has_ret_slot: bool,
+    ret_slot: int
+) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_CALL_IND);
+    i->has_dst = has_dst; i->dst = dst; i->a = callee;
+    i->args = args; i->kinds = kinds;
+    i->flag1 = false; i->kind1 = ret;
+    i->flag2 = has_ret_slot; i->ret_slot = ret_slot;
+    return i;
+}
+
+func ir_mk_extcall(
+    ar: *Arena,
+    has_dst: bool,
+    dst: int,
+    lib_name: string,
+    name: string,
+    args: PtrVec,
+    kinds: PtrVec,
+    variadic: bool,
+    ret: IrKind,
+    has_ret_slot: bool,
+    ret_slot: int
+) -> *IrInst {
+    let i: *IrInst = ir_inst_alloc(ar, INST_EXTCALL);
+    i->has_dst = has_dst; i->dst = dst;
+    i->lib_name = lib_name; i->name = name;
+    i->args = args; i->kinds = kinds;
+    i->flag1 = variadic; i->kind1 = ret;
+    i->flag2 = has_ret_slot; i->ret_slot = ret_slot;
+    return i;
+}
+
 enum IrGpMask {
     GP_AX = 1,
     GP_CX = 2,
@@ -353,7 +405,7 @@ enum IrGpMask {
 func ir_inst_has_effect(i: *IrInst) -> bool {
     let op: int = i->op;
     return op == INST_STORE || op == INST_MEMCOPY || op == INST_ZERO ||
-           op == INST_CALL || op == INST_RTCALL || op == INST_LINE;
+           op == INST_CALL || op == INST_CALL_IND || op == INST_EXTCALL || op == INST_RTCALL || op == INST_LINE;
 }
 
 func ir_inst_is_pure(i: *IrInst) -> bool {
@@ -368,6 +420,7 @@ func ir_inst_uses(i: *IrInst, out: *PtrVec) {
         case INST_ADDR_GLOBAL:
         case INST_ADDR_RDATA:
         case INST_ADDR_LOCAL:
+        case INST_ADDR_FN:
         case INST_LINE:
             break;
         case INST_LEA_BASE:
@@ -396,6 +449,13 @@ func ir_inst_uses(i: *IrInst, out: *PtrVec) {
             vec_push(out, i->b);
             break;
         case INST_CALL:
+        case INST_EXTCALL:
+            for (var k: int = 0; k < i->args.len; k++) {
+                vec_push(out, vec_get(&i->args, k));
+            }
+            break;
+        case INST_CALL_IND:
+            vec_push(out, i->a);
             for (var k: int = 0; k < i->args.len; k++) {
                 vec_push(out, vec_get(&i->args, k));
             }
@@ -433,7 +493,9 @@ func ir_inst_clobbers(i: *IrInst) -> int {
             return GP_AX | GP_R11;
         case INST_MEMCOPY:
             return GP_AX | GP_CX | GP_DX | GP_SI | GP_DI;
-        case INST_CALL: {
+        case INST_CALL:
+        case INST_CALL_IND:
+        case INST_EXTCALL: {
             var m: int = GP_CALLER_SAVED;
             for (var k: int = 0; k < i->kinds.len; k++) {
                 let kp: *IrKind = cast<*IrKind>(vec_get(&i->kinds, k));
@@ -452,7 +514,7 @@ func ir_inst_clobbers(i: *IrInst) -> int {
 }
 
 func ir_inst_clobbers_xmm(i: *IrInst) -> bool {
-    return i->op == INST_CALL || i->op == INST_RTCALL || i->op == INST_MEMCOPY;
+    return i->op == INST_CALL || i->op == INST_CALL_IND || i->op == INST_EXTCALL || i->op == INST_RTCALL || i->op == INST_MEMCOPY;
 }
 
 enum IrSlotKind {
@@ -763,6 +825,9 @@ func ir_fmt_inst(out: *ByteBuf, i: *IrInst) {
         case INST_ADDR_LOCAL:
             ir_buf_vreg(out, i->dst); ir_buf_str(out, " = &rbp"); ir_buf_signed_off(out, i->disp);
             break;
+        case INST_ADDR_FN:
+            ir_buf_vreg(out, i->dst); ir_buf_str(out, " = &fn "); ir_buf_str(out, i->name);
+            break;
         case INST_LEA_BASE:
             ir_buf_vreg(out, i->dst); ir_buf_str(out, " = lea "); ir_buf_vreg(out, i->a); buf_push(out, ' '); ir_buf_signed_off(out, i->disp);
             break;
@@ -835,8 +900,20 @@ func ir_fmt_inst(out: *ByteBuf, i: *IrInst) {
             ir_buf_str(out, ir_kind_name(i->kind2)); buf_push(out, ' '); ir_buf_vreg(out, i->a);
             break;
         case INST_CALL:
+        case INST_EXTCALL:
             if (i->has_dst) { ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); }
-            ir_buf_str(out, "call "); ir_buf_str(out, i->name); buf_push(out, '(');
+            if (i->op == INST_EXTCALL) { ir_buf_str(out, "extcall "); }
+            else { ir_buf_str(out, "call "); }
+            ir_buf_str(out, i->name); buf_push(out, '(');
+            for (var k: int = 0; k < i->args.len; k++) {
+                if (k > 0) { ir_buf_str(out, ", "); }
+                ir_buf_vreg(out, vec_get(&i->args, k));
+            }
+            buf_push(out, ')');
+            break;
+        case INST_CALL_IND:
+            if (i->has_dst) { ir_buf_vreg(out, i->dst); ir_buf_str(out, " = "); }
+            ir_buf_str(out, "call_ind "); ir_buf_vreg(out, i->a); buf_push(out, '(');
             for (var k: int = 0; k < i->args.len; k++) {
                 if (k > 0) { ir_buf_str(out, ", "); }
                 ir_buf_vreg(out, vec_get(&i->args, k));

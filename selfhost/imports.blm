@@ -10,6 +10,15 @@ func imp_file_exists(path: string) -> bool {
     return true;
 }
 
+func imp_try_path(a: *Arena, dir: string, raw: string) -> string {
+    if (len(dir) == 0) { return ""; }
+    let t: string = path_join(a, dir, raw);
+    if (imp_file_exists(t)) { return t; }
+    let tblm: string = str_concat(a, t, ".blm");
+    if (imp_file_exists(tblm)) { return tblm; }
+    return "";
+}
+
 func expand_line_import(a: *Arena, line: *byte, n: int, base_dir: string, out_name: *string) -> bool {
     var i: int = 0;
     if (n >= 3 && cast<int>(*(line + 0)) == 0xEF && cast<int>(*(line + 1)) == 0xBB && cast<int>(*(line + 2)) == 0xBF) {
@@ -31,11 +40,23 @@ func expand_line_import(a: *Arena, line: *byte, n: int, base_dir: string, out_na
     while (i < n && *(line + i) != '"') { i++; }
     if (i >= n) { return false; }
     let raw: string = arena_strndup(a, line + start, i - start);
-    var target: string = path_join(a, base_dir, raw);
-    if (!imp_file_exists(target)) {
-        target = str_concat(a, target, ".blm");
+    var found: string = imp_try_path(a, base_dir, raw);
+    if (len(found) == 0) {
+        let ed0: string = path_dirname(a, exe_path());
+        found = imp_try_path(a, ed0, raw);
+        if (len(found) == 0 && len(ed0) > 0) {
+            let ed1: string = path_dirname(a, ed0);
+            found = imp_try_path(a, ed1, raw);
+            if (len(found) == 0 && len(ed1) > 0) {
+                let ed2: string = path_dirname(a, ed1);
+                found = imp_try_path(a, ed2, raw);
+            }
+        }
     }
-    *out_name = target;
+    if (len(found) == 0) {
+        found = path_join(a, base_dir, raw);
+    }
+    *out_name = found;
     return true;
 }
 

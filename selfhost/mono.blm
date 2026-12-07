@@ -1,0 +1,442 @@
+// Compile-time AST monomorphization pass for BlumScript Generics (<T>).
+// Transforms generic structs/impls/functions into concrete AST nodes prior to lowering.
+
+struct MonoInst {
+    tmpl: *StmtNode;
+    cname: string;
+    targs: PtrVec; // *TypeInfo
+}
+
+struct MonoCtx {
+    arena: *Arena;
+    gen_structs: StrMap;    // name -> *StmtNode
+    gen_fns: StrMap;        // name -> *StmtNode
+    struct_methods: StrMap; // struct_name -> *PtrVec of *StmtNode
+    inst_done: StrMap;      // mangled name -> 1
+    work_structs: PtrVec;   // *MonoInst
+    work_fns: PtrVec;       // *MonoInst
+    out_structs: PtrVec;    // *StmtNode
+    out_fns: PtrVec;        // *StmtNode
+    has_error: bool;
+    error_msg: string;
+}
+
+func mono_fail(c: *MonoCtx, msg: string) {
+    if (!c->has_error) {
+        c->has_error = true;
+        c->error_msg = msg;
+    }
+}
+
+func mono_find_char(s: string, ch: int) -> int {
+    let p: *byte = cast<*byte>(s);
+    var i: int = 0;
+    while (*(p + i) != 0) {
+        if (cast<int>(*(p + i)) == ch) { return i; }
+        i++;
+    }
+    return -1;
+}
+
+func mono_split_method(a: *Arena, full: string, out_struct: *string, out_method: *string) -> bool {
+    let p: *byte = cast<*byte>(full);
+    let n: int = len(full);
+    for (var i: int = 0; i + 1 < n; i++) {
+        if (cast<int>(*(p + i)) == '_' && cast<int>(*(p + i + 1)) == '_') {
+            *out_struct = arena_strndup(a, p, i);
+            *out_method = arena_strndup(a, p + i + 2, n - (i + 2));
+            return true;
+        }
+    }
+    return false;
+}
+
+func mono_mangle_type(c: *MonoCtx, b: *ByteBuf, t: *TypeInfo) {
+    if (t == null) { buf_push_str(b, "void"); return; }
+    switch (t->kind) {
+        case TY_VOID:   buf_push_str(b, "void"); break;
+        case TY_BOOL:   buf_push_str(b, "bool"); break;
+        case TY_CHAR:   buf_push_str(b, "char"); break;
+        case TY_BYTE:   buf_push_str(b, "byte"); break;
+        case TY_INT:    buf_push_str(b, "int"); break;
+        case TY_UINT:   buf_push_str(b, "uint"); break;
+        case TY_FLOAT:  buf_push_str(b, "float"); break;
+        case TY_STRING: buf_push_str(b, "string"); break;
+        case TY_PTR:
+            buf_push_str(b, "ptr_");
+            mono_mangle_type(c, b, t->elem);
+            break;
+        case TY_SLICE:
+            buf_push_str(b, "slice_");
+            mono_mangle_type(c, b, t->elem);
+            break;
+        case TY_ARRAY:
+            buf_push_str(b, "arr");
+            buf_push_str(b, fmt_u64_str(c->arena, t->arr_len));
+            buf_push(b, '_');
+            mono_mangle_type(c, b, t->elem);
+            break;
+        case TY_FN:
+            buf_push_str(b, "fn_");
+            mono_mangle_type(c, b, t->elem);
+            for (var i: int = 0; i < t->params.len; i++) {
+                buf_push(b, '_');
+                mono_mangle_type(c, b, cast<*TypeInfo>(vec_get(&t->params, i)));
+            }
+            break;
+        case TY_NAMED:
+            buf_push_str(b, t->name);
+            if (t->params.len > 0) {
+                buf_push_str(b, "__");
+                for (var i: int = 0; i < t->params.len; i++) {
+                    if (i > 0) { buf_push(b, '_'); }
+                    mono_mangle_type(c, b, cast<*TypeInfo>(vec_get(&t->params, i)));
+                }
+            }
+            break;
+        default:
+            buf_push(b, 'X');
+            break;
+    }
+}
+
+func mono_mangle_named(c: *MonoCtx, base: string, targs: *PtrVec) -> string {
+    var b: ByteBuf = buf_new(64);
+    buf_push_str(&b, base);
+    if (targs->len > 0) {
+        buf_push_str(&b, "__");
+        for (var i: int = 0; i < targs->len; i++) {
+            if (i > 0) { buf_push(&b, '_'); }
+            mono_mangle_type(c, &b, cast<*TypeInfo>(vec_get(targs, i)));
+        }
+    }
+    let s: string = arena_strndup(c->arena, b.data, b.len);
+    buf_free(&b);
+    return s;
+}
+
+func mono_enqueue_struct(c: *MonoCtx, name: string, cname: string, targs: PtrVec) {
+    var sptr: int = 0;
+    if (!map_get(&c->gen_structs, name, &sptr)) {
+        mono_fail(c, str_concat(c->arena, "unknown generic struct: ", name));
+        return;
+    }
+    let tmpl: *StmtNode = cast<*StmtNode>(sptr);
+    if (targs.len != tmpl->tparams.len) {
+        mono_fail(c, str_concat(c->arena, "wrong generic argument count for struct ", name));
+        return;
+    }
+    if (map_has(&c->inst_done, cname)) { return; }
+    map_set(&c->inst_done, cname, 1);
+
+    let inst: *MonoInst = cast<*MonoInst>(arena_alloc(c->arena, sizeof(MonoInst)));
+    inst->tmpl = tmpl;
+    inst->cname = cname;
+    inst->targs = targs;
+    vec_push(&c->work_structs, cast<int>(inst));
+
+    var mptr: int = 0;
+    if (map_get(&c->struct_methods, name, &mptr)) {
+        let mvec: *PtrVec = cast<*PtrVec>(mptr);
+        for (var i: int = 0; i < mvec->len; i++) {
+            let mf: *StmtNode = cast<*StmtNode>(vec_get(mvec, i));
+            var sn: string = "";
+            var mn: string = "";
+            if (mono_split_method(c->arena, mf->name, &sn, &mn)) {
+                let m_cname: string = str_concat3(c->arena, cname, "__", mn);
+                if (!map_has(&c->inst_done, m_cname)) {
+                    map_set(&c->inst_done, m_cname, 1);
+                    let minst: *MonoInst = cast<*MonoInst>(arena_alloc(c->arena, sizeof(MonoInst)));
+                    minst->tmpl = mf;
+                    minst->cname = m_cname;
+                    minst->targs = targs;
+                    vec_push(&c->work_fns, cast<int>(minst));
+                }
+            }
+        }
+    }
+}
+
+func mono_enqueue_fn(c: *MonoCtx, name: string, cname: string, targs: PtrVec) {
+    var fptr: int = 0;
+    if (!map_get(&c->gen_fns, name, &fptr)) {
+        mono_fail(c, str_concat(c->arena, "unknown generic function: ", name));
+        return;
+    }
+    let tmpl: *StmtNode = cast<*StmtNode>(fptr);
+    if (targs.len != tmpl->tparams.len) {
+        mono_fail(c, str_concat(c->arena, "wrong generic argument count for function ", name));
+        return;
+    }
+    if (map_has(&c->inst_done, cname)) { return; }
+    map_set(&c->inst_done, cname, 1);
+
+    let inst: *MonoInst = cast<*MonoInst>(arena_alloc(c->arena, sizeof(MonoInst)));
+    inst->tmpl = tmpl;
+    inst->cname = cname;
+    inst->targs = targs;
+    vec_push(&c->work_fns, cast<int>(inst));
+}
+
+func mono_subst_type(c: *MonoCtx, t: *TypeInfo, tmap: *StrMap) -> *TypeInfo {
+    if (t == null || c->has_error) { return t; }
+    switch (t->kind) {
+        case TY_PTR:
+            return ty_ptr(c->arena, mono_subst_type(c, t->elem, tmap));
+        case TY_SLICE:
+            return ty_slice(c->arena, mono_subst_type(c, t->elem, tmap));
+        case TY_ARRAY:
+            return ty_array(c->arena, mono_subst_type(c, t->elem, tmap), t->arr_len);
+        case TY_FN: {
+            var ps: PtrVec = vec_new(t->params.len);
+            for (var i: int = 0; i < t->params.len; i++) {
+                vec_push(&ps, cast<int>(mono_subst_type(c, cast<*TypeInfo>(vec_get(&t->params, i)), tmap)));
+            }
+            return ty_fn(c->arena, ps, mono_subst_type(c, t->elem, tmap));
+        }
+        case TY_NAMED: {
+            if (t->params.len == 0) {
+                var sub: int = 0;
+                if (tmap != null && map_get(tmap, t->name, &sub)) {
+                    return cast<*TypeInfo>(sub);
+                }
+                return t;
+            }
+            var new_args: PtrVec = vec_new(t->params.len);
+            for (var i: int = 0; i < t->params.len; i++) {
+                let sa: *TypeInfo = mono_subst_type(c, cast<*TypeInfo>(vec_get(&t->params, i)), tmap);
+                vec_push(&new_args, cast<int>(sa));
+            }
+            let cname: string = mono_mangle_named(c, t->name, &new_args);
+            mono_enqueue_struct(c, t->name, cname, new_args);
+            return ty_named(c->arena, cname);
+        }
+        default:
+            return t;
+    }
+}
+
+func mono_clone_expr(c: *MonoCtx, e: *ExprNode, tmap: *StrMap) -> *ExprNode {
+    if (e == null || c->has_error) { return null; }
+    if (e->kind == EX_SIZEOF_EXPR && e->left != null && e->left->kind == EX_IDENT && tmap != null) {
+        var sub: int = 0;
+        if (map_get(tmap, e->left->str_val, &sub)) {
+            let se: *ExprNode = mk_expr(c->arena, EX_SIZEOF);
+            se->ty = cast<*TypeInfo>(sub);
+            return se;
+        }
+    }
+    let out: *ExprNode = mk_expr(c->arena, e->kind);
+    out->int_val = e->int_val;
+    out->float_bits = e->float_bits;
+    out->str_val = e->str_val;
+    out->op = e->op;
+    out->postfix = e->postfix;
+    out->left = mono_clone_expr(c, e->left, tmap);
+    out->right = mono_clone_expr(c, e->right, tmap);
+    out->ty = mono_subst_type(c, e->ty, tmap);
+
+    if (e->list.len > 0) {
+        out->list = vec_new(e->list.len);
+        for (var i: int = 0; i < e->list.len; i++) {
+            vec_push(&out->list, cast<int>(mono_clone_expr(c, cast<*ExprNode>(vec_get(&e->list, i)), tmap)));
+        }
+    }
+    if (e->names.len > 0) {
+        out->names = vec_new(e->names.len);
+        for (var i: int = 0; i < e->names.len; i++) {
+            vec_push(&out->names, vec_get(&e->names, i));
+        }
+    }
+    if (e->targs.len > 0) {
+        var sub_targs: PtrVec = vec_new(e->targs.len);
+        for (var i: int = 0; i < e->targs.len; i++) {
+            vec_push(&sub_targs, cast<int>(mono_subst_type(c, cast<*TypeInfo>(vec_get(&e->targs, i)), tmap)));
+        }
+        if ((e->kind == EX_STRUCT_LIT || e->kind == EX_IDENT) && map_has(&c->gen_structs, e->str_val)) {
+            let cname: string = mono_mangle_named(c, e->str_val, &sub_targs);
+            mono_enqueue_struct(c, e->str_val, cname, sub_targs);
+            out->str_val = cname;
+        } else if (e->kind == EX_CALL && map_has(&c->gen_fns, e->str_val)) {
+            let cname: string = mono_mangle_named(c, e->str_val, &sub_targs);
+            mono_enqueue_fn(c, e->str_val, cname, sub_targs);
+            out->str_val = cname;
+        } else {
+            out->targs = sub_targs;
+        }
+    } else if (e->kind == EX_CALL && map_has(&c->gen_fns, e->str_val)) {
+        mono_fail(c, str_concat(c->arena, "generic function call requires <...> type arguments: ", e->str_val));
+    }
+    return out;
+}
+
+func mono_clone_stmts(c: *MonoCtx, stmts: *PtrVec, tmap: *StrMap) -> PtrVec {
+    var out: PtrVec = vec_new(stmts->len);
+    for (var i: int = 0; i < stmts->len; i++) {
+        let s: *StmtNode = mono_clone_stmt(c, cast<*StmtNode>(vec_get(stmts, i)), tmap);
+        if (c->has_error) { return out; }
+        vec_push(&out, cast<int>(s));
+    }
+    return out;
+}
+
+func mono_clone_stmt(c: *MonoCtx, s: *StmtNode, tmap: *StrMap) -> *StmtNode {
+    if (s == null || c->has_error) { return null; }
+    let out: *StmtNode = mk_stmt(c->arena, s->kind);
+    out->name = s->name;
+    out->lib_name = s->lib_name;
+    out->ty = mono_subst_type(c, s->ty, tmap);
+    out->expr = mono_clone_expr(c, s->expr, tmap);
+    out->init_stmt = mono_clone_stmt(c, s->init_stmt, tmap);
+    out->update_stmt = mono_clone_stmt(c, s->update_stmt, tmap);
+    out->variadic = s->variadic;
+    out->packed = s->packed;
+    out->line = s->line;
+    if (s->body.len > 0) { out->body = mono_clone_stmts(c, &s->body, tmap); }
+    if (s->else_body.len > 0) { out->else_body = mono_clone_stmts(c, &s->else_body, tmap); }
+    if (s->params.len > 0) {
+        out->params = vec_new(s->params.len);
+        for (var i: int = 0; i < s->params.len; i++) { vec_push(&out->params, vec_get(&s->params, i)); }
+    }
+    if (s->param_types.len > 0) {
+        out->param_types = vec_new(s->param_types.len);
+        for (var i: int = 0; i < s->param_types.len; i++) {
+            vec_push(&out->param_types, cast<int>(mono_subst_type(c, cast<*TypeInfo>(vec_get(&s->param_types, i)), tmap)));
+        }
+    }
+    if (s->cases.len > 0) {
+        out->cases = vec_new(s->cases.len);
+        for (var i: int = 0; i < s->cases.len; i++) {
+            let sc: *SwitchCaseNode = cast<*SwitchCaseNode>(vec_get(&s->cases, i));
+            let nsc: *SwitchCaseNode = cast<*SwitchCaseNode>(arena_alloc(c->arena, sizeof(SwitchCaseNode)));
+            nsc->value = mono_clone_expr(c, sc->value, tmap);
+            nsc->body = mono_clone_stmts(c, &sc->body, tmap);
+            vec_push(&out->cases, cast<int>(nsc));
+        }
+    }
+    if (s->enum_vals.len > 0) {
+        out->enum_vals = vec_new(s->enum_vals.len);
+        for (var i: int = 0; i < s->enum_vals.len; i++) { vec_push(&out->enum_vals, vec_get(&s->enum_vals, i)); }
+    }
+    return out;
+}
+
+func mono_build_tmap(tmpl: *StmtNode, targs: *PtrVec) -> StrMap {
+    var m: StrMap = map_new(tmpl->tparams.len * 2 + 4);
+    for (var i: int = 0; i < tmpl->tparams.len && i < targs->len; i++) {
+        map_set(&m, cast<string>(vec_get(&tmpl->tparams, i)), vec_get(targs, i));
+    }
+    return m;
+}
+
+func monomorphize(a: *Arena, prog: *PtrVec, err: *string) -> bool {
+    var c: MonoCtx = MonoCtx {
+        arena: a,
+        gen_structs: map_new(16),
+        gen_fns: map_new(32),
+        struct_methods: map_new(16),
+        inst_done: map_new(64),
+        work_structs: vec_new(16),
+        work_fns: vec_new(32),
+        out_structs: vec_new(16),
+        out_fns: vec_new(32),
+        has_error: false,
+        error_msg: ""
+    };
+
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_STRUCT && s->tparams.len > 0) {
+            map_set(&c.gen_structs, s->name, cast<int>(s));
+        }
+    }
+
+    var concrete: PtrVec = vec_new(prog->len);
+    for (var i: int = 0; i < prog->len; i++) {
+        let s: *StmtNode = cast<*StmtNode>(vec_get(prog, i));
+        if (s->kind == ST_STRUCT && s->tparams.len > 0) {
+            continue;
+        }
+        if (s->kind == ST_FUNC) {
+            var sn: string = "";
+            var mn: string = "";
+            var is_struct_method: bool = false;
+            if (mono_split_method(a, s->name, &sn, &mn) && map_has(&c.gen_structs, sn)) {
+                is_struct_method = true;
+                if (s->tparams.len == 0 && s->param_types.len > 0) {
+                    var p0: *TypeInfo = cast<*TypeInfo>(vec_get(&s->param_types, 0));
+                    if (p0->kind == TY_PTR) { p0 = p0->elem; }
+                    if (p0 != null && p0->kind == TY_NAMED && str_eq(p0->name, sn) && p0->params.len > 0) {
+                        s->tparams = vec_new(p0->params.len);
+                        for (var ti: int = 0; ti < p0->params.len; ti++) {
+                            let tp: *TypeInfo = cast<*TypeInfo>(vec_get(&p0->params, ti));
+                            vec_push(&s->tparams, cast<int>(tp->name));
+                        }
+                    }
+                }
+                var mptr: int = 0;
+                var mv: *PtrVec = null;
+                if (map_get(&c.struct_methods, sn, &mptr)) {
+                    mv = cast<*PtrVec>(mptr);
+                } else {
+                    mv = cast<*PtrVec>(arena_alloc(a, sizeof(PtrVec)));
+                    *mv = vec_new(8);
+                    map_set(&c.struct_methods, sn, cast<int>(mv));
+                }
+                vec_push(mv, cast<int>(s));
+                continue;
+            }
+            if (s->tparams.len > 0 && !is_struct_method) {
+                map_set(&c.gen_fns, s->name, cast<int>(s));
+                continue;
+            }
+        }
+        vec_push(&concrete, cast<int>(s));
+    }
+
+    var empty_tmap: StrMap = map_new(4);
+    var rewritten: PtrVec = mono_clone_stmts(&c, &concrete, &empty_tmap);
+
+    var ws_i: int = 0;
+    var wf_i: int = 0;
+    while (!c.has_error && (ws_i < c.work_structs.len || wf_i < c.work_fns.len)) {
+        while (ws_i < c.work_structs.len && !c.has_error) {
+            let inst: *MonoInst = cast<*MonoInst>(vec_get(&c.work_structs, ws_i));
+            ws_i++;
+            var tm: StrMap = mono_build_tmap(inst->tmpl, &inst->targs);
+            let ns: *StmtNode = mono_clone_stmt(&c, inst->tmpl, &tm);
+            ns->name = inst->cname;
+            ns->tparams.len = 0;
+            vec_push(&c.out_structs, cast<int>(ns));
+            map_free(&tm);
+        }
+        while (wf_i < c.work_fns.len && !c.has_error) {
+            let inst: *MonoInst = cast<*MonoInst>(vec_get(&c.work_fns, wf_i));
+            wf_i++;
+            var tm: StrMap = mono_build_tmap(inst->tmpl, &inst->targs);
+            let nf: *StmtNode = mono_clone_stmt(&c, inst->tmpl, &tm);
+            nf->name = inst->cname;
+            nf->tparams.len = 0;
+            vec_push(&c.out_fns, cast<int>(nf));
+            map_free(&tm);
+        }
+    }
+
+    if (c.has_error) {
+        *err = c.error_msg;
+        return false;
+    }
+
+    var final_prog: PtrVec = vec_new(c.out_structs.len + rewritten.len + c.out_fns.len);
+    for (var i: int = 0; i < c.out_structs.len; i++) {
+        vec_push(&final_prog, vec_get(&c.out_structs, i));
+    }
+    for (var i: int = 0; i < rewritten.len; i++) {
+        vec_push(&final_prog, vec_get(&rewritten, i));
+    }
+    for (var i: int = 0; i < c.out_fns.len; i++) {
+        vec_push(&final_prog, vec_get(&c.out_fns, i));
+    }
+    *prog = final_prog;
+    return true;
+}
